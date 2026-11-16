@@ -279,3 +279,84 @@ def test_success_render_byte_stable_without_clamp() -> None:
         ]
     )
     assert out["rendered"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Pipelines fail when any stage fails (2026-11-17: `cargo build 2>&1 | grep -E
+# '^error' -A 7 | head -60` failed to build, and the tool said "Return code: 0"
+# and "Command completed successfully"). The verdict comes from the exit code
+# alone; stdout/stderr are kept in full and never scanned.
+# ---------------------------------------------------------------------------
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="pipefail applies to POSIX shells")
+
+
+@posix_only
+def test_failing_first_stage_of_a_pipe_fails_the_command() -> None:
+    out = execute_command("sh -c 'exit 3' | cat", timeout=10)
+    assert out["pipefail"] is True
+    assert out["success"] is False
+    assert out["return_code"] == 3
+    assert out["error"] == "Command failed (exit code 3)"
+    assert "❌ Command failed (exit code 3)" in out["rendered"]
+
+
+@posix_only
+def test_the_reported_cargo_shape_is_a_failure_with_its_output() -> None:
+    cmd = "sh -c 'echo error: x; echo noise; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60"
+    out = execute_command(cmd, timeout=10)
+    assert out["success"] is False
+    assert out["return_code"] == 101
+    assert "error: x" in out["stdout"]
+    rendered = out["rendered"]
+    assert "🔢 Return code: 101" in rendered
+    assert "error: x" in rendered
+    assert rendered.endswith("❌ Command failed (exit code 101)")
+    assert "completed successfully" not in rendered
+    assert "non-zero exit code" not in rendered
+
+
+@posix_only
+def test_successful_pipeline_succeeds() -> None:
+    out = execute_command("printf 'a\\nb\\n' | grep b | cat", timeout=10)
+    assert out["success"] is True
+    assert out["return_code"] == 0
+    assert out["error"] is None
+    assert out["stdout"] == "b\n"
+    assert out["pipefail"] is True
+
+
+@posix_only
+def test_sigpipe_exit_141_is_a_failure_that_names_the_cut_off() -> None:
+    out = execute_command("yes | head -n 1", timeout=10)
+    assert out["success"] is False
+    assert out["return_code"] == 141
+    assert out["stdout"] == "y\n"
+    assert "stopped reading, so an earlier command was cut off and did not finish" in out["error"]
+    assert "rerun without the truncating stage" in out["rendered"]
+
+
+@posix_only
+def test_nonzero_exit_without_capture_still_says_failed() -> None:
+    out = execute_command("exit 5", timeout=10, capture_output=False)
+    assert out["success"] is False
+    assert "❌ Command failed (exit code 5)" in out["rendered"]
+
+
+@posix_only
+def test_shell_without_pipefail_is_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    from abstractcore.tools import sandbox as sb
+
+    monkeypatch.setattr(sb, "_SHELL", (("/bin/sh", "-c"), False))
+    out = execute_command("echo hi", timeout=10)
+    assert out["success"] is True
+    assert out["pipefail"] is False
+    assert "this shell has no pipefail" in out["rendered"]
+
+
+def test_tool_metadata_teaches_pipefail_and_no_truncating_pipes() -> None:
+    td = execute_command._tool_definition
+    assert "pipefail" in td.description
+    assert "head" in td.when_to_use and "|| true" in td.when_to_use
+    for ex in td.examples or []:
+        assert "| head" not in str(ex.get("arguments", {}).get("command", ""))

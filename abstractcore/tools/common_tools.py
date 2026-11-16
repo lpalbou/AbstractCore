@@ -13451,10 +13451,39 @@ except Exception:
 # work belongs in a background process the caller polls.
 EXECUTE_COMMAND_MAX_TIMEOUT_S = 600.0
 
+# Said in the result of a POSIX shell that has no pipefail, so the weaker verdict is visible.
+_NO_PIPEFAIL_NOTE = (
+    "Note: this shell has no pipefail; a pipeline's exit code is its last command's only, "
+    "so an earlier failing stage is not reported."
+)
+
+
+def _command_failure_sentence(return_code: int) -> str:
+    """The failure verdict of a non-zero exit, from the exit code alone (the output is
+    never scanned). 141 = 128 + SIGPIPE; a negative code is a signal that killed the
+    shell itself."""
+    import signal as _signal
+
+    sentence = f"Command failed (exit code {return_code})"
+    sigpipe = int(getattr(_signal, "SIGPIPE", 13))
+    if return_code in (128 + sigpipe, -sigpipe):
+        return (
+            f"{sentence}. A later pipeline stage (e.g. `head`) stopped reading, so an earlier "
+            "command was cut off and did not finish; rerun without the truncating stage if its "
+            "completion matters."
+        )
+    if return_code < 0:
+        try:
+            name = _signal.Signals(-return_code).name
+        except Exception:
+            name = f"signal {-return_code}"
+        return f"{sentence}: terminated by {name}"
+    return sentence
+
 
 @tool(
-    description="Execute shell commands safely with security controls and platform detection",
-    when_to_use="When you need to run system commands, shell scripts, or interact with command-line tools",
+    description="Run a shell command; pipelines use pipefail, so any failing stage fails the command and the result gives the real exit code with stdout and stderr.",
+    when_to_use="Builds, tests, scripts, git. Output is captured and previewed for you: do not pipe into head/tail to shorten it (that can cut the command off). grep with no match exits 1; append || true only when that failure is acceptable.",
     tags=["mutating"],
     # Round 12: the host stamps the run's workspace set here (paths only); the command runs
     # inside the OS sandbox built from it (abstractcore.tools.sandbox). Never model-facing.
@@ -13467,9 +13496,9 @@ EXECUTE_COMMAND_MAX_TIMEOUT_S = 600.0
             }
         },
         {
-            "description": "Search for a pattern in files (grep)",
+            "description": "Search for a pattern in files (grep; long output is previewed by the tool, no `| head` needed)",
             "arguments": {
-                "command": "grep -R \"ActiveContextPolicy\" -n abstractruntime/src/abstractruntime | head"
+                "command": "grep -R -n \"ActiveContextPolicy\" abstractruntime/src/abstractruntime"
             }
         },
         {
@@ -13497,6 +13526,15 @@ def execute_command(
     command runs inside an OS sandbox (macOS sandbox-exec, Linux bubblewrap/Landlock) with the
     host's scrubbed environment and a private TMPDIR; with no sandbox available the command is
     refused (success=False, one sentence) unless the host allowed unsandboxed commands.
+
+    On POSIX a string command runs in ``bash --posix -o pipefail -c`` (or ``/bin/sh`` with
+    pipefail when it supports it; the ``pipefail`` result field says which), so a pipeline
+    fails when any stage fails: ``cargo build 2>&1 | grep error`` reports cargo's exit code,
+    and ``grep`` finding nothing exits 1 (append ``|| true`` only when that is acceptable).
+    A non-zero exit is ``success=False`` with "Command failed (exit code N)" and the full
+    stdout/stderr; exit 141 means a later stage such as ``head`` stopped reading and cut an
+    earlier command off. Output is already captured, previewed and kept in full by the tool,
+    so piping into ``head``/``tail`` to shorten it is unnecessary.
 
     Args:
         command: The shell command to execute
@@ -13674,7 +13712,7 @@ def execute_command(
             working_dir = None
 
         # Round 12: the OS sandbox this command runs inside (never a parse of the command).
-        from .sandbox import KIND_UNSANDBOXED, refusal_result, sandbox_for_tool_call
+        from .sandbox import KIND_UNSANDBOXED, posix_shell, posix_shell_argv, refusal_result, sandbox_for_tool_call
 
         sandbox = sandbox_for_tool_call(_sandbox)
         if sandbox.refuses:
@@ -13686,9 +13724,14 @@ def execute_command(
             )
         # Library use with no workspace policy keeps the historical behaviour byte for byte.
         report_sandbox = sandbox.spec is not None or sandbox.kind != KIND_UNSANDBOXED
+        # POSIX string commands run with pipefail (any failing pipeline stage fails the
+        # command), sandboxed or not; the same cached shell choice backs sandbox.wrap. The
+        # result reports whether this shell had it. Windows keeps cmd.exe via shell=True.
+        is_posix = os.name == "posix"
+        pipefail = bool(posix_shell()[1]) if is_posix else False
         if sandbox.kind == KIND_UNSANDBOXED:
-            popen_cmd: Any = command
-            popen_shell = True
+            popen_cmd: Any = posix_shell_argv(command) if is_posix else command
+            popen_shell = not is_posix
             popen_env = sandbox.env_for() if sandbox.spec is not None else None
         else:
             popen_cmd, popen_env = sandbox.wrap(command, str(working_dir) if working_dir else None)
@@ -13780,6 +13823,8 @@ def execute_command(
                 # The command finished, but inside a SHORTER window than the
                 # caller asked for — say so here too, not only on timeouts.
                 output_parts.append(timeout_clamp_note)
+            if is_posix and not pipefail:
+                output_parts.append(_NO_PIPEFAIL_NOTE)
 
             stdout_full = result.stdout or ""
             stderr_full = result.stderr or ""
@@ -13807,13 +13852,15 @@ def execute_command(
                 if result.returncode == 0:
                     output_parts.append("\n✅ Command completed successfully")
                 else:
-                    output_parts.append(f"\n⚠️  Command completed with non-zero exit code: {result.returncode}")
+                    output_parts.append(f"\n❌ {_command_failure_sentence(int(result.returncode))}")
             else:
                 output_parts.append("📝 Output capture disabled")
+                if result.returncode != 0:
+                    output_parts.append(f"❌ {_command_failure_sentence(int(result.returncode))}")
 
             rendered = "\n".join(output_parts)
             ok = bool(result.returncode == 0)
-            err = None if ok else f"Command completed with non-zero exit code: {int(result.returncode)}"
+            err = None if ok else _command_failure_sentence(int(result.returncode))
             return {
                 "success": ok,
                 "error": err,
@@ -13828,6 +13875,7 @@ def execute_command(
                 "stderr_preview": stderr_preview,
                 "stdout_truncated": bool(stdout_truncated),
                 "stderr_truncated": bool(stderr_truncated),
+                "pipefail": bool(pipefail),
                 "rendered": rendered,
                 **sandbox_fields,
             }
@@ -13912,6 +13960,7 @@ def execute_command(
                 "stderr_preview": stderr_preview,
                 "stdout_truncated": bool(stdout_truncated),
                 "stderr_truncated": bool(stderr_truncated),
+                "pipefail": bool(pipefail),
                 "rendered": rendered,
                 **sandbox_fields,
             }

@@ -313,3 +313,28 @@ def test_allow_list_denies_unlisted_files_in_the_shared_temp_roots(t):
         import shutil
 
         shutil.rmtree(vf_dir, ignore_errors=True)
+
+
+# --- pipelines fail when any stage fails, inside the sandbox too (2026-11-17) -----------
+
+
+@pytest.mark.parametrize("posture,default_mode", POSTURES)
+def test_sandboxed_pipeline_failure_is_reported(t, posture, default_mode):
+    stamp = _stamp(t, posture, default_mode)
+    cmd = "sh -c 'echo error: x; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60"
+    res, _ = _run(t, cmd, stamp)
+    assert res["sandbox"]["kind"] == "macos-sandbox-exec"
+    assert res["pipefail"] is True
+    assert res["success"] is False and res["return_code"] == 101, res["rendered"]
+    assert "error: x" in res["stdout"]
+    assert res["rendered"].endswith("❌ Command failed (exit code 101)")
+
+
+@pytest.mark.parametrize("posture,default_mode", POSTURES)
+def test_sandboxed_pipeline_success_and_sigpipe(t, posture, default_mode):
+    stamp = _stamp(t, posture, default_mode)
+    res, _ = _run(t, "printf 'a\\nb\\n' | grep b | cat", stamp)
+    assert res["success"] is True and res["return_code"] == 0 and res["stdout"] == "b\n", res["rendered"]
+    res, _ = _run(t, "yes | head -n 1", stamp)
+    assert res["success"] is False and res["return_code"] == 141, res["rendered"]
+    assert "an earlier command was cut off" in res["error"]
