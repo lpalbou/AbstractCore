@@ -720,9 +720,10 @@ _SHELL_LOCK = threading.Lock()
 _SHELL: Optional[Tuple[Tuple[str, ...], bool]] = None
 
 
-def _honours_pipefail(shell_argv: Sequence[str]) -> bool:
+def _honours_pipefail(shell_argv: Sequence[str]) -> Optional[bool]:
     """True when ``shell_argv + ["false | true"]`` exits 1: the option is accepted AND the
-    failing first stage decides the status (an unknown option exits 2 in dash)."""
+    failing first stage decides the status (an unknown option exits 2 in dash). None when
+    the probe itself could not run (fork failure, timeout): no answer, so nothing to cache."""
     import subprocess
 
     try:
@@ -734,30 +735,43 @@ def _honours_pipefail(shell_argv: Sequence[str]) -> bool:
             timeout=10,
         )
     except Exception:
-        return False
+        return None
     return done.returncode == 1
 
 
-def _resolve_posix_shell() -> Tuple[Tuple[str, ...], bool]:
+def _resolve_posix_shell() -> Tuple[Tuple[Tuple[str, ...], bool], bool]:
+    """``((argv prefix, pipefail), conclusive)``. Not conclusive when a probe that could have
+    changed the choice raised: the caller uses the answer for this call and probes again."""
+    conclusive = True
     for bash in _BASH_CANDIDATES:
         if os.path.isfile(bash) and os.access(bash, os.X_OK):
             argv = (bash, "--posix", "-o", "pipefail", "-c")
-            if _honours_pipefail(argv):
-                return argv, True
+            ok = _honours_pipefail(argv)
+            if ok:
+                return (argv, True), conclusive
+            if ok is None:
+                conclusive = False
     argv = (_POSIX_SH, "-o", "pipefail", "-c")
-    if _honours_pipefail(argv):
-        return argv, True
-    return (_POSIX_SH, "-c"), False
+    ok = _honours_pipefail(argv)
+    if ok:
+        return (argv, True), conclusive
+    if ok is None:
+        conclusive = False
+    return ((_POSIX_SH, "-c"), False), conclusive
 
 
 def posix_shell() -> Tuple[Tuple[str, ...], bool]:
     """``(argv prefix ending in "-c", pipefail)`` for a POSIX string command. Resolved once
-    per process (one probe run per candidate, then cached); never probed per call."""
+    per process (one probe run per candidate, then cached); never probed per call. A probe
+    that raised is not an answer: that resolution is used once and not cached."""
     global _SHELL
     if _SHELL is None:
         with _SHELL_LOCK:
             if _SHELL is None:
-                _SHELL = _resolve_posix_shell()
+                choice, conclusive = _resolve_posix_shell()
+                if not conclusive:
+                    return choice
+                _SHELL = choice
     return _SHELL
 
 

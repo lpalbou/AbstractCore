@@ -360,3 +360,71 @@ def test_tool_metadata_teaches_pipefail_and_no_truncating_pipes() -> None:
     assert "head" in td.when_to_use and "|| true" in td.when_to_use
     for ex in td.examples or []:
         assert "| head" not in str(ex.get("arguments", {}).get("command", ""))
+
+
+# --- review round 2 (2026-11-17) --------------------------------------------------------
+
+
+@posix_only
+def test_taught_match_test_after_a_pipe_survives_a_large_producer() -> None:
+    # `grep -q` exits at the first match; the producer then gets SIGPIPE (141) and pipefail
+    # fails the pipeline, inverting `&& yes || no`. The taught `grep pat >/dev/null` reads it all.
+    out = execute_command("seq 1 200000 | grep -E '^5$' >/dev/null && echo yes || echo no", timeout=30)
+    assert out["success"] is True and out["stdout"] == "yes\n", out["rendered"]
+    td = execute_command._tool_definition
+    assert "grep pat >/dev/null, not grep -q" in td.when_to_use
+
+
+@posix_only
+def test_taught_no_match_form_keeps_the_producers_failure() -> None:
+    failed = execute_command("sh -c 'echo a; exit 101' | { grep zzz || true; }", timeout=10)
+    assert failed["success"] is False and failed["return_code"] == 101
+    no_match = execute_command("echo a | { grep zzz || true; }", timeout=10)
+    assert no_match["success"] is True and no_match["return_code"] == 0
+    td = execute_command._tool_definition
+    assert "cmd | { grep pat || true; }" in td.when_to_use
+    assert "never cmd | grep pat || true" in td.when_to_use
+
+
+@posix_only
+def test_long_failing_output_keeps_its_tail() -> None:
+    cmd = "i=0; while [ $i -lt 2000 ]; do echo \"filler_line_${i}_xxxxxxxxxx\"; i=$((i+1)); done; printf 'FINAL_%s\\n' BUILD_ERROR; exit 2"
+    out = execute_command(cmd, timeout=30)
+    assert len(out["stdout"]) > 51_000
+    assert out["success"] is False and out["return_code"] == 2
+    assert out["stdout_truncated"] is True
+    rendered = out["rendered"]
+    assert "FINAL_BUILD_ERROR" in rendered
+    assert "filler_line_0_" in rendered  # the head is kept too
+    assert "chars omitted of" in rendered
+    assert rendered.endswith("❌ Command failed (exit code 2)")
+
+
+@posix_only
+def test_long_successful_output_still_keeps_its_head_only() -> None:
+    cmd = "i=0; while [ $i -lt 1700 ]; do echo \"filler_line_${i}_xxxxxxxxxx\"; i=$((i+1)); done; printf 'FINAL_%s\\n' OK_MARK"
+    out = execute_command(cmd, timeout=30)
+    assert out["success"] is True
+    assert "FINAL_OK_MARK" not in out["rendered"] and "(output truncated," in out["rendered"]
+
+
+@posix_only
+def test_failure_without_output_says_so() -> None:
+    out = execute_command("exit 9", timeout=10)
+    assert out["success"] is False
+    assert out["rendered"].endswith("\n(no output)\n\n❌ Command failed (exit code 9)")
+    noisy = execute_command("echo something; exit 9", timeout=10)
+    assert "(no output)" not in noisy["rendered"]
+
+
+@posix_only
+def test_a_signal_that_killed_the_shell_is_named() -> None:
+    out = execute_command("kill -KILL $$", timeout=10)
+    assert out["success"] is False and out["return_code"] == -9
+    assert out["error"] == "Command failed (exit code -9): terminated by SIGKILL"
+    assert "terminated by SIGKILL" in out["rendered"]
+
+
+def test_head_is_still_warned_against_tail_is_not() -> None:
+    w = execute_command._tool_definition.when_to_use
+    assert "never pipe into head" in w and "tail" not in w

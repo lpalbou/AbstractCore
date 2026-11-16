@@ -87,3 +87,22 @@ def test_resolved_once_per_process(monkeypatch):
         assert sb.posix_shell() == first
         sb.posix_shell_argv("echo hi")
     assert len(calls) == probes, calls
+
+
+def test_a_probe_that_raised_is_not_cached(monkeypatch):
+    real_run = subprocess.run
+    raised = []
+
+    def flaky_run(*args, **kwargs):
+        if not raised:
+            raised.append(True)
+            raise OSError(11, "Resource temporarily unavailable")  # e.g. fork failed under load
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", flaky_run)
+    bash = _real_bash()
+    monkeypatch.setattr(sb, "_BASH_CANDIDATES", (bash,))
+    sb.posix_shell()  # the bash probe raised: whatever this call used, it is not remembered
+    assert raised and sb._SHELL is None
+    assert sb.posix_shell() == ((bash, "--posix", "-o", "pipefail", "-c"), True)
+    assert sb._SHELL is not None  # a probe that answered is cached

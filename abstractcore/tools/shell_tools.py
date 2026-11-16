@@ -72,6 +72,11 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
         )
     if result.exit_code is not None:
         parts.append(f"exit_code: {result.exit_code}")
+    if result.pipefail is False:
+        parts.append(
+            "[this session's shell has no pipefail: a pipeline's exit code is its last command's "
+            "only, so an earlier failing stage is not reported]"
+        )
     out = result.stdout if result.stdout else "(no output)"
     parts.append(out)
     return "\n".join(parts)
@@ -113,7 +118,7 @@ def shell_exec(
     session survives and resyncs on the next call.
 
     Args:
-        command: Shell command line to run in the session (bash syntax; a trailing `&` starts a background process that outlives the call).
+        command: Shell command line to run in the session (bash syntax; pipelines use pipefail, so any failing stage sets exit_code; a trailing `&` starts a background process that outlives the call).
         session_id: Name of the persistent session to run in (default: "main"); a new name starts a separate shell with its own cwd and environment.
         working_directory: Initial directory of the session when this call creates it (default: the current directory); ignored on an existing session, use `cd` there.
         timeout: Seconds this call waits for the command (default: 120); on timeout the output so far is returned, the session survives and resyncs on the next call.

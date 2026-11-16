@@ -153,8 +153,9 @@ def test_large_output_returns_exit_code_not_false_timeout(tmp_path) -> None:
     reg = ShellSessionRegistry()
     sess = reg.open(cwd=str(tmp_path))
     try:
-        # ~2 MB of output on stdout, then exits 0.
-        r = sess.run("yes ABCDEFGHIJ | head -n 200000", timeout_s=20)
+        # ~2 MB of output on stdout, then exits 0. (Not `yes | head`: under pipefail `yes` is cut
+        # off by SIGPIPE and the pipeline honestly exits 141.)
+        r = sess.run("awk 'BEGIN { for (i = 0; i < 200000; i++) print \"ABCDEFGHIJ\" }'", timeout_s=20)
         assert r.timed_out is False, "large output should not false-timeout"
         assert r.exit_code == 0
         assert r.truncated is True  # bounded to the preview cap
@@ -266,3 +267,31 @@ def test_close_namespace_only_reaps_that_namespace(tmp_path) -> None:
         assert reg.get(namespaced_session_id("run-b", "main")) is not None
     finally:
         reg.close_all()
+
+
+def test_session_pipelines_use_pipefail(tmp_path) -> None:
+    # 2026-11-17: the operator's failing `cargo build | grep | head` reported exit 0 in shell_exec too.
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.pipefail is True
+        r = sess.run("sh -c 'echo error: x; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60")
+        assert r.exit_code == 101 and "error: x" in r.stdout and r.pipefail is True
+        ok = sess.run("printf 'a\\nb\\n' | grep b | cat")
+        assert ok.exit_code == 0 and ok.stdout.strip() == "b"
+    finally:
+        reg.close_all()
+
+
+def test_shell_exec_renders_pipeline_failure_and_missing_pipefail(tmp_path, monkeypatch) -> None:
+    from abstractcore.tools import shell_tools
+    from abstractcore.tools.shell_session import ShellCommandResult
+
+    out = shell_tools.shell_exec("sh -c 'exit 3' | cat", session_id="pf_render", working_directory=str(tmp_path))
+    try:
+        assert "exit_code: 3" in out
+        assert "no pipefail" not in out
+    finally:
+        shell_tools.get_shell_session_registry().close_all()
+    rendered = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=False))
+    assert "this session's shell has no pipefail" in rendered

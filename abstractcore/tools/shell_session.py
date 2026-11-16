@@ -84,6 +84,9 @@ class ShellCommandResult:
     exit_code: Optional[int]
     timed_out: bool = False
     truncated: bool = False
+    # Whether the session shell runs pipelines with pipefail (a failing stage fails the
+    # pipeline). None = not a command result (startup / read_output).
+    pipefail: Optional[bool] = None
 
 
 @dataclass
@@ -104,6 +107,8 @@ class ShellSession:
     # None = no workspace policy (library use). Fixed at start: a `cd` cannot leave it.
     sandbox: Any = field(default=None, repr=False)
     sandbox_key: str = ""
+    # Measured in THIS session at start (a failing first stage must decide the status).
+    pipefail: bool = False
 
     def start(self, *, env: Optional[Dict[str, str]] = None) -> None:
         import pty
@@ -177,6 +182,13 @@ class ShellSession:
         # shell's process group and close()'s killpg reaps the whole tree. Job listing (`jobs`) and
         # `&` still work.
         self._run_raw("set +m", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        # Pipelines fail when any stage fails, as in execute_command (2026-11-17: a failing
+        # `cargo build | grep | head` reported exit 0). Tried in a subshell first so a shell
+        # without the option never errors in the session itself, then measured here: the
+        # answer is what this session's own shell does, not an assumption about its name.
+        self._run_raw("(set -o pipefail) 2>/dev/null && set -o pipefail", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        probe = self._run_raw("false | true", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        self.pipefail = probe.exit_code == 1
 
     def is_alive(self) -> bool:
         if self._pid is None or self._closed:
@@ -311,7 +323,9 @@ class ShellSession:
             if self._degraded:
                 self._resync()
                 self._degraded = False
-            return self._run_raw(cmd, timeout_s=timeout_s)
+            result = self._run_raw(cmd, timeout_s=timeout_s)
+            result.pipefail = self.pipefail
+            return result
 
     def _resync(self, *, timeout_s: float = 5.0) -> None:
         try:
