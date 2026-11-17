@@ -494,10 +494,13 @@ def _close(ns: str) -> None:
 @pytest.mark.parametrize(
     "before,cmd,success,code",
     [
-        ("true", "sh -c 'exit 2' 2>&1 &&", False, 2),  # a failing command before a dangling &&
-        ("true", "sh -c 'exit 4' \\", False, 4),  # a trailing backslash
-        ("(exit 7)", "true ||", True, 0),  # never the previous call's status
-        ("true", "sh -c 'exit 3' |", False, None),  # a dangling pipe: a failure, whatever its code
+        # A line left open is a syntax error at the group's `}`: a failure, never a stale status.
+        ("true", "sh -c 'exit 2' 2>&1 &&", False, None),
+        ("(exit 7)", "true ||", False, None),
+        ("true", "echo hello |", False, None),  # its output is not swallowed into a success
+        ("true", "f()", False, None),
+        ("true", "if true; then echo x", False, None),
+        ("true", "sh -c 'exit 4' \\", False, 4),  # a trailing backslash keeps its status
     ],
 )
 def test_a_command_line_left_open_never_reports_a_stale_status(tmp_path, before, cmd, success, code) -> None:
@@ -661,3 +664,124 @@ def test_write_stdin_that_ends_the_session_is_a_failure(tmp_path) -> None:
         assert missing["success"] is False and "no active shell session" in missing["error"]
     finally:
         _close(ns)
+
+
+# --- review round 6 (2026-11-17) --------------------------------------------------------------
+
+
+def test_a_prompt_is_never_answered_by_the_tool(tmp_path) -> None:
+    ns = "prompt"
+    try:
+        cmd = "read -p 'Proceed? [Y/n] ' a; case \"${a:-Y}\" in Y|y) echo PROCEEDED;; *) echo ABORTED;; esac"
+        res = _exec(cmd, ns, timeout=2, working_directory=str(tmp_path))
+        assert res["success"] is False and res["timed_out"] is True
+        assert "PROCEEDED" not in res["rendered"]
+        assert _exec("echo after", ns, timeout=10)["success"] is True
+    finally:
+        _close(ns)
+
+
+def test_a_shadowed_exit_cannot_turn_a_failure_into_success(tmp_path) -> None:
+    ns = "shadowed-exit"
+    try:
+        assert _exec("exit() { :; }; alias exit=true; alias false=true 2>/dev/null; :", ns, working_directory=str(tmp_path))["success"] is True
+        res = _exec("sh -c 'exit 9'", ns, timeout=10)
+        assert res["success"] is False and res["return_code"] == 9
+        assert _exec("command false", ns, timeout=10)["return_code"] == 1
+    finally:
+        _close(ns)
+
+
+def test_set_e_with_a_failing_and_list_keeps_the_session(tmp_path) -> None:
+    ns = "set-e-and"
+    try:
+        res = _exec("set -e; false && true", ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is False and res["return_code"] == 1 and res["session_ended"] is False
+        assert _exec("echo still", ns, timeout=10)["success"] is True
+    finally:
+        _close(ns)
+
+
+def test_a_status_line_without_a_code_fails_the_call(tmp_path, monkeypatch) -> None:
+    from abstractcore.tools import shell_session as ss
+    from abstractcore.tools import shell_tools
+
+    sess = ShellSession(session_id="no_code", shell_path=shutil.which("bash") or "/bin/sh", cwd=str(tmp_path))
+    sess.start()
+    try:
+        monkeypatch.setattr(ss.ShellSession, "_read_until_sentinel", lambda self, sentinel, *, deadline: ss._Read("out", None, False, None, 3, False, None))
+        r = sess.run("echo hi", timeout_s=5)
+        assert r.exit_code is None and r.exit_code_unreadable is True
+        assert shell_tools._failure(r) is not None
+    finally:
+        sess.close()
+
+
+def test_history_expansion_is_off(tmp_path) -> None:
+    ns = "no-history"
+    try:
+        res = _exec('echo "Hello, World!"', ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is True and "Hello, World!" in res["rendered"] and "event not found" not in res["rendered"]
+        res = _exec('echo "#!/bin/sh" > a.sh', ns, timeout=10)
+        assert res["success"] is True and (tmp_path / "a.sh").read_text() == "#!/bin/sh\n"
+    finally:
+        _close(ns)
+
+
+def test_a_literal_tab_reaches_the_command(tmp_path) -> None:
+    ns = "literal-tab"
+    try:
+        cmd = "cat > Makefile <<'EOF'\nall:\n\techo built\nEOF"
+        res = _exec(cmd, ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is True, res["rendered"]
+        assert (tmp_path / "Makefile").read_text() == "all:\n\techo built\n"
+    finally:
+        _close(ns)
+
+
+def test_no_echo_even_when_the_parent_is_slow_to_configure_the_terminal(tmp_path, monkeypatch) -> None:
+    import termios
+
+    parent = os.getpid()
+    real = termios.tcgetattr
+
+    def slow_in_parent(fd):
+        if os.getpid() == parent:
+            time.sleep(1.5)  # the shell and its line editor start before the parent gets here
+        return real(fd)
+
+    monkeypatch.setattr(termios, "tcgetattr", slow_in_parent)
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        r = sess.run("echo XYZZY_MARKER")
+        assert r.stdout == "XYZZY_MARKER\n", r.stdout
+        r = sess.run("pwd")
+        assert r.stdout.strip().endswith(os.path.basename(str(tmp_path))) and "pwd" not in r.stdout
+    finally:
+        reg.close_all()
+
+
+def test_the_reassert_trace_never_reaches_the_next_call(tmp_path) -> None:
+    ns = "xtrace"
+    try:
+        _exec("set -x; trap 'echo DEBUG_TRAP_RAN' DEBUG", ns, timeout=10, working_directory=str(tmp_path))
+        res = _exec("echo clean", ns, timeout=10)
+        assert res["success"] is True
+        assert "pipefail" not in res["rendered"].split("\n+ echo clean", 1)[0]
+    finally:
+        _close(ns)
+
+
+def test_is_alive_kills_the_group_before_reaping_a_shell_whose_terminal_closed(monkeypatch) -> None:
+    from abstractcore.tools import shell_session as ss
+
+    calls = []
+    monkeypatch.setattr(ss.os, "killpg", lambda pid, sig: calls.append(("killpg", pid)))
+    monkeypatch.setattr(ss.os, "waitpid", lambda pid, flags: calls.append(("waitpid", pid, flags)) or (pid, 2 << 8))
+    sess = ss.ShellSession(session_id="fake_alive", shell_path="/bin/sh")
+    sess._pid = 434343
+    sess._pty_closed.set()
+    assert sess.is_alive() is False
+    assert calls == [("killpg", 434343), ("waitpid", 434343, 0)]
+    assert sess._pid is None and sess._exit_status == 2

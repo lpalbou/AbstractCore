@@ -7201,12 +7201,17 @@ it later.
 `shell_exec` returns a dict: `success`, `error` (a short sentence on failure, else null),
 `command`, `session_id`, `return_code` and `exit_code` (the same value), `pipefail`, `timed_out`,
 `session_ended`, `output_truncated`, `rendered` (the text the model reads) and, under a sandbox,
-`sandbox`. `success` is false on a non-zero exit, an exit code that could not be read, a timeout
-(the call waits `timeout` seconds, at least 1), or a command that ended the session shell
-(`exit 0` included, since its state is lost). A refusal (an empty command, no sandbox, a session
+`sandbox`. `success` is false on a non-zero exit, an exit code that could not be read, a timeout,
+or a command that ended the session shell (`exit 0` included, since its state is lost). The call
+waits `timeout` seconds: at most 600 and at least 1; 0, a negative or a non-numeric value means 120.
+A command line left open (a trailing `&&`, `||` or `|`, an unclosed `if` or quote) fails at once
+with a syntax error; a prompt is never answered by the tool (the call times out). `!` is literal (no
+history expansion) and a TAB reaches the command as typed. An alias defined in a call applies from
+the next call. A refusal (an empty command, no sandbox, a session
 that could not start) is `{success: false, error, command, rendered}`. `shell_write_stdin` returns
 `success`, `error`, `session_id`, `return_code`/`exit_code` (null unless the input ended the
-shell), `session_ended`, `output_truncated` and `rendered`. Sessions run pipelines with pipefail
+shell), `session_ended`, `output_truncated` and `rendered`; its refusal (no active session, a
+failed write) is `{success: false, error, session_id, rendered}`. Sessions run pipelines with pipefail
 and turn it back on after every command and after a timeout; a shell that refuses it (for example
 after `exec dash`) is then reported as having none. A long failing or timed-out output keeps its
 head and its tail.

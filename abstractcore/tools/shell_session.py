@@ -93,8 +93,24 @@ def _shell_argv(shell_path: str) -> list[str]:
     # Non-login, non-rc shell to avoid profile banners / user rc noise. `sh` ignores these flags
     # it doesn't know only if they exist; dash accepts neither, so only add them for bash.
     if os.path.basename(shell_path).startswith("bash"):
-        return [shell_path, "--norc", "--noprofile"]
+        # `+H`: no history expansion, so `!` in "Hello, World!" or "#!/bin/sh" is plain text
+        # (an interactive bash turns it on, and an unmatched event failed the command silently).
+        return [shell_path, "--norc", "--noprofile", "+H"]
     return [shell_path]
+
+
+def _quiet_terminal(fd: int) -> None:
+    """Clear ECHO (our written command bytes are not echoed back) and ONLCR (newlines are not
+    turned into \\r\\n) on the terminal ``fd``."""
+    import termios
+
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[3] = attrs[3] & ~termios.ECHO  # lflag
+        attrs[1] = attrs[1] & ~termios.ONLCR  # oflag
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -136,10 +152,10 @@ class ShellSession:
     pipefail: Optional[bool] = None
     _exit_status: Optional[int] = field(default=None, repr=False)  # set once the shell ended
     _reap_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _pty_closed: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def start(self, *, env: Optional[Dict[str, str]] = None) -> None:
         import pty
-        import termios
 
         argv = _shell_argv(self.shell_path)
         sandbox = self.sandbox
@@ -161,6 +177,10 @@ class ShellSession:
 
         pid, master_fd = pty.fork()
         if pid == 0:  # child
+            # ECHO and ONLCR are cleared HERE, before exec, so the shell can never start its line
+            # editor with echo still on (the parent clearing them after the fork raced it: under
+            # load every command and status line was echoed back into the output).
+            _quiet_terminal(0)
             try:
                 if self.cwd:
                     os.chdir(self.cwd)
@@ -176,15 +196,9 @@ class ShellSession:
         self._pid = pid
         self._master_fd = master_fd
 
-        # Disable ECHO (so our written command bytes aren't echoed back) and ONLCR (so newlines
-        # are not translated to \r\n in the output stream).
-        try:
-            attrs = termios.tcgetattr(master_fd)
-            attrs[3] = attrs[3] & ~termios.ECHO  # lflag
-            attrs[1] = attrs[1] & ~termios.ONLCR  # oflag
-            termios.tcsetattr(master_fd, termios.TCSANOW, attrs)
-        except Exception:
-            pass
+        # The child already cleared ECHO/ONLCR before exec; clearing them again from this side
+        # is harmless and covers a child that could not.
+        _quiet_terminal(master_fd)
 
         def _drain() -> None:
             # Line endings are normalised HERE, once, so every length the readers compute (the
@@ -203,6 +217,7 @@ class ShellSession:
                     text = text[1:]
                 pending_cr = text.endswith("\r")
                 self._chunks.put(text.replace("\r\n", "\n").replace("\r", "\n"))
+            self._pty_closed.set()
             self._chunks.put(_EOF)
 
         self._reader = threading.Thread(target=_drain, daemon=True)
@@ -216,7 +231,9 @@ class ShellSession:
         # on close would ORPHAN those children. With job control off, background jobs stay in the
         # shell's process group and close()'s killpg reaps the whole tree. Job listing (`jobs`) and
         # `&` still work.
-        self._run_raw("set +m", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        # No completion either: a literal TAB in a command (a Makefile written by a heredoc) was
+        # eaten by readline's completion. `bind` is bash's; other shells ignore the line.
+        self._run_raw("set +m; bind 'set disable-completion on' 2>/dev/null || :", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
         # Pipelines fail when any stage fails, as in execute_command (2026-11-17: a failing
         # `cargo build | grep | head` reported exit 0). Tried in a subshell first so a shell
         # without the option never errors in the session itself, then measured here: the
@@ -226,6 +243,11 @@ class ShellSession:
         self.pipefail = {1: True, 0: False}.get(probe.exit_code) if not probe.timed_out else None
 
     def is_alive(self) -> bool:
+        if self._pty_closed.is_set() and self._pid is not None and not self._closed:
+            # The shell is gone (its terminal closed): kill the group while the exited shell
+            # still holds the pid, then reap it, in that order (`_reap`).
+            self._reap()
+            return False
         with self._reap_lock:
             pid = self._pid
             if pid is None or self._closed:
@@ -239,9 +261,10 @@ class ShellSession:
                 return True
             if done == 0:
                 return True  # waitpid returns (0, 0) while alive
-            # It exited and THIS call reaped it: keep its status for the command that ended it
-            # (a concurrent run() reports it), end its group at once, and forget the pid so
-            # close() can never signal a process that reuses it.
+            # It exited while something (a background job) still holds its terminal, and THIS
+            # call reaped it: keep its status for the command that ended it (a concurrent run()
+            # reports it), end its group at once (that job keeps the group id in use, so it cannot
+            # name another process), and forget the pid so close() never signals a reused one.
             self._exit_status = os.waitstatus_to_exitcode(status)
             self._kill_group(pid)
             self._pid = None
@@ -350,30 +373,30 @@ class ShellSession:
 
     def _run_raw(self, command: str, *, timeout_s: float) -> ShellCommandResult:
         sentinel = f"__ABSTRACT_SENTINEL_{uuid.uuid4().hex}__"
-        # The status line uses NO shell variable (a `readonly` or `set -u` one cannot refuse it)
-        # and survives a command line the caller left open:
-        # - an EMPTY line first ends a trailing `\` continuation;
-        # - `(exit $?) && :` keeps the command's status AND absorbs a trailing `&&`, `||` or
-        #   `|` (`false &&` + it = false's status; `true ||` + it = 0); under `set -e` a failing
-        #   `&&` list never ends the shell;
-        # - then ONE printf prints the status (and, when the session has pipefail, whether
-        #   this shell still accepts it, measured in a subshell), and pipefail is put back
-        #   afterwards (`set +o pipefail`, `exec dash`), silently.
+        # The command runs inside `{ :\n<command>\n\n}` and the status line after it is a plain
+        # `printf … "$?"`. The group is parsed as a whole before it runs, so:
+        # - a command line left open (a trailing `&&`, `||`, `|`, `f()`, an unclosed `if`/quote)
+        #   is a syntax error at the `}` and fails at once with its own status, never the
+        #   previous call's; the blank line ends a trailing `\`, which keeps its status;
+        # - nothing the command defines (`exit() { :; }`, `alias exit=true`) can shadow the
+        #   status line, which uses no shell variable (a `readonly` cannot refuse it);
+        # - a prompt (`read -p`, Python's input()) reads the status line as its answer only after
+        #   the whole group was read, so it never answers a prompt: the call times out, as an
+        #   interactive command should. The cost: an alias defined and used in the same call is
+        #   not expanded (aliases apply from the next call).
+        # When the session has pipefail, the status line also says whether this shell still
+        # accepts it (measured in a subshell: `exec dash`), then puts it back (`set +o
+        # pipefail`) with its trace and any DEBUG-trap output discarded, so nothing leaks into the
+        # next call's output.
         if self.pipefail:
             printf = (
-                f"\n(exit $?) && :; printf '\\n%s:%s:%s\\n' '{sentinel}' \"$?\" "
-                "\"$(set -o pipefail 2>/dev/null && echo 1 || echo 0)\"; set -o pipefail 2>/dev/null || :\n"
+                f"printf '\\n%s:%s:%s\\n' '{sentinel}' \"$?\" "
+                "\"$(set -o pipefail 2>/dev/null && echo 1 || echo 0)\"; "
+                "{ set -o pipefail || :; } >/dev/null 2>&1\n"
             )
         else:
-            printf = f"\n(exit $?) && :; printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
-        # NEWLINE sentinel: the printf runs as its own statement on the line AFTER the command, so
-        # multi-line commands, heredocs (`cat <<EOF … EOF`), pipelines, and quoted blocks stay
-        # syntactically intact (a same-line `; printf` would collide with a heredoc terminator or an
-        # unterminated quote). A genuinely INTERACTIVE command that reads the tty with no supplied
-        # input (a bare `cat`, a REPL) will consume the printf line and the call will hit its
-        # timeout — the honest behavior for a still-running interactive process; the caller feeds it
-        # via write_stdin or recycles the session after the timeout.
-        line = printf if not command else f"{command}\n{printf}"
+            printf = f"printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
+        line = printf if not command else f"{{ :\n{command}\n\n}}\n{printf}"
         self._write(line)
         deadline = time.monotonic() + max(1.0, float(timeout_s))
         r = self._read_until_sentinel(sentinel, deadline=deadline)
@@ -458,7 +481,7 @@ class ShellSession:
         sync = f"__ABSTRACT_SYNC_{uuid.uuid4().hex}__"
         try:
             # The Ctrl-C discarded the pending status line, and with it the pipefail re-assert.
-            reassert = "set -o pipefail 2>/dev/null || :; " if self.pipefail else ""
+            reassert = "{ set -o pipefail || :; } >/dev/null 2>&1; " if self.pipefail else ""
             self._write(f"{reassert}printf '\\n%s\\n' '{sync}'\n")
         except Exception:
             return
