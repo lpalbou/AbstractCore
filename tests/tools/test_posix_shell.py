@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 
 import pytest
 
@@ -36,30 +37,61 @@ def _real_bash() -> str:
     pytest.skip("no bash on this host")
 
 
-def test_bash_is_preferred_with_posix_mode_and_pipefail(monkeypatch):
+# Stands in for a /bin/sh that honours pipefail (macOS bash-as-sh, Ubuntu's dash 0.5.12).
+def _sh_with_pipefail(tmp_path, bash: str) -> str:
+    return _script(tmp_path / "sh", f'exec {bash} --posix "$@"\n')
+
+
+# Refuses `-o pipefail` the way macOS's dash 0.5.11 does ("Illegal option -o pipefail", exit 2).
+def _sh_without_pipefail(tmp_path) -> str:
+    return _script(tmp_path / "sh", 'if [ "$1" = "-o" ]; then echo "Illegal option -o $2" >&2; exit 2; fi\nexec /bin/sh "$@"\n')
+
+
+def test_sh_with_pipefail_is_preferred_over_bash(tmp_path, monkeypatch):
+    # Each platform keeps its own /bin/sh semantics when that shell can do pipefail.
     bash = _real_bash()
+    sh = _sh_with_pipefail(tmp_path, bash)
     monkeypatch.setattr(sb, "_BASH_CANDIDATES", ("/nonexistent/bash", bash))
-    argv, pipefail = sb.posix_shell()
-    assert argv == (bash, "--posix", "-o", "pipefail", "-c") and pipefail is True
-    done = subprocess.run(sb.posix_shell_argv("false | true"))
-    assert done.returncode == 1
-
-
-def test_sh_with_pipefail_is_used_when_there_is_no_bash(tmp_path, monkeypatch):
-    bash = _real_bash()
-    sh = _script(tmp_path / "sh", f'exec {bash} --posix "$@"\n')
-    monkeypatch.setattr(sb, "_BASH_CANDIDATES", ())
     monkeypatch.setattr(sb, "_POSIX_SH", sh)
     assert sb.posix_shell() == ((sh, "-o", "pipefail", "-c"), True)
+    assert subprocess.run(sb.posix_shell_argv("false | true")).returncode == 1
+
+
+def test_bash_posix_is_used_when_sh_lacks_pipefail(tmp_path, monkeypatch):
+    bash = _real_bash()
+    monkeypatch.setattr(sb, "_BASH_CANDIDATES", ("/nonexistent/bash", bash))
+    monkeypatch.setattr(sb, "_POSIX_SH", _sh_without_pipefail(tmp_path))
+    argv, pipefail = sb.posix_shell()
+    assert argv == (bash, "--posix", "-o", "pipefail", "-c") and pipefail is True
+    assert subprocess.run(sb.posix_shell_argv("false | true")).returncode == 1
+
+
+def test_the_real_host_shell_honours_pipefail():
+    argv, pipefail = sb.posix_shell()
+    assert pipefail is True, argv
+    assert subprocess.run(list(argv) + ["false | true"]).returncode == 1
+    if sys.platform == "darwin":
+        assert argv == ("/bin/sh", "-o", "pipefail", "-c")  # macOS /bin/sh is bash in POSIX mode
 
 
 def test_sh_without_pipefail_is_reported(tmp_path, monkeypatch):
-    # Refuses `-o pipefail` the way dash 0.5.11 does ("Illegal option -o pipefail", exit 2).
-    sh = _script(tmp_path / "sh", 'if [ "$1" = "-o" ]; then echo "Illegal option -o $2" >&2; exit 2; fi\nexec /bin/sh "$@"\n')
+    sh = _sh_without_pipefail(tmp_path)
     monkeypatch.setattr(sb, "_BASH_CANDIDATES", ())
     monkeypatch.setattr(sb, "_POSIX_SH", sh)
     assert sb.posix_shell() == ((sh, "-c"), False)
     assert sb.posix_shell_argv("ls") == [sh, "-c", "ls"]
+
+
+def test_neither_shell_reads_bash_env(tmp_path, monkeypatch):
+    marker = tmp_path / "bash_env_ran"
+    rc = tmp_path / "rc.sh"
+    rc.write_text(f"touch {marker}\n")
+    monkeypatch.setenv("BASH_ENV", str(rc))
+    monkeypatch.setenv("ENV", str(rc))
+    bash = _real_bash()
+    for argv in (sb.posix_shell()[0], (bash, "--posix", "-o", "pipefail", "-c")):
+        assert subprocess.run(list(argv) + ["true"]).returncode == 0
+        assert not marker.exists(), argv
 
 
 def test_an_accepted_but_ignored_option_is_not_pipefail(tmp_path, monkeypatch):
@@ -89,7 +121,11 @@ def test_resolved_once_per_process(monkeypatch):
     assert len(calls) == probes, calls
 
 
-def test_a_probe_that_raised_is_not_cached(monkeypatch):
+def test_a_probe_that_raised_is_not_cached(tmp_path, monkeypatch):
+    bash = _real_bash()
+    sh = _sh_with_pipefail(tmp_path, bash)
+    monkeypatch.setattr(sb, "_BASH_CANDIDATES", (bash,))
+    monkeypatch.setattr(sb, "_POSIX_SH", sh)
     real_run = subprocess.run
     raised = []
 
@@ -100,9 +136,28 @@ def test_a_probe_that_raised_is_not_cached(monkeypatch):
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", flaky_run)
-    bash = _real_bash()
-    monkeypatch.setattr(sb, "_BASH_CANDIDATES", (bash,))
-    sb.posix_shell()  # the bash probe raised: whatever this call used, it is not remembered
-    assert raised and sb._SHELL is None
+    # The sh probe raised, bash answered: used for this call, not remembered.
     assert sb.posix_shell() == ((bash, "--posix", "-o", "pipefail", "-c"), True)
+    assert raised and sb._SHELL is None
+    assert sb.posix_shell() == ((sh, "-o", "pipefail", "-c"), True)
     assert sb._SHELL is not None  # a probe that answered is cached
+
+
+def test_a_probe_killed_by_a_signal_is_not_cached(tmp_path, monkeypatch):
+    bash = _real_bash()
+    sh = _sh_with_pipefail(tmp_path, bash)
+    monkeypatch.setattr(sb, "_BASH_CANDIDATES", ())
+    monkeypatch.setattr(sb, "_POSIX_SH", sh)
+    real_run = subprocess.run
+    killed = []
+
+    def killed_once(args, **kwargs):
+        if not killed:
+            killed.append(True)
+            return subprocess.CompletedProcess(args, -9)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", killed_once)
+    assert sb.posix_shell() == ((sh, "-c"), False)  # no answer: ran without pipefail, once
+    assert sb._SHELL is None
+    assert sb.posix_shell() == ((sh, "-o", "pipefail", "-c"), True)

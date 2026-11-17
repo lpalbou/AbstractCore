@@ -1,11 +1,13 @@
 """Persistent shell session (backlog 0215)."""
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
 
 import pytest
 
-from abstractcore.tools.shell_session import ShellSessionRegistry
+from abstractcore.tools.shell_session import ShellCommandResult, ShellSession, ShellSessionRegistry
 
 _HAS_SHELL = bool(shutil.which("bash") or shutil.which("sh"))
 pytestmark = pytest.mark.skipif(not _HAS_SHELL, reason="no POSIX shell available")
@@ -283,15 +285,97 @@ def test_session_pipelines_use_pipefail(tmp_path) -> None:
         reg.close_all()
 
 
-def test_shell_exec_renders_pipeline_failure_and_missing_pipefail(tmp_path, monkeypatch) -> None:
+def test_shell_exec_renders_the_failure_like_execute_command(tmp_path) -> None:
     from abstractcore.tools import shell_tools
-    from abstractcore.tools.shell_session import ShellCommandResult
 
     out = shell_tools.shell_exec("sh -c 'exit 3' | cat", session_id="pf_render", working_directory=str(tmp_path))
     try:
         assert "exit_code: 3" in out
-        assert "no pipefail" not in out
+        assert out.endswith("(no output)\n❌ Command failed (exit code 3)")
+        assert "pipefail" not in out  # on, so nothing to warn about
+        ok = shell_tools.shell_exec("echo fine", session_id="pf_render")
+        assert "❌" not in ok and "fine" in ok
     finally:
         shell_tools.get_shell_session_registry().close_all()
-    rendered = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=False))
-    assert "this session's shell has no pipefail" in rendered
+
+
+def test_shell_exec_when_to_use_teaches_the_grouped_idioms() -> None:
+    from abstractcore.tools import shell_tools
+
+    w = shell_tools.shell_exec._tool_definition.when_to_use
+    assert "Never pipe into head" in w
+    assert "cmd | { grep pat || [ $? -eq 1 ]; }" in w and "cmd | { grep pat >/dev/null && echo y || echo n; }" in w
+
+
+def test_pipefail_survives_a_command_that_turns_it_off(tmp_path) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.pipefail is True
+        sess.run("set +o pipefail")
+        r = sess.run("false | true")
+        assert r.exit_code == 1 and r.pipefail is True
+    finally:
+        reg.close_all()
+
+
+@pytest.mark.skipif(not os.access("/bin/dash", os.X_OK), reason="no /bin/dash on this host")
+def test_a_real_dash_session_reports_what_it_measured(tmp_path) -> None:
+    # The session's pipefail is measured in the session, never assumed from the shell's name.
+    sess = ShellSession(session_id="dash_probe", shell_path="/bin/dash", cwd=str(tmp_path))
+    sess.start()
+    try:
+        r = sess.run("false | true")
+        honours = subprocess.run(["/bin/dash", "-c", "set -o pipefail 2>/dev/null && false | true"]).returncode == 1
+        assert sess.pipefail is honours and r.pipefail is honours
+        assert r.exit_code == (1 if honours else 0)
+    finally:
+        sess.close()
+
+
+def test_unknown_pipefail_is_said_as_unknown() -> None:
+    from abstractcore.tools import shell_tools
+
+    unknown = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=None))
+    assert "whether this shell has pipefail is unknown" in unknown
+    off = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=False))
+    assert "this shell has no pipefail" in off
+    on = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=True))
+    assert "pipefail" not in on
+
+
+def test_start_probe_that_times_out_leaves_pipefail_unknown(tmp_path, monkeypatch) -> None:
+    real = ShellSession._run_raw
+
+    def slow_probe(self, command, *, timeout_s):
+        if command == "false | true":
+            return ShellCommandResult(stdout="", exit_code=None, timed_out=True)
+        return real(self, command, timeout_s=timeout_s)
+
+    monkeypatch.setattr(ShellSession, "_run_raw", slow_probe)
+    sess = ShellSession(session_id="slow_probe", shell_path=shutil.which("bash") or "/bin/sh", cwd=str(tmp_path))
+    sess.start()
+    try:
+        assert sess.pipefail is None
+    finally:
+        sess.close()
+
+
+def test_long_failing_session_output_keeps_its_tail(tmp_path) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        # ~2 MB, then the error at the very end: past the reader's head cap (bounded mode).
+        cmd = "awk 'BEGIN { for (i = 0; i < 200000; i++) print \"filler\" i }'; echo FINAL_SESSION_ERROR; (exit 2)"
+        r = sess.run(cmd, timeout_s=30)
+        assert r.exit_code == 2 and r.truncated is True
+        assert "FINAL_SESSION_ERROR" in r.stdout and "filler0\n" in r.stdout
+        assert "chars omitted) ..." in r.stdout
+        # Just over the preview cap (complete in the reader): same split.
+        r = sess.run("awk 'BEGIN { for (i = 0; i < 2800; i++) print \"mid\" i }'; echo FINAL_SMALL_ERROR; (exit 4)", timeout_s=30)
+        assert r.exit_code == 4 and "FINAL_SMALL_ERROR" in r.stdout and "mid0\n" in r.stdout
+        # A successful long output keeps its head only (unchanged).
+        ok = sess.run("awk 'BEGIN { for (i = 0; i < 200000; i++) print \"filler\" i }'; echo FINAL_OK", timeout_s=30)
+        assert ok.exit_code == 0 and "FINAL_OK" not in ok.stdout
+    finally:
+        reg.close_all()

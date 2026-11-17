@@ -50,8 +50,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
+from .command_verdict import head_and_tail, join_head_and_tail
+
 _DEFAULT_TIMEOUT_S = 120.0
 _MAX_OUTPUT_CHARS = 20000
+# On a failing command the preview keeps its first quarter and its last three quarters.
+_FAILURE_TAIL_CHARS = _MAX_OUTPUT_CHARS - _MAX_OUTPUT_CHARS // 4
 _STARTUP_DRAIN_TIMEOUT_S = 5.0
 # PTY read size: 64 KiB keeps big-output commands to few syscalls/queue hops (small reads made a
 # multi-MB command hundreds of round-trips). The reader is event-driven — run() wakes the instant a
@@ -107,8 +111,9 @@ class ShellSession:
     # None = no workspace policy (library use). Fixed at start: a `cd` cannot leave it.
     sandbox: Any = field(default=None, repr=False)
     sandbox_key: str = ""
-    # Measured in THIS session at start (a failing first stage must decide the status).
-    pipefail: bool = False
+    # Measured in THIS session at start (a failing first stage must decide the status) and
+    # re-asserted after every command. None = unknown (the measurement did not finish).
+    pipefail: Optional[bool] = None
 
     def start(self, *, env: Optional[Dict[str, str]] = None) -> None:
         import pty
@@ -188,7 +193,7 @@ class ShellSession:
         # answer is what this session's own shell does, not an assumption about its name.
         self._run_raw("(set -o pipefail) 2>/dev/null && set -o pipefail", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
         probe = self._run_raw("false | true", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
-        self.pipefail = probe.exit_code == 1
+        self.pipefail = {1: True, 0: False}.get(probe.exit_code) if not probe.timed_out else None
 
     def is_alive(self) -> bool:
         if self._pid is None or self._closed:
@@ -202,46 +207,53 @@ class ShellSession:
         except Exception:
             return True
 
-    def _read_until_sentinel(self, sentinel: str, *, deadline: float) -> tuple[str, Optional[int], bool]:
-        """Accumulate output until `sentinel:<code>\\n` appears. Returns (output, exit_code, timed_out).
+    def _read_until_sentinel(
+        self, sentinel: str, *, deadline: float
+    ) -> tuple[str, Optional[int], bool, Optional[str], int]:
+        """Accumulate output until `sentinel:<code>\\n` appears. Returns
+        (output, exit_code, timed_out, tail, total): `tail` is None when `output` is complete,
+        else the last chars before the sentinel kept once the head stopped growing; `total` is
+        the number of output chars before the sentinel.
 
         Bounded in BOTH cpu and memory (adversarial-review hardening):
         - Incremental marker search (a search offset), so a large output is scanned once — O(n),
           not O(n²) which turned a finished big-output command into a FALSE timeout.
         - The accumulated buffer is capped: once output exceeds a head cap we stop growing it and
-          keep only a small rolling tail for marker detection, so multi-hundred-MB output cannot
-          blow up the reader's heap. `_run_raw` applies the final `_MAX_OUTPUT_CHARS` preview cap.
+          keep only a rolling tail (marker detection + the failure preview's tail), so
+          multi-hundred-MB output cannot blow up the reader's heap. `_run_raw` applies the final
+          `_MAX_OUTPUT_CHARS` preview cap.
         """
         marker = sentinel + ":"
         head_cap = _MAX_OUTPUT_CHARS + 4096
-        window = max(4096, 4 * len(marker))
+        window = max(4096, 4 * len(marker)) + _FAILURE_TAIL_CHARS
         head = ""            # bounded output capture (<= head_cap)
         head_search_from = 0  # incremental find offset into `head`
         tail = ""            # rolling last `window` chars once we stop growing head
+        received = 0         # chars received in total
         truncated = False
 
-        def _finish(out: str, after: str) -> tuple[str, Optional[int], bool]:
-            code_str = after.split("\n", 1)[0].strip()
+        def _code(after: str) -> Optional[int]:
             try:
-                code: Optional[int] = int(code_str)
+                return int(after.split("\n", 1)[0].strip())
             except ValueError:
-                code = None
+                return None
+
+        def _strip_sentinel_newline(text: str) -> str:
             # The sentinel printf prepends a newline; drop the single trailing newline it added.
-            if out.endswith("\n"):
-                out = out[:-1]
-            return self._normalize(out), code, False
+            return text[:-1] if text.endswith("\n") else text
 
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._degraded = True
-                return self._normalize(head), None, True
+                return self._normalize(head), None, True, None, len(head)
             try:
                 chunk = self._chunks.get(timeout=min(remaining, 0.5))
             except queue.Empty:
                 continue
             if chunk is _EOF:
-                return self._normalize(head), None, False
+                return self._normalize(head), None, False, None, len(head)
+            received += len(chunk)
 
             if not truncated:
                 head += chunk
@@ -252,7 +264,8 @@ class ShellSession:
                         # Exit-code newline not fully arrived; wait, but don't rescan from 0.
                         head_search_from = idx
                         continue
-                    return _finish(head[:idx], after)
+                    out = self._normalize(_strip_sentinel_newline(head[:idx]))
+                    return out, _code(after), False, None, len(out)
                 head_search_from = len(head)
                 if len(head) > head_cap:
                     # Switch to bounded mode: freeze the captured head, keep only a rolling tail.
@@ -266,13 +279,10 @@ class ShellSession:
                     if "\n" not in after:
                         continue
                     # Middle was dropped; return the captured head (‹_run_raw› adds the truncation
-                    # note since head_cap > _MAX_OUTPUT_CHARS) and the exit code from the tail.
-                    code_str = after.split("\n", 1)[0].strip()
-                    try:
-                        code = int(code_str)
-                    except ValueError:
-                        code = None
-                    return self._normalize(head), code, False
+                    # note since head_cap > _MAX_OUTPUT_CHARS), the kept tail and the exit code.
+                    total = received - (len(tail) - idx)
+                    kept = self._normalize(_strip_sentinel_newline(tail[:idx]))
+                    return self._normalize(head), _code(after), False, kept, total
 
     @staticmethod
     def _normalize(text: str) -> str:
@@ -284,7 +294,10 @@ class ShellSession:
 
     def _run_raw(self, command: str, *, timeout_s: float) -> ShellCommandResult:
         sentinel = f"__ABSTRACT_SENTINEL_{uuid.uuid4().hex}__"
-        printf = f"printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
+        printf = f"printf '\\n%s:%s\\n' '{sentinel}' \"$?\""
+        # A command may turn pipefail off (`set +o pipefail`); the session puts it back after
+        # the exit code is printed, so the next command runs with what the session reports.
+        printf += "; set -o pipefail\n" if self.pipefail else "\n"
         # NEWLINE sentinel: the printf runs as its own statement on the line AFTER the command, so
         # multi-line commands, heredocs (`cat <<EOF … EOF`), pipelines, and quoted blocks stay
         # syntactically intact (a same-line `; printf` would collide with a heredoc terminator or an
@@ -295,9 +308,19 @@ class ShellSession:
         line = printf if not command else f"{command}\n{printf}"
         self._write(line)
         deadline = time.monotonic() + max(1.0, float(timeout_s))
-        out, code, timed_out = self._read_until_sentinel(sentinel, deadline=deadline)
+        out, code, timed_out, tail, total = self._read_until_sentinel(sentinel, deadline=deadline)
         truncated = False
-        if len(out) > _MAX_OUTPUT_CHARS:
+        if code not in (None, 0) and (tail is not None or len(out) > _MAX_OUTPUT_CHARS):
+            # A failing command says why at the END: keep its head AND its tail (the same split
+            # as execute_command). `tail` is what the reader kept once it stopped growing `out`.
+            if tail is None:
+                out, truncated = head_and_tail(out, limit=_MAX_OUTPUT_CHARS)
+            else:
+                head_part = out[: _MAX_OUTPUT_CHARS // 4]
+                tail_part = tail[-_FAILURE_TAIL_CHARS:]
+                out = join_head_and_tail(head_part, tail_part, max(0, total - len(head_part) - len(tail_part)))
+                truncated = True
+        elif len(out) > _MAX_OUTPUT_CHARS:
             #[WARNING:TRUNCATION] bounded session-command preview for the model
             out = out[:_MAX_OUTPUT_CHARS].rstrip() + "\n… (truncated; full output exceeded the preview bound)"
             truncated = True

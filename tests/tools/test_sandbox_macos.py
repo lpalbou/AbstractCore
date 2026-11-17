@@ -337,4 +337,18 @@ def test_sandboxed_pipeline_success_and_sigpipe(t, posture, default_mode):
     assert res["success"] is True and res["return_code"] == 0 and res["stdout"] == "b\n", res["rendered"]
     res, _ = _run(t, "yes | head -n 1", stamp)
     assert res["success"] is False and res["return_code"] == 141, res["rendered"]
-    assert "an earlier command was cut off" in res["error"]
+    assert "killed by SIGPIPE" in res["error"]
+
+
+def test_sandboxed_call_resolves_the_shell_once(t, monkeypatch):
+    calls = []
+    answers = iter([(("/bin/sh", "-c"), False), (("/bin/sh", "-o", "pipefail", "-c"), True)])
+
+    def flaky():
+        calls.append(1)
+        return next(answers)
+
+    monkeypatch.setattr(sb, "posix_shell", flaky)
+    res, _ = _run(t, "sh -c 'exit 3' | cat", _stamp(t))
+    assert len(calls) == 1
+    assert res["pipefail"] is False and res["return_code"] == 0, res["rendered"]

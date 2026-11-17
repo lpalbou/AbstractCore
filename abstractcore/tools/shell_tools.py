@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .command_verdict import NO_PIPEFAIL_NOTE, UNKNOWN_PIPEFAIL_NOTE, command_failure_sentence
 from .core import tool
 from .sandbox import KIND_UNSANDBOXED, sandbox_for_tool_call
 from .shell_session import (
@@ -72,13 +73,15 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
         )
     if result.exit_code is not None:
         parts.append(f"exit_code: {result.exit_code}")
-    if result.pipefail is False:
-        parts.append(
-            "[this session's shell has no pipefail: a pipeline's exit code is its last command's "
-            "only, so an earlier failing stage is not reported]"
-        )
+        # Same verdict wording as execute_command (exit code only, output never scanned).
+        if result.pipefail is False:
+            parts.append(NO_PIPEFAIL_NOTE)
+        elif result.pipefail is None:
+            parts.append(UNKNOWN_PIPEFAIL_NOTE)
     out = result.stdout if result.stdout else "(no output)"
     parts.append(out)
+    if result.exit_code not in (None, 0):
+        parts.append(f"❌ {command_failure_sentence(int(result.exit_code))}")
     return "\n".join(parts)
 
 
@@ -89,9 +92,9 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
         "(never survives a host restart)."
     ),
     when_to_use=(
-        "Multi-step shell workflows where state must persist: activate a venv then run tools in it, "
-        "cd and work there, start a background process (`&`) and inspect it later. A 'new shell "
-        "session' notice in output means prior state is gone."
+        "Stateful shell work (venv, cd, background & jobs); a 'new shell session' notice means "
+        "prior state is gone. Never pipe into head. Group grep tests: cmd | { grep pat || [ $? -eq 1 ]; }, "
+        "cmd | { grep pat >/dev/null && echo y || echo n; }"
     ),
     # Side-effect tag for consumers (abstractagent repeat-guard reads
     # ToolDefinition.tags); mirrors tools/inventory.py — test-pinned.

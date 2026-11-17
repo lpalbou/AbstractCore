@@ -710,10 +710,11 @@ Command = Union[str, Sequence[str]]
 
 # A pipeline's exit status is its LAST stage's without pipefail: `cargo build 2>&1 | grep
 # error | head` exited 0 while the build failed, and the tool reported success (2026-11-17).
-# String commands therefore run with pipefail, in bash when the host has it. `--posix` keeps
-# the semantics of macOS /bin/sh (bash in POSIX mode) and, unlike plain `bash -c`, never
-# sources $BASH_ENV. Without bash, /bin/sh gets `-o pipefail` only when it honours it
-# (dash shipped without it for years; busybox ash has it); the caller reports the answer.
+# String commands therefore run with pipefail: in /bin/sh itself when it honours the option
+# (macOS /bin/sh is bash in POSIX mode; Ubuntu's dash 0.5.12 and busybox ash have it), so each
+# platform keeps its own /bin/sh semantics; else in `bash --posix` (older dash lacks it).
+# Neither reads a startup file for `-c`: /bin/sh and `--posix` never source $BASH_ENV (plain
+# `bash -c` does), and $ENV is only read by interactive shells. The caller reports the answer.
 _BASH_CANDIDATES: Tuple[str, ...] = ("/bin/bash", "/usr/bin/bash")
 _POSIX_SH = "/bin/sh"
 _SHELL_LOCK = threading.Lock()
@@ -723,7 +724,8 @@ _SHELL: Optional[Tuple[Tuple[str, ...], bool]] = None
 def _honours_pipefail(shell_argv: Sequence[str]) -> Optional[bool]:
     """True when ``shell_argv + ["false | true"]`` exits 1: the option is accepted AND the
     failing first stage decides the status (an unknown option exits 2 in dash). None when
-    the probe itself could not run (fork failure, timeout): no answer, so nothing to cache."""
+    the probe gave no answer (it could not run, timed out, or a signal killed it): nothing
+    to cache."""
     import subprocess
 
     try:
@@ -736,27 +738,24 @@ def _honours_pipefail(shell_argv: Sequence[str]) -> Optional[bool]:
         )
     except Exception:
         return None
+    if done.returncode < 0:
+        return None
     return done.returncode == 1
 
 
 def _resolve_posix_shell() -> Tuple[Tuple[Tuple[str, ...], bool], bool]:
     """``((argv prefix, pipefail), conclusive)``. Not conclusive when a probe that could have
-    changed the choice raised: the caller uses the answer for this call and probes again."""
+    changed the choice gave no answer: the caller uses the answer for this call and probes
+    again next time."""
     conclusive = True
-    for bash in _BASH_CANDIDATES:
-        if os.path.isfile(bash) and os.access(bash, os.X_OK):
-            argv = (bash, "--posix", "-o", "pipefail", "-c")
-            ok = _honours_pipefail(argv)
-            if ok:
-                return (argv, True), conclusive
-            if ok is None:
-                conclusive = False
-    argv = (_POSIX_SH, "-o", "pipefail", "-c")
-    ok = _honours_pipefail(argv)
-    if ok:
-        return (argv, True), conclusive
-    if ok is None:
-        conclusive = False
+    candidates = [(_POSIX_SH, "-o", "pipefail", "-c")]
+    candidates += [(bash, "--posix", "-o", "pipefail", "-c") for bash in _BASH_CANDIDATES if os.path.isfile(bash) and os.access(bash, os.X_OK)]
+    for argv in candidates:
+        ok = _honours_pipefail(argv)
+        if ok:
+            return (argv, True), conclusive
+        if ok is None:
+            conclusive = False
     return ((_POSIX_SH, "-c"), False), conclusive
 
 
@@ -850,14 +849,25 @@ class Sandbox:
                 base[key] = tmp
         return base
 
-    def wrap(self, command: Command, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> Tuple[List[str], Dict[str, str]]:
+    def wrap(
+        self,
+        command: Command,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        *,
+        shell: Optional[Sequence[str]] = None,
+    ) -> Tuple[List[str], Dict[str, str]]:
         """(argv, env) to pass to ``subprocess.Popen(argv, shell=False, cwd=cwd, env=env)``.
-        A string command runs through :func:`posix_shell` (bash with pipefail when the host
-        has it); an argv list runs as given. Raises SandboxError when this sandbox refuses
-        commands (kind none): callers must check ``refuses`` first."""
+        A string command runs through ``shell`` (an argv prefix ending in ``-c``), by default
+        :func:`posix_shell` (pipefail when the host's shells have it); an argv list runs as
+        given. Raises SandboxError when this sandbox refuses commands (kind none): callers
+        must check ``refuses`` first."""
         if self.refuses:
             raise SandboxError(self.refusal())
-        argv = posix_shell_argv(command) if isinstance(command, str) else [str(a) for a in command]
+        if isinstance(command, str):
+            argv = (list(shell) if shell else list(posix_shell()[0])) + [command]
+        else:
+            argv = [str(a) for a in command]
         if not argv:
             raise SandboxError("empty command")
         return list(self._prefix) + argv, self.env_for(env)

@@ -251,6 +251,9 @@ def test_profile_never_parses_the_command(tree, pinned_shell):
     # An argv list runs as given (no shell, no pipefail prefix).
     argv, _ = box.wrap(["ls", "-la"])
     assert argv == ["/usr/bin/sandbox-exec", "-p", "PROFILE", "ls", "-la"]
+    # The caller's already-resolved shell is used as given (one resolution per call).
+    argv, _ = box.wrap("ls", shell=("/x/sh", "-o", "pipefail", "-c"))
+    assert argv == ["/usr/bin/sandbox-exec", "-p", "PROFILE", "/x/sh", "-o", "pipefail", "-c", "ls"]
 
 
 # --- bwrap / Landlock rule generation ----------------------------------------------------

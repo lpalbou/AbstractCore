@@ -13451,39 +13451,15 @@ except Exception:
 # work belongs in a background process the caller polls.
 EXECUTE_COMMAND_MAX_TIMEOUT_S = 600.0
 
-# Said in the result of a POSIX shell that has no pipefail, so the weaker verdict is visible.
-_NO_PIPEFAIL_NOTE = (
-    "Note: this shell has no pipefail; a pipeline's exit code is its last command's only, "
-    "so an earlier failing stage is not reported."
-)
-
-
-def _command_failure_sentence(return_code: int) -> str:
-    """The failure verdict of a non-zero exit, from the exit code alone (the output is
-    never scanned). 141 = 128 + SIGPIPE; a negative code is a signal that killed the
-    shell itself."""
-    import signal as _signal
-
-    sentence = f"Command failed (exit code {return_code})"
-    sigpipe = int(getattr(_signal, "SIGPIPE", 13))
-    if return_code in (128 + sigpipe, -sigpipe):
-        return (
-            f"{sentence}. A later pipeline stage (e.g. `head`) stopped reading, so an earlier "
-            "command was cut off and did not finish; rerun without the truncating stage if its "
-            "completion matters."
-        )
-    if return_code < 0:
-        try:
-            name = _signal.Signals(-return_code).name
-        except Exception:
-            name = f"signal {-return_code}"
-        return f"{sentence}: terminated by {name}"
-    return sentence
+# One verdict for execute_command and shell_exec (exit code only, output never scanned).
+from .command_verdict import NO_PIPEFAIL_NOTE as _NO_PIPEFAIL_NOTE  # noqa: E402
+from .command_verdict import command_failure_sentence as _command_failure_sentence  # noqa: E402
+from .command_verdict import head_and_tail as _head_and_tail  # noqa: E402
 
 
 @tool(
     description="Run a shell command; pipelines use pipefail, so any failing stage fails the command and the result gives the real exit code with stdout and stderr.",
-    when_to_use="Output is already previewed for you: never pipe into head (it cuts the command off). After a pipe use grep pat >/dev/null, not grep -q. If grep may match nothing: cmd | { grep pat || true; }, never cmd | grep pat || true.",
+    when_to_use="Output is already previewed: never pipe into head (it cuts the command off). Keep grep tests in a group so cmd's failure still counts: cmd | { grep pat || [ $? -eq 1 ]; } allows no match; cmd | { grep pat >/dev/null && echo y || echo n; }",
     tags=["mutating"],
     # Round 12: the host stamps the run's workspace set here (paths only); the command runs
     # inside the OS sandbox built from it (abstractcore.tools.sandbox). Never model-facing.
@@ -13498,7 +13474,7 @@ def _command_failure_sentence(return_code: int) -> str:
         {
             "description": "Filter a build's errors: a failing build still fails the command, no match is fine, no `| head` needed",
             "arguments": {
-                "command": "cargo build 2>&1 | { grep -E '^error' -A 7 || true; }"
+                "command": "cargo build 2>&1 | { grep -E '^error' -A 7 || [ $? -eq 1 ]; }"
             }
         },
         {
@@ -13527,17 +13503,19 @@ def execute_command(
     host's scrubbed environment and a private TMPDIR; with no sandbox available the command is
     refused (success=False, one sentence) unless the host allowed unsandboxed commands.
 
-    On POSIX a string command runs in ``bash --posix -o pipefail -c`` (or ``/bin/sh`` with
-    pipefail when it supports it; the ``pipefail`` result field says which), so a pipeline
-    fails when any stage fails: ``cargo build 2>&1 | grep error`` reports cargo's exit code,
-    and ``grep`` finding nothing exits 1. When no match is acceptable, write
-    ``cmd | { grep pat || true; }`` (cmd's failure still counts); ``cmd | grep pat || true``
-    would hide cmd's failure again. After a pipe, test for a match with ``grep pat >/dev/null``,
-    never ``grep -q``: it exits at the first match, the producer gets SIGPIPE (141) and the
-    pipeline fails. A non-zero exit is ``success=False`` with "Command failed (exit code N)"
-    and the full stdout/stderr (a long failing output keeps its head AND its tail in the
-    preview); exit 141 means a later stage such as ``head`` stopped reading and cut an earlier
-    command off. Output is already captured, previewed and kept in full by the tool, so piping
+    On POSIX a string command runs with pipefail (``/bin/sh -o pipefail -c`` when that shell
+    supports it, else ``bash --posix -o pipefail -c``; the ``pipefail`` result field says
+    whether pipefail is on), so a pipeline fails when any stage fails:
+    ``cargo build 2>&1 | grep error`` reports cargo's exit code, and ``grep`` finding nothing
+    exits 1. Keep grep tests inside a group so the producer's failure still counts:
+    ``cmd | { grep pat || [ $? -eq 1 ]; }`` accepts no match (grep's own errors, exit 2, still
+    fail), and ``cmd | { grep pat >/dev/null && echo yes || echo no; }`` tests for a match.
+    Ungrouped, ``cmd | grep pat || true`` and ``cmd | grep pat >/dev/null && echo yes || echo
+    no`` hide cmd's failure, and ``cmd | grep -q pat`` fails with 141 once grep stops reading.
+    A non-zero exit is ``success=False`` with "Command failed (exit code N)" and the full
+    stdout/stderr (a long failing output keeps its head AND its tail in the preview); exit 141
+    is a process killed by SIGPIPE, usually cut off by a stage such as ``head`` that stopped
+    reading. Output is already captured, previewed and kept in full by the tool, so piping
     into ``head`` to shorten it is unnecessary.
 
     Args:
@@ -13716,7 +13694,7 @@ def execute_command(
             working_dir = None
 
         # Round 12: the OS sandbox this command runs inside (never a parse of the command).
-        from .sandbox import KIND_UNSANDBOXED, posix_shell, posix_shell_argv, refusal_result, sandbox_for_tool_call
+        from .sandbox import KIND_UNSANDBOXED, posix_shell, refusal_result, sandbox_for_tool_call
 
         sandbox = sandbox_for_tool_call(_sandbox)
         if sandbox.refuses:
@@ -13731,14 +13709,15 @@ def execute_command(
         # POSIX string commands run with pipefail (any failing pipeline stage fails the
         # command), sandboxed or not; the same cached shell choice backs sandbox.wrap. The
         # result reports whether this shell had it. Windows keeps cmd.exe via shell=True.
+        # Resolved ONCE for this call, so the argv and the reported field always agree.
         is_posix = os.name == "posix"
-        pipefail = bool(posix_shell()[1]) if is_posix else False
+        shell_prefix, pipefail = posix_shell() if is_posix else ((), False)
         if sandbox.kind == KIND_UNSANDBOXED:
-            popen_cmd: Any = posix_shell_argv(command) if is_posix else command
+            popen_cmd: Any = (list(shell_prefix) + [command]) if is_posix else command
             popen_shell = not is_posix
             popen_env = sandbox.env_for() if sandbox.spec is not None else None
         else:
-            popen_cmd, popen_env = sandbox.wrap(command, str(working_dir) if working_dir else None)
+            popen_cmd, popen_env = sandbox.wrap(command, str(working_dir) if working_dir else None, shell=shell_prefix)
             popen_shell = False
         sandbox_fields: Dict[str, Any] = {"sandbox": sandbox.describe()} if report_sandbox else {}
 
@@ -13840,27 +13819,12 @@ def execute_command(
 
             failed = result.returncode != 0
 
-            def _failure_preview(text: str, *, limit: int, name: str) -> tuple[str, bool]:
-                # A failing command usually says why at the END of its output (the
-                # compiler's last error, the test summary), so a long failing output keeps
-                # its head AND its tail within the same budget.
-                if len(text) <= limit:
-                    return text, False
-                head, _ = _truncate(text, limit=limit // 4)
-                tail, _ = _keep_tail(text, limit=limit - limit // 4)
-                omitted = len(text) - len(head) - len(tail)
-                return (
-                    f"{head}\n... ({omitted} chars omitted of {len(text)}; the full {name} is in "
-                    f"the result's `{name}` field; the end follows) ...\n{tail}",
-                    True,
-                )
-
             if capture_output:
                 if stdout_full:
                     # Keep the rendered preview bounded for LLM usability. Full output is still returned
                     # in structured fields so higher layers can store it durably as evidence.
                     if failed:
-                        stdout_preview, stdout_truncated = _failure_preview(stdout_full, limit=20000, name="stdout")
+                        stdout_preview, stdout_truncated = _head_and_tail(stdout_full, limit=20000)
                     else:
                         stdout_preview, stdout_truncated = _truncate(stdout_full, limit=20000)
                         if stdout_truncated:
@@ -13869,7 +13833,7 @@ def execute_command(
 
                 if stderr_full:
                     if failed:
-                        stderr_preview, stderr_truncated = _failure_preview(stderr_full, limit=5000, name="stderr")
+                        stderr_preview, stderr_truncated = _head_and_tail(stderr_full, limit=5000)
                     else:
                         stderr_preview, stderr_truncated = _truncate(stderr_full, limit=5000)
                         if stderr_truncated:
