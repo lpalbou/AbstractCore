@@ -109,6 +109,8 @@ class ShellCommandResult:
     # The command ended the session shell itself (`exit`, `set -e` then a failure, a sourced
     # script that exits); `exit_code` is then the shell's own exit status (None if unknown).
     session_ended: bool = False
+    # The status line arrived but carried no readable exit code: never a success.
+    exit_code_unreadable: bool = False
 
 
 @dataclass
@@ -133,6 +135,7 @@ class ShellSession:
     # re-asserted after every command. None = unknown (the measurement did not finish).
     pipefail: Optional[bool] = None
     _exit_status: Optional[int] = field(default=None, repr=False)  # set once the shell ended
+    _reap_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def start(self, *, env: Optional[Dict[str, str]] = None) -> None:
         import pty
@@ -184,6 +187,10 @@ class ShellSession:
             pass
 
         def _drain() -> None:
+            # Line endings are normalised HERE, once, so every length the readers compute (the
+            # omitted count of a long output) is on the text the caller sees. A `\r\n` split
+            # across two reads is still one newline.
+            pending_cr = False
             while True:
                 try:
                     data = os.read(master_fd, _READ_CHUNK_BYTES)
@@ -191,7 +198,11 @@ class ShellSession:
                     break  # EIO on child exit
                 if not data:
                     break
-                self._chunks.put(data.decode("utf-8", errors="replace"))
+                text = data.decode("utf-8", errors="replace")
+                if pending_cr and text.startswith("\n"):
+                    text = text[1:]
+                pending_cr = text.endswith("\r")
+                self._chunks.put(text.replace("\r\n", "\n").replace("\r", "\n"))
             self._chunks.put(_EOF)
 
         self._reader = threading.Thread(target=_drain, daemon=True)
@@ -215,16 +226,33 @@ class ShellSession:
         self.pipefail = {1: True, 0: False}.get(probe.exit_code) if not probe.timed_out else None
 
     def is_alive(self) -> bool:
-        if self._pid is None or self._closed:
+        with self._reap_lock:
+            pid = self._pid
+            if pid is None or self._closed:
+                return False
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                self._pid = None
+                return False
+            except Exception:
+                return True
+            if done == 0:
+                return True  # waitpid returns (0, 0) while alive
+            # It exited and THIS call reaped it: keep its status for the command that ended it
+            # (a concurrent run() reports it), end its group at once, and forget the pid so
+            # close() can never signal a process that reuses it.
+            self._exit_status = os.waitstatus_to_exitcode(status)
+            self._kill_group(pid)
+            self._pid = None
             return False
+
+    @staticmethod
+    def _kill_group(pid: int) -> None:
         try:
-            done, _ = os.waitpid(self._pid, os.WNOHANG)
-            # waitpid returns (0, 0) while alive; (pid, status) once it exited.
-            return done == 0
-        except ChildProcessError:
-            return False
+            os.killpg(pid, signal.SIGKILL)  # pty.fork made the shell its group's leader
         except Exception:
-            return True
+            pass
 
     def _read_until_sentinel(self, sentinel: str, *, deadline: float) -> "_Read":
         """Accumulate output until `sentinel:<code>[:<pipefail re-asserted>]\\n` appears.
@@ -322,18 +350,22 @@ class ShellSession:
 
     def _run_raw(self, command: str, *, timeout_s: float) -> ShellCommandResult:
         sentinel = f"__ABSTRACT_SENTINEL_{uuid.uuid4().hex}__"
+        # The status line uses NO shell variable (a `readonly` or `set -u` one cannot refuse it)
+        # and survives a command line the caller left open:
+        # - an EMPTY line first ends a trailing `\` continuation;
+        # - `(exit $?) && :` keeps the command's status AND absorbs a trailing `&&`, `||` or
+        #   `|` (`false &&` + it = false's status; `true ||` + it = 0); under `set -e` a failing
+        #   `&&` list never ends the shell;
+        # - then ONE printf prints the status (and, when the session has pipefail, whether
+        #   this shell still accepts it, measured in a subshell), and pipefail is put back
+        #   afterwards (`set +o pipefail`, `exec dash`), silently.
         if self.pipefail:
-            # A command may turn pipefail off (`set +o pipefail`) or replace the shell (`exec
-            # dash`): the session keeps the command's exit code, puts pipefail back (silently;
-            # tried in a subshell first) and prints both on ONE sentinel line (`:1` / `:0`), so a
-            # shell that refuses the option is re-measured instead of still being reported as
-            # having it. Nothing runs after the sentinel, so even `set -x` traces stay before it.
             printf = (
-                "__abstract_rc=$?; { (set -o pipefail) 2>/dev/null && set -o pipefail && __abstract_pf=1; } "
-                f"|| __abstract_pf=0; printf '\\n%s:%s:%s\\n' '{sentinel}' \"$__abstract_rc\" \"$__abstract_pf\"\n"
+                f"\n(exit $?) && :; printf '\\n%s:%s:%s\\n' '{sentinel}' \"$?\" "
+                "\"$(set -o pipefail 2>/dev/null && echo 1 || echo 0)\"; set -o pipefail 2>/dev/null || :\n"
             )
         else:
-            printf = f"printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
+            printf = f"\n(exit $?) && :; printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
         # NEWLINE sentinel: the printf runs as its own statement on the line AFTER the command, so
         # multi-line commands, heredocs (`cat <<EOF … EOF`), pipelines, and quoted blocks stay
         # syntactically intact (a same-line `; printf` would collide with a heredoc terminator or an
@@ -367,24 +399,32 @@ class ShellSession:
             #[WARNING:TRUNCATION] bounded session-command preview for the model
             out = out[:_MAX_OUTPUT_CHARS].rstrip() + "\n… (truncated; full output exceeded the preview bound)"
             truncated = True
-        return ShellCommandResult(stdout=out, exit_code=code, timed_out=r.timed_out, truncated=truncated, session_ended=r.eof)
+        return ShellCommandResult(
+            stdout=out,
+            exit_code=code,
+            timed_out=r.timed_out,
+            truncated=truncated,
+            session_ended=r.eof,
+            exit_code_unreadable=code is None and not unfinished,
+        )
 
     def _reap(self) -> Optional[int]:
-        """The ended shell's exit status (reaped, so it leaves no zombie). None if unknown."""
-        if self._pid is None:
-            return None
-        deadline = time.monotonic() + 2.0
-        while True:
+        """The ended shell's exit status. Its process group is killed while the exited shell
+        (a zombie) still holds the pid, then it is reaped and the pid forgotten, so close() can
+        never signal a process that reuses it. A concurrent is_alive() that reaped first left
+        the status in `_exit_status`."""
+        with self._reap_lock:
+            pid = self._pid
+            if pid is None:
+                return self._exit_status
+            self._kill_group(pid)
             try:
-                done, status = os.waitpid(self._pid, os.WNOHANG)
-            except ChildProcessError:
-                return self._exit_status
-            if done:
+                _, status = os.waitpid(pid, 0)
                 self._exit_status = os.waitstatus_to_exitcode(status)
-                return self._exit_status
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.02)
+            except ChildProcessError:
+                pass
+            self._pid = None
+            return self._exit_status
 
     def run(self, command: str, *, timeout_s: float = _DEFAULT_TIMEOUT_S) -> ShellCommandResult:
         """Run one command in the persistent session; returns its output + exit code.
@@ -417,7 +457,9 @@ class ShellSession:
             pass
         sync = f"__ABSTRACT_SYNC_{uuid.uuid4().hex}__"
         try:
-            self._write(f"printf '\\n%s\\n' '{sync}'\n")
+            # The Ctrl-C discarded the pending status line, and with it the pipefail re-assert.
+            reassert = "set -o pipefail 2>/dev/null || :; " if self.pipefail else ""
+            self._write(f"{reassert}printf '\\n%s\\n' '{sync}'\n")
         except Exception:
             return
         deadline = time.monotonic() + max(1.0, float(timeout_s))
@@ -461,6 +503,7 @@ class ShellSession:
             idle = max(0.05, float(idle_s))
             out = ""
             got_any = False
+            ended = False
             while True:
                 now = time.monotonic()
                 if now >= deadline:
@@ -474,6 +517,7 @@ class ShellSession:
                         break
                     continue
                 if chunk is _EOF:
+                    ended = True
                     break
                 out += chunk
                 got_any = True
@@ -485,14 +529,19 @@ class ShellSession:
                 #[WARNING:TRUNCATION] bounded interactive-read preview for the model
                 out = out[:max_chars].rstrip() + "\n… (truncated; full output exceeded the preview bound)"
                 truncated = True
+            if ended:
+                # The input ended the shell (`exit 3` typed into it): its status, reaped.
+                return ShellCommandResult(stdout=out, exit_code=self._reap(), truncated=truncated, session_ended=True)
             return ShellCommandResult(stdout=out, exit_code=None, timed_out=False, truncated=truncated)
 
     def close(self) -> None:
         self._closed = True
-        pid = self._pid
         fd = self._master_fd
         # Kill the whole process group (the PTY session leader), reaping foreground + background
         # children so nothing is orphaned; then reap the shell to avoid a zombie.
+        with self._reap_lock:
+            pid = self._pid
+            self._pid = None
         if pid is not None:
             try:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)

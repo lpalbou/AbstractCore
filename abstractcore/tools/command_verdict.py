@@ -32,20 +32,32 @@ def command_failure_sentence(return_code: int) -> str:
             "was writing to a pipe whose reader stopped early (for example `head` or `grep -q`), "
             "so it was cut off before finishing; rerun without that stage if its completion matters."
         )
-    if return_code < 0:
-        try:
-            name = signal.Signals(-return_code).name
-        except Exception:
-            name = f"signal {-return_code}"
-        return f"{sentence}: terminated by {name}"
-    return sentence
+    return sentence + _signal_suffix(return_code)
+
+
+def _signal_suffix(return_code) -> str:
+    if return_code is None or return_code >= 0:
+        return ""
+    try:
+        name = signal.Signals(-return_code).name
+    except Exception:
+        name = f"signal {-return_code}"
+    return f": terminated by {name}"
+
+
+UNREADABLE_EXIT_CODE_SENTENCE = (
+    "Command failed: its exit code could not be read, so it is not reported as a success"
+)
 
 
 def session_ended_sentence(return_code) -> str:
     """The failure verdict when a command ended the persistent shell itself (`exit`, `set -e`
     then a failing command, a sourced script that exits)."""
     code = "unknown" if return_code is None else str(return_code)
-    return f"The shell session ended during this command (exit code {code}); the next call starts a new session"
+    return (
+        f"The shell session ended during this command (exit code {code}{_signal_suffix(return_code)}); "
+        "its state (working directory, environment, background jobs) is lost and the next call starts a new session"
+    )
 
 
 def join_head_and_tail(head: str, tail: str, omitted: int) -> str:

@@ -33,6 +33,7 @@ from typing import Any, Dict, Optional
 from .command_verdict import (
     NO_PIPEFAIL_NOTE,
     UNKNOWN_PIPEFAIL_NOTE,
+    UNREADABLE_EXIT_CODE_SENTENCE,
     command_failure_sentence,
     session_ended_sentence,
 )
@@ -100,6 +101,8 @@ def _failure(result: ShellCommandResult, *, timeout_s: Optional[float] = None) -
     if result.timed_out:
         within = f" after {timeout_s:g}s" if timeout_s else ""
         return f"Command timed out{within}; the session survives (feed it with shell_write_stdin, or shell_close it)"
+    if result.exit_code_unreadable:
+        return UNREADABLE_EXIT_CODE_SENTENCE
     if result.exit_code not in (None, 0):
         return command_failure_sentence(int(result.exit_code))
     return None
@@ -172,6 +175,7 @@ def shell_exec(
         )
         created = session is not existing
         result = session.run(cmd, timeout_s=timeout_s)
+        timeout_s = max(1.0, timeout_s)  # the session's own floor: the wait that really applied
     except Exception as e:
         return _refused(cmd, f"shell session failed: {e}")
 
@@ -220,7 +224,7 @@ def shell_write_stdin(
     session_id: str = _DEFAULT_SESSION_ID,
     read_timeout: float = 5,
     _registry_namespace: str = "",
-) -> str:
+) -> Dict[str, Any]:
     """Write `input` (newline-terminated) to the session's foreground process and read output.
 
     Args:
@@ -232,16 +236,29 @@ def shell_write_stdin(
     key = namespaced_session_id(_registry_namespace, sid)
     session = get_shell_session_registry().get(key)
     if session is None or not session.is_alive():
-        return (
-            f"Error: no active shell session '{sid}'. Start one with shell_exec first "
+        message = (
+            f"no active shell session '{sid}'. Start one with shell_exec first "
             "(sessions do not survive host restarts)."
         )
+        return {"success": False, "error": message, "session_id": sid, "rendered": f"Error: {message}"}
     try:
         session.write_stdin(str(input if input is not None else ""))
         result = session.read_output(timeout_s=_coerce_float(read_timeout, 5.0, cap=_MAX_TIMEOUT_S))
     except Exception as e:
-        return f"Error: shell session failed: {e}"
-    return _render_result(result)
+        message = f"shell session failed: {e}"
+        return {"success": False, "error": message, "session_id": sid, "rendered": f"Error: {message}"}
+    # An interactive read has no exit code; only input that ended the shell is a failure.
+    failure = _failure(result)
+    return {
+        "success": failure is None,
+        "error": failure,
+        "session_id": sid,
+        "return_code": result.exit_code,
+        "exit_code": result.exit_code,
+        "session_ended": bool(result.session_ended),
+        "output_truncated": bool(result.truncated),
+        "rendered": _render_result(result),
+    }
 
 
 @tool(
