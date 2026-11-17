@@ -14,10 +14,16 @@
     output)" when there was none and the signal name when one killed the shell; a long failing output
     keeps its head and its tail in the preview (a successful one keeps its head, as before). Exit 141
     says it is a process killed by SIGPIPE, usually cut off by a stage such as `head` that stopped reading.
-  - `shell_exec`: each session turns pipefail on at start, measures it in the session itself and turns it
-    back on after every command; a shell without it, or a measurement that did not finish, is said in the
-    output. A non-zero `exit_code` is followed by the same "❌ Command failed (exit code N)" line, and a
-    long failing output keeps its head and its tail. The tool still returns text, as before.
+  - `shell_exec`: now returns the same shape as `execute_command` instead of plain text: `success` (false on
+    a non-zero exit, a timeout, or a command that ended the session shell), `return_code`/`exit_code`,
+    `pipefail`, `timed_out`, `session_ended`, `output_truncated`, a short `error` on failure, and the
+    previous text in `rendered` (callers that used the string now read `rendered`). A command that ends
+    the shell (`exit 3`, `set -e` then a failure, a sourced script that exits) reports "The shell session
+    ended during this command (exit code N)"; the next call starts a new session. Each session turns
+    pipefail on at start, measures it in the session itself and turns it back on after every command; a
+    shell that refuses it (for example after `exec dash`) is then reported as having none, and an
+    unfinished measurement as unknown. A non-zero exit adds the same "❌ Command failed (exit code N)"
+    line, and a long failing or timed-out output keeps its head and its latest output.
   - Both tools teach grouped grep tests, so the producer's failure still counts:
     `cmd | { grep pat || [ $? -eq 1 ]; }` accepts no match (grep's own errors still fail) and
     `cmd | { grep pat >/dev/null && echo yes || echo no; }` tests for a match; and that output is

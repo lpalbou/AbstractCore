@@ -28,9 +28,14 @@ output ("new session started") so the model never assumes state survived.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from .command_verdict import NO_PIPEFAIL_NOTE, UNKNOWN_PIPEFAIL_NOTE, command_failure_sentence
+from .command_verdict import (
+    NO_PIPEFAIL_NOTE,
+    UNKNOWN_PIPEFAIL_NOTE,
+    command_failure_sentence,
+    session_ended_sentence,
+)
 from .core import tool
 from .sandbox import KIND_UNSANDBOXED, sandbox_for_tool_call
 from .shell_session import (
@@ -74,15 +79,34 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
     if result.exit_code is not None:
         parts.append(f"exit_code: {result.exit_code}")
         # Same verdict wording as execute_command (exit code only, output never scanned).
-        if result.pipefail is False:
+        if result.session_ended:
+            pass
+        elif result.pipefail is False:
             parts.append(NO_PIPEFAIL_NOTE)
         elif result.pipefail is None:
             parts.append(UNKNOWN_PIPEFAIL_NOTE)
     out = result.stdout if result.stdout else "(no output)"
     parts.append(out)
-    if result.exit_code not in (None, 0):
-        parts.append(f"❌ {command_failure_sentence(int(result.exit_code))}")
+    failure = _failure(result)
+    if failure and not result.timed_out:
+        parts.append(f"❌ {failure}")
     return "\n".join(parts)
+
+
+def _failure(result: ShellCommandResult, *, timeout_s: Optional[float] = None) -> Optional[str]:
+    """The failure sentence of a command result, or None when it succeeded."""
+    if result.session_ended:
+        return session_ended_sentence(result.exit_code)
+    if result.timed_out:
+        within = f" after {timeout_s:g}s" if timeout_s else ""
+        return f"Command timed out{within}; the session survives (feed it with shell_write_stdin, or shell_close it)"
+    if result.exit_code not in (None, 0):
+        return command_failure_sentence(int(result.exit_code))
+    return None
+
+
+def _refused(command: str, message: str, rendered: Optional[str] = None) -> Dict[str, Any]:
+    return {"success": False, "error": message, "command": command, "rendered": rendered or f"Error: {message}"}
 
 
 @tool(
@@ -113,7 +137,7 @@ def shell_exec(
     timeout: float = 120,
     _registry_namespace: str = "",
     _sandbox: Optional[dict] = None,
-) -> str:
+) -> Dict[str, Any]:
     """Run `command` in the persistent session `session_id`, creating it if needed.
 
     `working_directory` sets the INITIAL cwd when the session is first created (ignored on an
@@ -128,17 +152,18 @@ def shell_exec(
     """
     cmd = str(command or "").strip()
     if not cmd:
-        return "Error: command must be a non-empty string"
+        return _refused(cmd, "command must be a non-empty string")
     sid = str(session_id or "").strip() or _DEFAULT_SESSION_ID
     key = namespaced_session_id(_registry_namespace, sid)
     registry = get_shell_session_registry()
 
     sandbox = sandbox_for_tool_call(_sandbox)
     if sandbox.refuses:
-        return f"Error: {sandbox.refusal()}\n{sandbox.rendered_line()}"
+        return _refused(cmd, sandbox.refusal(), f"Error: {sandbox.refusal()}\n{sandbox.rendered_line()}")
     bound = sandbox if (sandbox.spec is not None or sandbox.kind != KIND_UNSANDBOXED) else None
 
     existing = registry.get(key)
+    timeout_s = _coerce_float(timeout, 120.0, cap=_MAX_TIMEOUT_S)
     try:
         session = registry.open(
             session_id=key,
@@ -146,14 +171,32 @@ def shell_exec(
             sandbox=bound,
         )
         created = session is not existing
-        result = session.run(cmd, timeout_s=_coerce_float(timeout, 120.0, cap=_MAX_TIMEOUT_S))
+        result = session.run(cmd, timeout_s=timeout_s)
     except Exception as e:
-        return f"Error: shell session failed: {e}"
+        return _refused(cmd, f"shell session failed: {e}")
 
     prefix = [_new_session_notice(sid)] if created else []
     if bound is not None:
         prefix.append(bound.rendered_line())
-    return _render_result(result, prefix_lines=prefix or None)
+    failure = _failure(result, timeout_s=timeout_s)
+    # Shaped like execute_command's result, so hosts see a failure as a failure (`success`)
+    # while the model reads the same text as before (`rendered`).
+    out: Dict[str, Any] = {
+        "success": failure is None,
+        "error": failure,
+        "command": cmd,
+        "session_id": sid,
+        "return_code": result.exit_code,
+        "exit_code": result.exit_code,
+        "pipefail": result.pipefail,
+        "timed_out": bool(result.timed_out),
+        "session_ended": bool(result.session_ended),
+        "output_truncated": bool(result.truncated),
+        "rendered": _render_result(result, prefix_lines=prefix or None),
+    }
+    if bound is not None:
+        out["sandbox"] = bound.describe()
+    return out
 
 
 @tool(

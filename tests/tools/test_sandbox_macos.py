@@ -244,24 +244,29 @@ def test_model_cannot_forge_wider_stamp_flag(t, monkeypatch):
 # --- persistent shell session ------------------------------------------------------------
 
 
+def _rendered(res) -> str:
+    assert isinstance(res, dict) and isinstance(res.get("rendered"), str), res
+    return res["rendered"]
+
+
 def test_shell_session_is_sandboxed_for_its_whole_life(t):
     stamp = _stamp(t, "allowed_only")
     ns = "r12-test"
     try:
-        out = shell_exec("cd /", _registry_namespace=ns, working_directory=str(t / "priv"), _sandbox=stamp)
+        out = _rendered(shell_exec("cd /", _registry_namespace=ns, working_directory=str(t / "priv"), _sandbox=stamp))
         assert "Sandbox: macOS sandbox-exec" in out
-        out = shell_exec(f"cd {t}/refused; cat secret.txt; cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cd {t}/refused; cat secret.txt; cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp))
         assert REFUSED_MARK not in out
-        out = shell_exec(f"cat {t}/home/outside/f.txt", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cat {t}/home/outside/f.txt", _registry_namespace=ns, _sandbox=stamp))
         assert OUTSIDE_MARK not in out
-        out = shell_exec(f"cat {t}/ro/f.txt; echo hi > {t}/rw/s.txt && echo WROTE", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cat {t}/ro/f.txt; echo hi > {t}/rw/s.txt && echo WROTE", _registry_namespace=ns, _sandbox=stamp))
         assert RO_MARK in out and "WROTE" in out
         # A different (wider) sandbox replaces the session: it never keeps old access, and a
         # narrower call never inherits a wider session either.
         wider = _stamp(t, "any_except_denied", refused=())
-        out = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=wider)
+        out = _rendered(shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=wider))
         assert "new shell session" in out and REFUSED_MARK in out  # positive control
-        out = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp))
         assert "new shell session" in out and REFUSED_MARK not in out
     finally:
         get_shell_session_registry().close_namespace(ns)
@@ -269,8 +274,9 @@ def test_shell_session_is_sandboxed_for_its_whole_life(t):
 
 def test_shell_session_fails_closed(t, monkeypatch):
     monkeypatch.setattr(sb, "SANDBOX_EXEC", str(t / "no-such-sandbox-exec"))
-    out = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace="r12-fc", _sandbox=_stamp(t))
-    assert out.startswith("Error: Commands are not sandboxed on this gateway host")
+    res = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace="r12-fc", _sandbox=_stamp(t))
+    assert res["success"] is False and res["error"].startswith("Commands are not sandboxed on this gateway host")
+    assert res["rendered"].startswith("Error: Commands are not sandboxed on this gateway host")
     assert get_shell_session_registry().get("r12-fc::main") is None
 
 

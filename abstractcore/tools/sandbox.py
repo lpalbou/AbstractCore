@@ -774,11 +774,6 @@ def posix_shell() -> Tuple[Tuple[str, ...], bool]:
     return _SHELL
 
 
-def posix_shell_argv(command: str) -> List[str]:
-    """The argv that runs ``command`` in :func:`posix_shell`."""
-    return list(posix_shell()[0]) + [command]
-
-
 def _reset_posix_shell_for_tests() -> None:
     global _SHELL
     with _SHELL_LOCK:
@@ -951,7 +946,6 @@ __all__ = [
     "normalize_spec",
     "path_readable",
     "posix_shell",
-    "posix_shell_argv",
     "private_tmpdir",
     "refusal_result",
     "sandbox_for_tool_call",

@@ -41,6 +41,13 @@ def command_failure_sentence(return_code: int) -> str:
     return sentence
 
 
+def session_ended_sentence(return_code) -> str:
+    """The failure verdict when a command ended the persistent shell itself (`exit`, `set -e`
+    then a failing command, a sourced script that exits)."""
+    code = "unknown" if return_code is None else str(return_code)
+    return f"The shell session ended during this command (exit code {code}); the next call starts a new session"
+
+
 def join_head_and_tail(head: str, tail: str, omitted: int) -> str:
     return f"{head}\n... ({omitted} chars omitted) ...\n{tail}"
 

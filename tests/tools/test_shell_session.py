@@ -288,13 +288,17 @@ def test_session_pipelines_use_pipefail(tmp_path) -> None:
 def test_shell_exec_renders_the_failure_like_execute_command(tmp_path) -> None:
     from abstractcore.tools import shell_tools
 
-    out = shell_tools.shell_exec("sh -c 'exit 3' | cat", session_id="pf_render", working_directory=str(tmp_path))
+    res = shell_tools.shell_exec("sh -c 'exit 3' | cat", session_id="pf_render", working_directory=str(tmp_path))
     try:
+        out = res["rendered"]
+        assert res["success"] is False and res["return_code"] == res["exit_code"] == 3 and res["pipefail"] is True
+        assert res["error"] == "Command failed (exit code 3)"
         assert "exit_code: 3" in out
         assert out.endswith("(no output)\n❌ Command failed (exit code 3)")
         assert "pipefail" not in out  # on, so nothing to warn about
         ok = shell_tools.shell_exec("echo fine", session_id="pf_render")
-        assert "❌" not in ok and "fine" in ok
+        assert ok["success"] is True and ok["error"] is None
+        assert "❌" not in ok["rendered"] and "fine" in ok["rendered"]
     finally:
         shell_tools.get_shell_session_registry().close_all()
 
@@ -369,13 +373,102 @@ def test_long_failing_session_output_keeps_its_tail(tmp_path) -> None:
         cmd = "awk 'BEGIN { for (i = 0; i < 200000; i++) print \"filler\" i }'; echo FINAL_SESSION_ERROR; (exit 2)"
         r = sess.run(cmd, timeout_s=30)
         assert r.exit_code == 2 and r.truncated is True
-        assert "FINAL_SESSION_ERROR" in r.stdout and "filler0\n" in r.stdout
-        assert "chars omitted) ..." in r.stdout
+        full = "".join(f"filler{i}\n" for i in range(200000)) + "FINAL_SESSION_ERROR\n"
+        assert r.stdout == f"{full[:5000]}\n... ({len(full) - 20000} chars omitted) ...\n{full[-15000:]}"
         # Just over the preview cap (complete in the reader): same split.
         r = sess.run("awk 'BEGIN { for (i = 0; i < 2800; i++) print \"mid\" i }'; echo FINAL_SMALL_ERROR; (exit 4)", timeout_s=30)
-        assert r.exit_code == 4 and "FINAL_SMALL_ERROR" in r.stdout and "mid0\n" in r.stdout
+        full = "".join(f"mid{i}\n" for i in range(2800)) + "FINAL_SMALL_ERROR\n"
+        assert r.exit_code == 4
+        assert r.stdout == f"{full[:5000]}\n... ({len(full) - 20000} chars omitted) ...\n{full[-15000:]}"
         # A successful long output keeps its head only (unchanged).
         ok = sess.run("awk 'BEGIN { for (i = 0; i < 200000; i++) print \"filler\" i }'; echo FINAL_OK", timeout_s=30)
         assert ok.exit_code == 0 and "FINAL_OK" not in ok.stdout
     finally:
         reg.close_all()
+
+
+# --- a command that ends the session shell is a failure (2026-11-17 re-gate) ----------------
+
+
+@pytest.mark.parametrize(
+    "commands,code",
+    [
+        (["set -euo pipefail", "false"], 1),
+        (["printf 'echo sourcing\\nexit 1\\n' > setup.sh", ". ./setup.sh"], 1),
+        (["exit 3"], 3),
+    ],
+)
+def test_a_command_that_ends_the_shell_fails(tmp_path, commands, code) -> None:
+    from abstractcore.tools import shell_tools
+
+    ns = f"ended-{code}-{len(commands)}"
+    try:
+        for c in commands[:-1]:
+            assert shell_tools.shell_exec(c, working_directory=str(tmp_path), _registry_namespace=ns)["success"] is True
+        res = shell_tools.shell_exec(commands[-1], working_directory=str(tmp_path), _registry_namespace=ns)
+        assert res["success"] is False and res["session_ended"] is True
+        assert res["return_code"] == code
+        assert res["error"].startswith(f"The shell session ended during this command (exit code {code})")
+        assert res["rendered"].endswith(f"❌ {res['error']}")
+        again = shell_tools.shell_exec("echo back", _registry_namespace=ns)
+        assert again["success"] is True and "new shell session" in again["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_namespace(ns)
+
+
+def test_a_timeout_keeps_the_latest_output(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+
+    ns = "timeout-tail"
+    cmd = "awk 'BEGIN { for (i = 0; i < 9000; i++) print \"line_\" i \"_xxx\" }'; echo LAST_BEFORE_SLEEP; sleep 30"
+    try:
+        res = shell_tools.shell_exec(cmd, timeout=3, working_directory=str(tmp_path), _registry_namespace=ns)
+        assert res["success"] is False and res["timed_out"] is True
+        assert "timed out after 3s" in res["error"]
+        assert "LAST_BEFORE_SLEEP" in res["rendered"] and "line_0_xxx" in res["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_namespace(ns)
+
+
+def test_exec_into_a_shell_without_pipefail_stops_claiming_it(tmp_path) -> None:
+    if not os.access("/bin/dash", os.X_OK):
+        pytest.skip("no /bin/dash on this host")
+    if subprocess.run(["/bin/dash", "-c", "set -o pipefail 2>/dev/null"]).returncode == 0:
+        pytest.skip("this host's dash has pipefail")
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.pipefail is True
+        sess.run("exec /bin/dash")
+        r = sess.run("false | true")
+        assert sess.pipefail is False and r.pipefail is False and r.exit_code == 0
+        assert "Illegal option" not in r.stdout and r.stdout == ""
+    finally:
+        reg.close_all()
+
+
+def test_a_failing_shell_exec_is_a_failure_for_the_registry_and_the_runtime(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+    from abstractcore.tools.core import ToolCall
+    from abstractcore.tools.registry import ToolRegistry
+
+    ns = "registry-verdict"
+    try:
+        registry = ToolRegistry()
+        registry.register(shell_tools.shell_exec)
+        bad = registry.execute_tool(ToolCall(name="shell_exec", arguments={"command": "sh -c 'exit 5' | cat", "_registry_namespace": ns}, call_id="c1"))
+        assert bad.success is False and "exit code 5" in str(bad.error)
+        ok = registry.execute_tool(ToolCall(name="shell_exec", arguments={"command": "echo fine", "_registry_namespace": ns}, call_id="c2"))
+        assert ok.success is True
+        try:
+            from abstractruntime.integrations.abstractcore.tool_executor import MappingToolExecutor
+        except Exception:
+            return  # abstractruntime is not installed next to abstractcore here
+        out = MappingToolExecutor.from_tools([shell_tools.shell_exec]).execute(
+            tool_calls=[{"name": "shell_exec", "arguments": {"command": "sh -c 'exit 6' | cat", "_registry_namespace": ns}, "call_id": "c3"}]
+        )
+        res = out["results"][0]
+        assert res["success"] is False and "exit code 6" in res["error"]
+        assert "❌ Command failed (exit code 6)" in res["output"]["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_namespace(ns)

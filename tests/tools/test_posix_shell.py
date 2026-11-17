@@ -54,7 +54,7 @@ def test_sh_with_pipefail_is_preferred_over_bash(tmp_path, monkeypatch):
     monkeypatch.setattr(sb, "_BASH_CANDIDATES", ("/nonexistent/bash", bash))
     monkeypatch.setattr(sb, "_POSIX_SH", sh)
     assert sb.posix_shell() == ((sh, "-o", "pipefail", "-c"), True)
-    assert subprocess.run(sb.posix_shell_argv("false | true")).returncode == 1
+    assert subprocess.run(list(sb.posix_shell()[0]) + ["false | true"]).returncode == 1
 
 
 def test_bash_posix_is_used_when_sh_lacks_pipefail(tmp_path, monkeypatch):
@@ -63,7 +63,7 @@ def test_bash_posix_is_used_when_sh_lacks_pipefail(tmp_path, monkeypatch):
     monkeypatch.setattr(sb, "_POSIX_SH", _sh_without_pipefail(tmp_path))
     argv, pipefail = sb.posix_shell()
     assert argv == (bash, "--posix", "-o", "pipefail", "-c") and pipefail is True
-    assert subprocess.run(sb.posix_shell_argv("false | true")).returncode == 1
+    assert subprocess.run(list(sb.posix_shell()[0]) + ["false | true"]).returncode == 1
 
 
 def test_the_real_host_shell_honours_pipefail():
@@ -79,7 +79,6 @@ def test_sh_without_pipefail_is_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(sb, "_BASH_CANDIDATES", ())
     monkeypatch.setattr(sb, "_POSIX_SH", sh)
     assert sb.posix_shell() == ((sh, "-c"), False)
-    assert sb.posix_shell_argv("ls") == [sh, "-c", "ls"]
 
 
 def test_neither_shell_reads_bash_env(tmp_path, monkeypatch):
@@ -117,7 +116,6 @@ def test_resolved_once_per_process(monkeypatch):
     assert probes >= 1
     for _ in range(5):
         assert sb.posix_shell() == first
-        sb.posix_shell_argv("echo hi")
     assert len(calls) == probes, calls
 
 

@@ -413,7 +413,9 @@ def test_long_failing_output_keeps_its_tail() -> None:
     rendered = out["rendered"]
     assert "FINAL_BUILD_ERROR" in rendered
     assert "filler_line_0_" in rendered  # the head is kept too
-    assert "chars omitted) ..." in rendered
+    stdout = out["stdout"]
+    assert f"\n... ({len(stdout) - 20000} chars omitted) ...\n{stdout[-15000:]}" in rendered
+    assert f"📤 STDOUT:\n{stdout[:5000]}\n... (" in rendered
     assert "`stdout`" not in rendered and "field" not in rendered  # the runtime may pop/offload it
     assert rendered.endswith("❌ Command failed (exit code 2)")
 
@@ -454,6 +456,8 @@ def test_long_failing_stderr_keeps_its_tail() -> None:
     out = execute_command(cmd, timeout=30)
     assert len(out["stderr"]) > 5000 and out["stderr_truncated"] is True
     assert "LAST_STDERR_ERROR" in out["rendered"]
+    stderr = out["stderr"]
+    assert f"❌ STDERR:\n{stderr[:1250]}\n... ({len(stderr) - 5000} chars omitted) ...\n{stderr[-3750:]}" in out["rendered"]
     assert "err_line_0_" in out["rendered"]
 
 

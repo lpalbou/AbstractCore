@@ -13511,7 +13511,7 @@ def execute_command(
     ``cmd | { grep pat || [ $? -eq 1 ]; }`` accepts no match (grep's own errors, exit 2, still
     fail), and ``cmd | { grep pat >/dev/null && echo yes || echo no; }`` tests for a match.
     Ungrouped, ``cmd | grep pat || true`` and ``cmd | grep pat >/dev/null && echo yes || echo
-    no`` hide cmd's failure, and ``cmd | grep -q pat`` fails with 141 once grep stops reading.
+    no`` hide cmd's failure, and ``cmd | grep -q pat`` can fail with 141 when grep stops reading before cmd is done.
     A non-zero exit is ``success=False`` with "Command failed (exit code N)" and the full
     stdout/stderr (a long failing output keeps its head AND its tail in the preview); exit 141
     is a process killed by SIGPIPE, usually cut off by a stage such as ``head`` that stopped
