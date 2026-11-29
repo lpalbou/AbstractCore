@@ -561,3 +561,22 @@ def test_landlock_grants_an_allowed_child_of_a_refused_parent(tree, monkeypatch)
     rules = dict(sb.landlock_rules(spec))
     assert rules[str(tree / "parent/child")] == "rw"
     assert str(tree / "parent") not in rules
+
+
+# --- what execute_command tells the model, on the host that runs these tests -----------------
+
+
+def test_execute_command_tells_the_model_about_the_platform_it_runs_on():
+    """This file runs in the Windows job too (ci.yml, `windows-sandbox`): the one place where a
+    host that really is Windows proves it ships the cmd.exe text and not the POSIX one."""
+    from abstractcore.tools.common_tools import _execute_command_guidance, execute_command
+
+    td = execute_command._tool_definition
+    here = _execute_command_guidance(os.name)
+    assert (td.description, td.when_to_use, td.examples) == (here["description"], here["when_to_use"], here["examples"])
+    told = " ".join([td.description, td.when_to_use, *(str(ex) for ex in td.examples)])
+    if os.name == "nt":
+        assert "pipefail" not in told, told
+        assert "reports only its last command's exit code" in td.description
+    else:
+        assert "pipelines use pipefail" in td.description

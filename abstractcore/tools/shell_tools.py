@@ -2,7 +2,8 @@
 
 These expose the persistent PTY shell engine (`shell_session.py`) as tools a model can call:
 `shell_exec` runs commands in a session whose working directory and environment persist across
-calls; `shell_write_stdin` feeds input to an interactive foreground process (REPL, prompt);
+calls; `shell_write_stdin` feeds input to an interactive foreground process (a REPL, a later
+prompt of a running command; its FIRST prompt has already read `shell_exec`'s status line);
 `shell_close` ends a session.
 
 Safety posture (deliberate, per backlog 0220):
@@ -74,8 +75,9 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
     parts: list[str] = list(prefix_lines or [])
     if result.timed_out:
         parts.append(
-            "[timed out — the foreground process may still be running. Feed it input with "
-            "shell_write_stdin, retry later, or shell_close the session to kill it.]"
+            "[timed out — the foreground process may still be running. If it is still waiting "
+            "for input, feed it with shell_write_stdin; otherwise retry later, or shell_close the "
+            "session to kill it.]"
         )
     if result.exit_code is not None:
         parts.append(f"exit_code: {result.exit_code}")
@@ -100,7 +102,10 @@ def _failure(result: ShellCommandResult, *, timeout_s: Optional[float] = None) -
         return session_ended_sentence(result.exit_code, not_run=result.not_run)
     if result.timed_out:
         within = f" after {timeout_s:g}s" if timeout_s else ""
-        return f"Command timed out{within}; the session survives (feed it with shell_write_stdin, or shell_close it)"
+        return (
+            f"Command timed out{within}; the session survives (feed it with shell_write_stdin if it is "
+            "still waiting for input, or shell_close it)"
+        )
     if result.exit_code_unreadable:
         return UNREADABLE_EXIT_CODE_SENTENCE
     if result.exit_code not in (None, 0):
@@ -148,8 +153,8 @@ def shell_exec(
     `working_directory` sets the INITIAL cwd when the session is first created (ignored on an
     existing session — use `cd` there). `timeout` bounds this call in seconds; on timeout the
     session survives and resyncs on the next call (one that cannot resync is closed, and that
-    call says so; one whose shell the interrupt ended is reported as ended, with the shell's exit
-    code or signal, and that call's command is not run).
+    call says so; one whose shell ended while it was being interrupted is reported as ended, with
+    the shell's exit code or signal and `not_run: true`: that call's command was not run).
 
     Do not start a command that prompts (`read -p`, a `[Y/n]` confirmation, an installer's
     question) bare: the tool's status line is already waiting in the terminal's input queue, so
@@ -207,6 +212,8 @@ def shell_exec(
         "pipefail": result.pipefail,
         "timed_out": bool(result.timed_out),
         "session_ended": bool(result.session_ended),
+        # True only with session_ended: the shell ended before this command could run.
+        "not_run": bool(result.not_run),
         "output_truncated": bool(result.truncated),
         "rendered": _render_result(result, prefix_lines=prefix or None),
     }
@@ -216,19 +223,22 @@ def shell_exec(
 
 
 @tool(
+    # A command's FIRST prompt is not a case for this tool: it has already read shell_exec's
+    # status line as its answer, so after that timeout the input would be typed into the shell.
     description=(
         "Send a line of input to the interactive foreground process of a persistent shell session "
-        "(REPL, prompt), then return the output produced within a short window."
+        "(a REPL, a later prompt), then return the output produced within a short window."
     ),
     when_to_use=(
-        "Only when a prior shell_exec started an interactive process now waiting for input (a REPL, "
-        "a confirmation prompt). Not for running normal commands — use shell_exec for those."
+        "Only when a prior shell_exec left a process still waiting for input: a REPL, or a later prompt "
+        "of the same command (a first prompt was already answered by shell_exec's status line). Not "
+        "for normal commands: use shell_exec."
     ),
     tags=["mutating"],
     hide_args=["_registry_namespace"],
     examples=[
-        {"description": "Answer a confirmation prompt", "arguments": {"input": "y"}},
         {"description": "Evaluate in a REPL started earlier", "arguments": {"input": "print(6*7)", "read_timeout": 3}},
+        {"description": "Answer a later prompt of a command that is still running", "arguments": {"input": "y"}},
     ],
 )
 def shell_write_stdin(
@@ -238,6 +248,11 @@ def shell_write_stdin(
     _registry_namespace: str = "",
 ) -> Dict[str, Any]:
     """Write `input` (newline-terminated) to the session's foreground process and read output.
+
+    The process must still be waiting for input (a REPL, a later prompt of a running command).
+    A command's first prompt is not: it read `shell_exec`'s status line as its answer and went
+    on, so once that call has timed out nothing is waiting and the input is typed into the shell
+    itself, which runs it as a command (`y: command not found`).
 
     Args:
         input: Text written to the session's foreground process, newline-terminated (one line per call).

@@ -785,6 +785,11 @@ def test_a_prompt_reads_the_status_line_as_its_answer_and_the_call_times_out(tmp
         assert _exec("echo after", ns, timeout=10)["success"] is True
         res = _exec("read -n 1 -s -p 'Press any key to deploy' k; echo DEPLOYED", ns, timeout=2)
         assert res["success"] is False and res["timed_out"] is True and "DEPLOYED" in res["rendered"]
+        # Nothing is waiting for input any more, and the timeout text does not say to feed it.
+        assert "If it is still waiting for input, feed it with shell_write_stdin" in res["rendered"]
+        assert "feed it with shell_write_stdin if it is still waiting for input" in res["error"]
+        typed = shell_tools.shell_write_stdin("y", read_timeout=5, _registry_namespace=ns)
+        assert "not found" in typed["rendered"]  # the shell itself ran `y` as a command
         # The taught form: the answer travels in the command, and the call returns with it.
         fed = _exec("echo y | { " + asked + " }", ns, timeout=10)
         assert fed["success"] is True and "PROCEEDED" in fed["rendered"]
@@ -946,24 +951,91 @@ def test_shell_exec_says_a_session_closed_after_a_failed_resync_and_the_next_cal
     [
         ("exec sleep 100", -signal.SIGINT, "(exit code -2: terminated by SIGINT)"),  # the shell IS the sleep
         ("trap 'exit 9' INT; sleep 100", 9, "(exit code 9)"),  # the shell exits at the interrupt
+        ("trap '' INT; sleep 3; exit 4", 4, "(exit code 4)"),  # the interrupt is ignored: it exits by itself
     ],
 )
-def test_an_interrupt_that_ends_the_shell_is_reported_as_an_ended_session(tmp_path, command, code, named) -> None:
+def test_a_shell_that_ends_during_the_interrupt_is_reported_as_an_ended_session(tmp_path, command, code, named) -> None:
     ns = "interrupt-ends"
+    ran = tmp_path / "ran"
     try:
-        assert _exec(command, ns, timeout=1, working_directory=str(tmp_path))["timed_out"] is True
-        res = _exec("echo NEVER_RUN", ns, timeout=10)
+        timed_out = _exec(command, ns, timeout=1, working_directory=str(tmp_path))
+        assert timed_out["timed_out"] is True and timed_out["not_run"] is False
+        res = _exec("touch ran; echo NEVER_RUN", ns, timeout=10)
         assert res["success"] is False and res["session_ended"] is True and res["return_code"] == code
+        assert res["not_run"] is True and not ran.exists()
+        # True whichever ended the shell (the interrupt, the shell itself): neither is claimed.
         assert res["error"].startswith(
-            "The shell session ended when the previous command, which had timed out, was interrupted " + named
+            "The shell session ended while the previous command, which had timed out, was being interrupted " + named
         )
         assert "this command was not run" in res["error"] and "the next call starts a new session" in res["error"]
         assert "could not be resynchronised" not in res["rendered"] and "kept running" not in res["rendered"]
         assert "NEVER_RUN" not in res["rendered"]
-        fresh = _exec("echo fresh", ns, timeout=10)
+        fresh = _exec("touch ran; echo fresh", ns, timeout=10, working_directory=str(tmp_path))
         assert fresh["success"] is True and "new shell session 'main' started" in fresh["rendered"]
+        assert fresh["not_run"] is False and ran.exists()
     finally:
         _close(ns)
+
+
+def test_a_session_closed_from_another_thread_during_the_interrupt_is_an_ended_session(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+    from abstractcore.tools.shell_session import get_shell_session_registry, namespaced_session_id
+
+    ns = "closed-meanwhile"
+    try:
+        assert _exec("true", ns, timeout=10, working_directory=str(tmp_path))["success"] is True
+        # The child ignores SIGINT, so the next call waits for a marker until the session is closed.
+        _start_child(get_shell_session_registry().get(namespaced_session_id(ns, "main")), _IGNORES_INTERRUPTS)
+        closer = threading.Timer(0.5, lambda: shell_tools.shell_close(_registry_namespace=ns))
+        closer.start()
+        res = _exec("echo NEVER_RUN", ns, timeout=10)
+        closer.join()
+        assert res["success"] is False and res["session_ended"] is True and res["not_run"] is True
+        assert res["return_code"] is None and "NEVER_RUN" not in res["rendered"]
+        assert res["error"].startswith(
+            "The shell session ended while the previous command, which had timed out, was being interrupted "
+            "(exit code unknown); this command was not run"
+        )
+    finally:
+        _close(ns)
+
+
+def test_a_refused_interrupt_with_the_shell_still_there_is_stuck_not_ended(tmp_path, monkeypatch) -> None:
+    """The terminal takes no input but its output stream is still open: the shell is not known
+    to be gone, so the session is closed as one that could not be resynchronised."""
+    from abstractcore.tools import shell_session
+
+    monkeypatch.setattr(shell_session, "_RESYNC_ATTEMPT_TIMEOUT_S", 0.5)
+    reg = ShellSessionRegistry()
+    sess = reg.open(session_id="refused", cwd=str(tmp_path))
+    try:
+        assert sess.run("sleep 100", timeout_s=1).timed_out is True
+
+        def refused(data: str) -> None:
+            raise OSError(5, "Input/output error")
+
+        monkeypatch.setattr(sess, "_write", refused)
+        with pytest.raises(RuntimeError, match="could not be resynchronised"):
+            sess.run("echo NEVER_RUN", timeout_s=5)
+        assert sess.is_alive() is False
+    finally:
+        reg.close_all()
+
+
+def test_shell_write_stdin_does_not_teach_answering_a_first_prompt() -> None:
+    # A command's first prompt has already read shell_exec's status line as its answer: after
+    # that timeout a "y" is typed into the shell itself (the prompt test above shows it).
+    from abstractcore.tools import shell_tools
+
+    td = shell_tools.shell_write_stdin._tool_definition
+    assert "a first prompt was already answered by shell_exec's status line" in td.when_to_use
+    assert "a later prompt" in td.description and "a later prompt of the same command" in td.when_to_use
+    assert [ex["description"] for ex in td.examples] == [
+        "Evaluate in a REPL started earlier",
+        "Answer a later prompt of a command that is still running",
+    ]
+    for told in (td.description, td.when_to_use):
+        assert "confirmation prompt" not in told and "(REPL, prompt)" not in told
 
 
 def test_a_shell_that_is_gone_when_the_interrupt_is_written_is_an_ended_session(tmp_path, monkeypatch) -> None:

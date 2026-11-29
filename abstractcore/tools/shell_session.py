@@ -36,8 +36,9 @@ running regardless. A command with no output and no return (a bare `cat` with no
 loop) still hits the per-call timeout, which marks the session `_degraded`; the next `run()` then
 resyncs deterministically (Ctrl-C + a discard-until-sync sentinel) so stale output does not bleed
 into it; a foreground process that outlives every interrupt gets the session closed instead, and
-an interrupt that ends the shell itself (the command had `exec`ed over it, or an INT trap exits)
-is reported as an ended session with the shell's own status.
+a shell that ends while it is being interrupted (the command had `exec`ed over it, an INT trap
+exits, it exits by itself, or the session is closed from another thread) is reported as an ended
+session with the shell's own status.
 
 The engine is hardened and adversarially verified (bounded O(n) sentinel scan + capped memory on
 huge output, deterministic post-timeout resync, fd-leak-free reopen, process-group teardown). It is
@@ -143,8 +144,9 @@ class ShellCommandResult:
     session_ended: bool = False
     # The status line arrived but carried no readable exit code: never a success.
     exit_code_unreadable: bool = False
-    # With `session_ended`: the shell ended when the previous, timed-out command was interrupted
-    # (it had `exec`ed over the shell, or an INT trap exits), so THIS command was never run.
+    # With `session_ended`: the shell ended while the previous, timed-out command was being
+    # interrupted (by that interrupt, by itself, or closed from another thread: not told apart),
+    # so THIS command was never run.
     not_run: bool = False
 
 
@@ -495,9 +497,10 @@ class ShellSession:
             if self._degraded:
                 resynced = self._resync()
                 if resynced == _ENDED:
-                    # The interrupt ended the shell itself (the timed-out command had `exec`ed
-                    # over it, or an INT trap exits): nothing kept running. It is an ended
-                    # session, with the shell's own status, and this command was not run.
+                    # The shell ended during the interrupt: the interrupt ended it (the timed-out
+                    # command had `exec`ed over it, or an INT trap exits), it exited by itself, or
+                    # another thread closed the session. Nothing kept running: it is an ended
+                    # session, with the shell's status when known, and this command was not run.
                     return ShellCommandResult(stdout="", exit_code=self._reap(), session_ended=True, not_run=True)
                 if resynced != _SYNCED:
                     # Output that no sync marker closed may still belong to the old command:

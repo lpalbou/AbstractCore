@@ -13556,7 +13556,8 @@ def execute_command(
     into ``head`` to shorten it is unnecessary.
 
     On Windows the command runs in ``cmd.exe``, which has no pipefail: a pipeline reports its
-    last command's exit code, ``pipefail`` is false and every result says so. The description,
+    last command's exit code, ``pipefail`` is false and every finished command's result says so
+    (a timed-out one has no exit code to qualify). The description,
     when_to_use and examples the model reads are the ones for the platform the tool runs on
     (``_execute_command_guidance``).
 

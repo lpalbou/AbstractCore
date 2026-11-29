@@ -7177,7 +7177,7 @@ directory_listing = list_files(".", pattern="*.py", recursive=True)
 - `web_search` - Search the web using DuckDuckGo. See [Web and Document Tools](docs/web-tools.md).
 - `skim_websearch` - Smaller, optionally keyword-filtered search result list. See [Web and Document Tools](docs/web-tools.md).
 - `execute_command` - Execute shell commands safely with security controls, inside the run's OS sandbox (see *Command sandbox* below)
-  - On macOS and Linux, pipelines run with pipefail (`/bin/sh -o pipefail` when that shell supports it, else `bash --posix`; the result's `pipefail` field says whether it is on), so any failing stage fails the command. On Windows the command runs in `cmd.exe`, which has no pipefail: a pipeline reports its last command's exit code, `pipefail` is false and every result says so, and the tool's description, guidance and examples are the `cmd.exe` ones (no pipefail promise, no POSIX grouping syntax). A non-zero exit returns `success: false`, "Command failed (exit code N)" and the full stdout/stderr, and a long failing output keeps its head and its tail in the preview; exit 141 is a process killed by SIGPIPE, usually cut off by a stage such as `head` or `grep -q` that stopped reading. Keep grep tests inside a group so the producer's failure still counts: `cmd | { grep pat || [ $? -eq 1 ]; }` accepts no match, `cmd | { grep pat >/dev/null && echo yes || echo no; }` tests for one.
+  - On macOS and Linux, pipelines run with pipefail (`/bin/sh -o pipefail` when that shell supports it, else `bash --posix`; the result's `pipefail` field says whether it is on), so any failing stage fails the command. On Windows the command runs in `cmd.exe`, which has no pipefail: a pipeline reports its last command's exit code, `pipefail` is false and every finished command's result says so, and the tool's description, guidance and examples are the `cmd.exe` ones (no pipefail promise, no POSIX grouping syntax). A non-zero exit returns `success: false`, "Command failed (exit code N)" and the full stdout/stderr, and a long failing output keeps its head and its tail in the preview; exit 141 is a process killed by SIGPIPE, usually cut off by a stage such as `head` or `grep -q` that stopped reading. Keep grep tests inside a group so the producer's failure still counts: `cmd | { grep pat || [ $? -eq 1 ]; }` accepts no match, `cmd | { grep pat >/dev/null && echo yes || echo no; }` tests for one.
 - `browser_probe` - Render a URL or local HTML file in a **headless browser** (Playwright) and verify it actually DISPLAYS — the blank-page class that passes `read_file` review (an agent writes an HTML/JS app, the source looks right, the page renders empty). Returns a `PASS`/`FAIL` verdict with navigation outcome, HTTP status, `readyState`, title, visible-text stats, per-check results (`require_nonblank`, `expect_selector`, `expect_text`), captured console errors + uncaught exceptions (a page can render and still be broken), and an optional screenshot path to feed `analyze_media` for a visual pass. Runs in a worker subprocess with a hard wall-clock kill (never hangs on an infinite-JS-loop page, never leaks a browser); readiness is a content signal, never `networkidle` (refused with teaching) or `sleep`. Local targets (a path or a `file://` URL) are **served from a private loopback origin, never opened as `file://`**: with a host's run scope (the `_sandbox` stamp) the origin answers only for files that scope can read, `file://` subresources and files outside the scope are refused and listed ("Local files BLOCKED"), and ES modules and `fetch()` of the page's own files work as over any http server. Local targets **block outbound network by default** (a generated page must not phone home; blocked requests are reported). Requires Playwright, which the light install does not include (`abstractcore[apple]` and `abstractcore[gpu]` do): install one of those, then `python -m playwright install --only-shell chromium` (Linux also needs `python -m playwright install --with-deps chromium`); an absent dependency returns an actionable two-step install hint, never a traceback.
 - `analyze_media` - Answer a question about an image. Delegated sight: the session model's own vision when available, else the configured vision fallback. Returns bounded text — never raw image data into your context
 
@@ -7224,13 +7224,13 @@ output). Unified-diff mode handles deletion of lines whose content starts with `
 `shell_close` — a persistent PTY-backed shell whose working directory, environment, and
 activated venvs survive across calls (`session_id` selects the session). Use them for
 multi-step workflows such as creating a venv in one call and installing into it in the
-next, feeding input to a REPL or prompt, or starting a background process and inspecting
-it later.
+next, feeding input to a REPL or to a later prompt of a running command, or starting a
+background process and inspecting it later.
 
 `shell_exec` returns a dict: `success`, `error` (a short sentence on failure, else null),
 `command`, `session_id`, `return_code` and `exit_code` (the same value), `pipefail`, `timed_out`,
-`session_ended`, `output_truncated`, `rendered` (the text the model reads) and, under a sandbox,
-`sandbox`. `success` is false on a non-zero exit, an exit code that could not be read, a timeout,
+`session_ended`, `not_run`, `output_truncated`, `rendered` (the text the model reads) and, under a
+sandbox, `sandbox`. `success` is false on a non-zero exit, an exit code that could not be read, a timeout,
 or a command that ended the session shell (`exit 0` included, since its state is lost). The call
 waits `timeout` seconds: at most 600 and at least 1; 0, a negative or a non-numeric value means 120.
 A command line left open (a trailing `&&`, `||` or `|`, an unclosed `if` or quote) fails at once
@@ -7238,10 +7238,11 @@ with a syntax error. `!` is literal (no
 history expansion) and a TAB reaches the command as typed. An alias defined in a call applies from
 the next call. A refusal (an empty command, no sandbox, a session
 that could not start, a session closed because it could not be resynchronised after a timed-out
-command) is `{success: false, error, command, rendered}`. When the interrupt sent before the next
-command ends the shell itself (the timed-out command was `exec sleep 100`, or an INT trap exits),
-that call reports an ended session instead: `session_ended` true, the shell's exit code or signal,
-and an `error` saying the command was not run.
+command) is `{success: false, error, command, rendered}`. When the shell ends while the interrupt
+sent before the next command is under way (the timed-out command was `exec sleep 100`, an INT trap
+exits, the shell exits by itself, or the session is closed from elsewhere), that call reports an
+ended session instead: `session_ended` and `not_run` true, the shell's exit code or signal when
+known, and an `error` saying the command was not run. `not_run` is false on every other result.
 
 Do not start a command that prompts with `shell_exec`. The tool's status line is already waiting in
 the terminal's input queue while the command runs, so a prompt (`read -p`, a `[Y/n]` confirmation,
@@ -7250,7 +7251,9 @@ waits out its `timeout`: `read -n 1 -s -p 'Press any key to deploy' k; echo DEPL
 `DEPLOYED`. Give the answer in the command (`echo y | cmd`, `cmd <<< y`, the command's own `--yes`
 flag) or take its input away (`cmd </dev/null`). A REPL reads the status line as its first input
 (one error message) and then waits for `shell_write_stdin`, which also answers any later prompt of
-the same command. The `shell_exec` description tells the model this.
+the same command. Once a call has timed out on a first prompt, nothing is waiting: input sent with
+`shell_write_stdin` is typed into the shell itself and run as a command. The `shell_exec` and
+`shell_write_stdin` descriptions and the timeout message tell the model this.
 
 `shell_write_stdin` returns
 `success`, `error`, `session_id`, `return_code`/`exit_code` (null unless the input ended the

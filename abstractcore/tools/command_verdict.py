@@ -53,14 +53,16 @@ UNREADABLE_EXIT_CODE_SENTENCE = (
 def session_ended_sentence(return_code, *, not_run: bool = False) -> str:
     """The failure verdict when a command ended the persistent shell itself (`exit`, `set -e`
     then a failing command, a sourced script that exits). `not_run`: the shell ended before
-    this command, when the previous one, which had timed out, was interrupted (it had
-    `exec`ed over the shell, or an INT trap exits)."""
+    this command, while the previous one, which had timed out, was being interrupted. The
+    interrupt may have ended it (the command had `exec`ed over the shell, or an INT trap
+    exits), it may have exited by itself in that moment, or another thread closed the session:
+    these cannot be told apart, so the sentence claims none of them."""
     code = "unknown" if return_code is None else str(return_code)
     status = f"(exit code {code}{_signal_suffix(return_code)})"
     lost = "its state (working directory, environment, background jobs) is lost and the next call starts a new session"
     if not_run:
         return (
-            "The shell session ended when the previous command, which had timed out, was interrupted "
+            "The shell session ended while the previous command, which had timed out, was being interrupted "
             f"{status}; this command was not run; {lost}"
         )
     return f"The shell session ended during this command {status}; {lost}"

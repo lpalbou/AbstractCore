@@ -15,17 +15,17 @@
     keeps its head and its tail in the preview (a successful one keeps its head, as before). Exit 141
     says it is a process killed by SIGPIPE, usually cut off by a stage such as `head` that stopped reading.
     On Windows the command still runs in `cmd.exe` (the Windows sandbox runs a string command through its
-    own launcher as before), which has no pipefail: `pipefail` is false, every result says that a pipeline
+    own launcher as before), which has no pipefail: `pipefail` is false, every finished command's result says that a pipeline
     reports its last command's exit code, and the description, guidance and examples the model reads there
     are the `cmd.exe` ones (no pipefail promise, no POSIX grouping syntax).
   - `shell_exec` now returns a dict instead of plain text: `success`, `error` (a short sentence on failure),
     `command`, `session_id`, `return_code`/`exit_code`, `pipefail`, `timed_out`, `session_ended`,
-    `output_truncated`, `rendered` (the previous text) and, under a sandbox, `sandbox`. `success` is false on a
+    `not_run`, `output_truncated`, `rendered` (the previous text) and, under a sandbox, `sandbox`. `success` is false on a
     non-zero exit, an exit code that could not be read, a timeout (the wait is `timeout` seconds, at most 600
     and at least 1; 0, a negative or a non-numeric value means 120), or a command that ended the session shell (`exit 3`, `set -e` then a failure, a sourced script that exits,
     `exit 0` too, since the session's state is lost): "The shell session ended during this command (exit code
     N)", with the signal named when one killed it. Refusals (an empty command, no sandbox, a session that could
-    not start, a session closed because it could not be resynchronised after a timed-out command) are `{success: false, error, command, rendered}`. When the interrupt sent before the next command ends the shell itself (the timed-out command was `exec sleep 100`, or an INT trap exits), that call reports an ended session with the shell's exit code or signal and says its command was not run. Each command runs in a
+    not start, a session closed because it could not be resynchronised after a timed-out command) are `{success: false, error, command, rendered}`. When the shell ends while the interrupt sent before the next command is under way (the timed-out command was `exec sleep 100`, an INT trap exits, the shell exits by itself, or the session is closed from elsewhere), that call reports an ended session with the shell's exit code or signal when known, `not_run: true`, and an error saying its command was not run. Each command runs in a
     `{ … }` group read as a whole, so a command line left open (a trailing `&&`, `||` or `|`, an unclosed `if`
     or quote) fails at once with a syntax error instead of reporting the previous call's status, a trailing
     `\` keeps its status, and nothing the command
@@ -33,7 +33,9 @@
     from the next call. The status line waits in the terminal's input queue while the command runs, so a
     command that prompts (`read -p`, a `[Y/n]` confirmation) reads it as its answer and carries on with it,
     and the call then waits out its timeout: the `shell_exec` description tells the model not to start a
-    prompting command bare and to give the answer in the command (`echo y | cmd`). History expansion is off (`!` is literal), completion is off (a TAB reaches the
+    prompting command bare and to give the answer in the command (`echo y | cmd`); `shell_write_stdin`
+    and the timeout message say that only a process still waiting for input (a REPL, a later prompt of
+    the same command) can be fed. History expansion is off (`!` is literal), completion is off (a TAB reaches the
     command), and the terminal never echoes commands back. Each session turns pipefail on at
     start, measures it in the session itself and turns it back on after every command and after a timeout;
     a shell that refuses it (for example after `exec dash`) is then reported as having none, and an unfinished
