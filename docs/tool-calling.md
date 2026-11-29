@@ -235,6 +235,11 @@ background process and inspecting it later.
 sandbox, `sandbox`. `success` is false on a non-zero exit, an exit code that could not be read, a timeout,
 or a command that ended the session shell (`exit 0` included, since its state is lost). The call
 waits `timeout` seconds: at most 600 and at least 1; 0, a negative or a non-numeric value means 120.
+After a timeout the session is kept: the next `shell_exec` interrupts whatever is still in the
+foreground and runs its command in the same session (working directory and environment as they
+were), whether the timed-out command is still running, has ended on its own or is waiting at a
+prompt, on macOS and on Linux. A process that survives three interrupts (a REPL) gets the session
+closed instead, and that call says so.
 A command line left open (a trailing `&&`, `||` or `|`, an unclosed `if` or quote) fails at once
 with a syntax error. `!` is literal (no
 history expansion) and a TAB reaches the command as typed. An alias defined in a call applies from

@@ -782,7 +782,9 @@ def test_a_prompt_reads_the_status_line_as_its_answer_and_the_call_times_out(tmp
         res = _exec(asked, ns, timeout=2, working_directory=str(tmp_path))
         assert res["success"] is False and res["timed_out"] is True
         assert "ABORTED" in res["rendered"] and "PROCEEDED" not in res["rendered"]  # answered: with the status line
-        assert _exec("echo after", ns, timeout=10)["success"] is True
+        # The command has ended, so the next call finds an idle shell: it runs, in the same session.
+        after = _exec("echo after", ns, timeout=10)
+        assert after["success"] is True and after["rendered"] == "exit_code: 0\nafter\n"
         res = _exec("read -n 1 -s -p 'Press any key to deploy' k; echo DEPLOYED", ns, timeout=2)
         assert res["success"] is False and res["timed_out"] is True and "DEPLOYED" in res["rendered"]
         # Nothing is waiting for input any more, and the timeout text does not say to feed it.
@@ -1080,3 +1082,51 @@ def test_the_end_of_the_stream_alone_says_the_shell_ended(tmp_path, monkeypatch)
         assert (r.session_ended, r.not_run, r.exit_code, r.stdout) == (True, True, -signal.SIGINT, "")
     finally:
         reg.close_all()
+
+
+# --- Linux (2026-11-29): the interrupt of a timed-out command reaching an idle shell ----------
+# A reader waiting on the terminal when the Ctrl-C lands (the shell itself once the command has
+# ended on its own, or its `read`) was handed the start of the sync line before it handled the
+# interrupt and dropped it: bash ran `rintf …`, dash lost the line, on all three attempts, and
+# the session was closed as "could not be resynchronised" with its state. macOS never showed it.
+
+
+@pytest.mark.parametrize("shell_path", [None, "/bin/dash"], ids=["the default shell", "dash"])
+def test_a_command_that_ended_on_its_own_after_its_timeout_keeps_the_session(tmp_path, shell_path) -> None:
+    if shell_path and not os.access(shell_path, os.X_OK):
+        pytest.skip(f"no {shell_path} on this host")
+    reg = ShellSessionRegistry()
+    if shell_path:
+        sess = ShellSession(session_id="idle", shell_path=shell_path, cwd=str(tmp_path))
+        sess.start()
+    else:
+        sess = reg.open(session_id="idle", cwd=str(tmp_path))
+    try:
+        first = sess.run("KEPT=yes; sleep 2; echo ENDED_LATE", timeout_s=1)
+        assert first.timed_out is True
+        out = first.stdout
+        for _ in range(60):  # a hang guard only: each read returns as soon as output arrives
+            if "__ABSTRACT_SENTINEL_" in out:
+                break  # the status line has run: the command is over and the shell is idle
+            out += sess.read_output(timeout_s=2).stdout
+        else:
+            raise AssertionError(f"the command never ended: {out!r}")
+        assert "ENDED_LATE" in out
+        r = sess.run("echo after KEPT=$KEPT", timeout_s=10)
+        assert (r.stdout, r.exit_code, r.timed_out, r.session_ended) == ("after KEPT=yes\n", 0, False, False)
+        assert sess.run("echo again", timeout_s=10).stdout == "again\n"
+    finally:
+        sess.close()
+        reg.close_all()
+
+
+def test_a_prompt_still_waiting_at_the_next_call_is_interrupted_and_the_session_kept(tmp_path) -> None:
+    ns = "waiting-prompt"
+    try:
+        # The first prompt reads the status line; the second is still waiting when the next call comes.
+        res = _exec("KEPT=yes; read -p 'first? ' a; read -p 'second? ' b; echo \"b=$b\"", ns, timeout=2, working_directory=str(tmp_path))
+        assert res["timed_out"] is True and "second? " in res["rendered"]
+        after = _exec("echo after KEPT=$KEPT", ns, timeout=10)
+        assert after["success"] is True and after["rendered"] == "exit_code: 0\nafter KEPT=yes\n"
+    finally:
+        _close(ns)

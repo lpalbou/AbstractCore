@@ -152,7 +152,9 @@ def shell_exec(
 
     `working_directory` sets the INITIAL cwd when the session is first created (ignored on an
     existing session — use `cd` there). `timeout` bounds this call in seconds; on timeout the
-    session survives and resyncs on the next call (one that cannot resync is closed, and that
+    session survives and resyncs on the next call, which interrupts what is still in the
+    foreground and runs its command in the same session whether the timed-out command is still
+    running, has ended on its own or is waiting at a prompt (one that cannot resync is closed, and that
     call says so; one whose shell ended while it was being interrupted is reported as ended, with
     the shell's exit code or signal and `not_run: true`: that call's command was not run).
 

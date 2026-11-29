@@ -1,5 +1,15 @@
 ### Fixed
 
+- **On Linux, a shell session is kept after a timed-out command that has ended on its own**
+  (`tools/shell_session.py`). The `shell_exec` call that follows a timeout interrupts the session and
+  waits for a marker line. When the timed-out command was no longer running (it finished late, or its
+  prompt had read the tool's status line and carried on) or was waiting in the shell's `read`, the reader
+  on the terminal was handed the start of the marker line before it handled the interrupt and dropped it:
+  bash ran `rintf …`, dash lost the whole line, on each of the three attempts. Since 2.40.0 that call
+  failed after 15 seconds with "could not be resynchronised … (its foreground process kept running through
+  3 interrupts)" although nothing was running, and the session was closed with its working directory and
+  environment. A no-op line now precedes the marker line, so the call runs in the same session. macOS was
+  not affected.
 - **A failing command in a pipeline fails `execute_command` and `shell_exec`** (`tools/common_tools.py`,
   `tools/command_verdict.py`, `tools/sandbox.py`, `tools/shell_session.py`, `tools/shell_tools.py`). Commands
   ran in `/bin/sh` without pipefail, so a pipeline reported its last stage's status: `cargo build 2>&1 |

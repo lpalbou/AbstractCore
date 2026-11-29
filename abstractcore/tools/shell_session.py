@@ -519,9 +519,11 @@ class ShellSession:
     def _resync(self) -> str:
         """Interrupt the timed-out command, then discard output up to a FRESH sync marker.
 
-        The shell prints a marker only once the foreground command has ended, and runs queued
-        lines in order, so everything before the latest marker is the old command's (an earlier
-        attempt's marker included). A command that outlives an interrupt (a trapped SIGINT, or
+        The command may still be running, may have ended on its own since the timeout (the
+        shell is then idle at its prompt), or may be waiting in a `read`: all three end with
+        the marker and the session kept. The shell prints a marker only once the foreground
+        command has ended, and runs queued lines in order, so everything before the latest
+        marker is the old command's (an earlier attempt's marker included). A command that outlives an interrupt (a trapped SIGINT, or
         bash continuing a loop whose child exited as the signal landed) gets another interrupt
         and a new marker. Returns `_SYNCED` once a marker arrived, `_ENDED` when the shell ended
         instead (its output stream closed), `_STUCK` when no attempt's marker arrives.
@@ -532,7 +534,17 @@ class ShellSession:
             sync = f"__ABSTRACT_SYNC_{uuid.uuid4().hex}__"
             try:
                 self._write("\x03")  # ETX -> SIGINT to the foreground process group
-                self._write(f"{reassert}printf '\\n%s\\n' '{sync}'\n")
+                # A no-op line goes first. A reader that was waiting on the terminal when the
+                # Ctrl-C landed (the shell itself, idle because the command had ended on its
+                # own, or its `read`) can be handed what follows the Ctrl-C BEFORE it handles the
+                # interrupt, and then drops it with the line it was reading: on Linux bash lost
+                # the sync line's first byte (`rintf: command not found`) and dash the whole
+                # line, on every attempt, so an idle session was closed as stuck. What such a
+                # reader drops is one read: a byte, or in dash a line. The `:` line is that
+                # read (100/100 on bash, bash --noediting and dash; without it 0 to 11). It is
+                # `:` and not an empty line, which a prompt that survives the interrupt would
+                # take as "the default answer".
+                self._write(f":\n{reassert}printf '\\n%s\\n' '{sync}'\n")
             except Exception:
                 # The terminal took no input: the shell is gone once its output stream has closed.
                 return _ENDED if self._pty_closed.wait(_RESYNC_ATTEMPT_TIMEOUT_S) else _STUCK
