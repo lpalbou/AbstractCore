@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.40.0
+Package version: 2.41.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -95,6 +95,8 @@ The linked source pages are canonical. Fenced examples retain their source forma
 
 Unified LLM Interface
 > Write once, run everywhere
+
+What's new in 2.41.0: the agent tools `execute_command` and `shell_exec` report a pipeline as failed when any of its commands fails (pipelines run with pipefail on macOS and Linux), so a build that fails behind `| grep` or `| head` is no longer reported as a success; `shell_exec` and `shell_write_stdin` return a dict with `success` and `rendered` instead of text (code that used the returned string reads `rendered`); on Linux a shell session is no longer closed when its timed-out command had already ended on its own; AbstractVision 0.3.39 is the oldest version installed (with the `apple` setting, MLX-Gen 0.40.4 or later). See [CHANGELOG.md](CHANGELOG.md#2410---2026-11-29).
 
 What's new in 2.40.0: the server's vision routes take a memory mode (`default`, `low`, `lowest`), a load-time `quantize` and, for MiniMax-H3, soundtrack fields; discovery lists each model's memory modes, sound support and measured memory peaks; a running generation job can be cancelled; responses carry no filesystem paths and every error has an `error.code`. See [CHANGELOG.md](CHANGELOG.md#2400---2026-11-27).
 
@@ -7263,7 +7265,8 @@ the same command. Once a call has timed out on a first prompt, nothing is waitin
 `shell_write_stdin` returns
 `success`, `error`, `session_id`, `return_code`/`exit_code` (null unless the input ended the
 shell), `session_ended`, `output_truncated` and `rendered`; its refusal (no active session, a
-failed write) is `{success: false, error, session_id, rendered}`. Sessions run pipelines with pipefail
+failed write) is `{success: false, error, session_id, rendered}`. `shell_close` returns one sentence of
+text saying whether a session was closed. Sessions run pipelines with pipefail
 and turn it back on after every command and after a timeout; a shell that refuses it (for example
 after `exec dash`) is then reported as having none. A long failing or timed-out output keeps its
 head and its tail.
@@ -27195,8 +27198,8 @@ Every vision error body has `error.code` (`invalid_request`, `not_found`,
 `conflict`, `capability_not_supported`, `validation_error`, `server_error`, ...),
 and `error.field` when one field is at fault. A local engine that is missing,
 or installed outside the versions the installed AbstractVision requires (MLX-Gen:
-`mlx-gen>=0.40.1,<0.41` with AbstractVision 0.3.37, `mlx-gen>=0.40.3,<0.41` from 0.3.38,
-and, on macOS, `mlx>=0.32.4`), is `501` (`not_implemented`) with AbstractVision's
+`mlx-gen>=0.40.4,<0.41` with AbstractVision 0.3.39, the oldest version AbstractCore
+installs with, and, on macOS, `mlx>=0.32.4`), is `501` (`not_implemented`) with AbstractVision's
 message naming the versions to install. An unexpected engine error is `500`
 with its type only; the server log has its message.
 
