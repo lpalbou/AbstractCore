@@ -8,6 +8,7 @@ import time
 import pytest
 from tests.timing import timing_budget  # wall-clock budgets: reported, asserted only under ABSTRACTCORE_TIMING_STRICT=1
 
+from abstractcore.tools.command_verdict import NO_PIPEFAIL_NOTE
 from abstractcore.tools.common_tools import execute_command
 
 
@@ -274,6 +275,7 @@ def test_success_render_byte_stable_without_clamp() -> None:
             f"📁 Working directory: {out['working_directory']}",
             f"⏱️  Execution time: {out['duration_s']:.2f}s",
             "🔢 Return code: 0",
+            *([] if out["pipefail"] else [NO_PIPEFAIL_NOTE]),  # cmd.exe, or a /bin/sh without it
             "\n📤 STDOUT:\nstable_OUT\n",
             "\n✅ Command completed successfully",
         ]
@@ -354,6 +356,7 @@ def test_shell_without_pipefail_is_visible(monkeypatch: pytest.MonkeyPatch) -> N
     assert "this shell has no pipefail" in out["rendered"]
 
 
+@posix_only
 def test_tool_metadata_teaches_pipefail_and_no_truncating_pipes() -> None:
     td = execute_command._tool_definition
     assert "pipefail" in td.description
@@ -445,6 +448,7 @@ def test_a_signal_that_killed_the_shell_is_named() -> None:
     assert "terminated by SIGKILL" in out["rendered"]
 
 
+@posix_only
 def test_head_is_still_warned_against_tail_is_not() -> None:
     w = execute_command._tool_definition.when_to_use
     assert "never pipe into head" in w and "tail" not in w
@@ -484,3 +488,50 @@ def test_the_shell_is_resolved_once_per_call(monkeypatch: pytest.MonkeyPatch) ->
     out = execute_command("sh -c 'exit 3' | cat", timeout=10)
     assert len(calls) == 1
     assert out["pipefail"] is False and out["return_code"] == 0  # the argv and the field agree
+
+
+# --- review of the merge (2026-11-29): what the model is told is true on Windows too ---------
+
+
+class _WindowsOs:
+    """`os` as common_tools sees it on Windows: only its name differs. The command then runs the
+    way it does there (`shell=True`, no pipefail prefix); on a POSIX host that shell is /bin/sh."""
+
+    name = "nt"
+
+    def __getattr__(self, key):
+        return getattr(os, key)
+
+
+def test_on_windows_every_result_says_a_pipeline_reports_its_last_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    from abstractcore.tools import common_tools
+
+    monkeypatch.setattr(common_tools, "os", _WindowsOs())
+    out = execute_command("echo hi", timeout=10)
+    assert out["success"] is True and out["pipefail"] is False
+    assert NO_PIPEFAIL_NOTE in out["rendered"].splitlines()
+    assert "this shell has no pipefail" in NO_PIPEFAIL_NOTE and "last command's" in NO_PIPEFAIL_NOTE
+
+
+def test_the_windows_guidance_makes_no_pipefail_promise_and_uses_no_posix_syntax() -> None:
+    from abstractcore.tools.common_tools import _execute_command_guidance
+    from abstractcore.tools.core import _validate_tool_metadata
+
+    told = _execute_command_guidance("nt")
+    everything = " ".join([told["description"], told["when_to_use"], *(str(ex) for ex in told["examples"])])
+    assert "pipefail" not in everything
+    assert "A pipeline (a | b) reports only its last command's exit code" in told["description"]
+    for posix_only_text in ("[ $? -eq 1 ]", "{ grep", "head", "/dev/null", "ls -la", "rm "):
+        assert posix_only_text not in everything, posix_only_text
+    # Over-long text raises at import, and only a Windows host would ever import it.
+    _validate_tool_metadata(name="execute_command", **told)
+
+
+def test_the_shipped_tool_carries_the_guidance_of_the_platform_it_runs_on() -> None:
+    from abstractcore.tools.common_tools import _execute_command_guidance
+
+    td = execute_command._tool_definition
+    here = _execute_command_guidance(os.name)
+    assert (td.description, td.when_to_use, td.examples) == (here["description"], here["when_to_use"], here["examples"])
+    assert _execute_command_guidance("posix") != _execute_command_guidance("nt")
+    assert "pipelines use pipefail" in _execute_command_guidance("posix")["description"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -769,14 +770,39 @@ def test_write_stdin_that_ends_the_session_is_a_failure(tmp_path) -> None:
 # --- review round 6 (2026-11-17) --------------------------------------------------------------
 
 
-def test_a_prompt_is_never_answered_by_the_tool(tmp_path) -> None:
+def test_a_prompt_reads_the_status_line_as_its_answer_and_the_call_times_out(tmp_path) -> None:
+    # What really happens (review 2026-11-29): the tool's status line waits in the terminal's
+    # input queue while the command runs, so a prompt reads it as its answer and carries on with
+    # it; no status line is left to print, so the call waits out its timeout. The model is told.
+    from abstractcore.tools import shell_tools
+
     ns = "prompt"
     try:
-        cmd = "read -p 'Proceed? [Y/n] ' a; case \"${a:-Y}\" in Y|y) echo PROCEEDED;; *) echo ABORTED;; esac"
-        res = _exec(cmd, ns, timeout=2, working_directory=str(tmp_path))
+        asked = "read -p 'Proceed? [Y/n] ' a; case \"${a:-Y}\" in Y|y) echo PROCEEDED;; *) echo ABORTED;; esac"
+        res = _exec(asked, ns, timeout=2, working_directory=str(tmp_path))
         assert res["success"] is False and res["timed_out"] is True
-        assert "PROCEEDED" not in res["rendered"]
+        assert "ABORTED" in res["rendered"] and "PROCEEDED" not in res["rendered"]  # answered: with the status line
         assert _exec("echo after", ns, timeout=10)["success"] is True
+        res = _exec("read -n 1 -s -p 'Press any key to deploy' k; echo DEPLOYED", ns, timeout=2)
+        assert res["success"] is False and res["timed_out"] is True and "DEPLOYED" in res["rendered"]
+        # The taught form: the answer travels in the command, and the call returns with it.
+        fed = _exec("echo y | { " + asked + " }", ns, timeout=10)
+        assert fed["success"] is True and "PROCEEDED" in fed["rendered"]
+        description = shell_tools.shell_exec._tool_definition.description
+        assert "A prompt reads the tool's status line as its answer" in description and "echo y | cmd" in description
+    finally:
+        _close(ns)
+
+
+def test_a_later_prompt_of_the_same_command_is_answered_with_shell_write_stdin(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+
+    ns = "second-prompt"
+    try:
+        res = _exec("read -p 'first? ' a; read -p 'second? ' b; echo \"b=$b\"", ns, timeout=2, working_directory=str(tmp_path))
+        assert res["timed_out"] is True and "second? " in res["rendered"] and "b=" not in res["rendered"]
+        answered = shell_tools.shell_write_stdin("yes", read_timeout=10, _registry_namespace=ns)
+        assert answered["success"] is True and "b=yes" in answered["rendered"]
     finally:
         _close(ns)
 
@@ -910,3 +936,75 @@ def test_shell_exec_says_a_session_closed_after_a_failed_resync_and_the_next_cal
         assert fresh["rendered"].endswith("FRESH_ONLY\n") and "STALE" not in fresh["rendered"]
     finally:
         _close(ns)
+
+
+# --- review of the merge (2026-11-29) ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command, code, named",
+    [
+        ("exec sleep 100", -signal.SIGINT, "(exit code -2: terminated by SIGINT)"),  # the shell IS the sleep
+        ("trap 'exit 9' INT; sleep 100", 9, "(exit code 9)"),  # the shell exits at the interrupt
+    ],
+)
+def test_an_interrupt_that_ends_the_shell_is_reported_as_an_ended_session(tmp_path, command, code, named) -> None:
+    ns = "interrupt-ends"
+    try:
+        assert _exec(command, ns, timeout=1, working_directory=str(tmp_path))["timed_out"] is True
+        res = _exec("echo NEVER_RUN", ns, timeout=10)
+        assert res["success"] is False and res["session_ended"] is True and res["return_code"] == code
+        assert res["error"].startswith(
+            "The shell session ended when the previous command, which had timed out, was interrupted " + named
+        )
+        assert "this command was not run" in res["error"] and "the next call starts a new session" in res["error"]
+        assert "could not be resynchronised" not in res["rendered"] and "kept running" not in res["rendered"]
+        assert "NEVER_RUN" not in res["rendered"]
+        fresh = _exec("echo fresh", ns, timeout=10)
+        assert fresh["success"] is True and "new shell session 'main' started" in fresh["rendered"]
+    finally:
+        _close(ns)
+
+
+def test_a_shell_that_is_gone_when_the_interrupt_is_written_is_an_ended_session(tmp_path, monkeypatch) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.run("exec sleep 100", timeout_s=1).timed_out is True
+        pid = sess._pid
+
+        def refused(data: str) -> None:
+            os.kill(pid, signal.SIGKILL)  # the shell dies, and its terminal takes no input
+            raise OSError(5, "Input/output error")
+
+        monkeypatch.setattr(sess, "_write", refused)
+        r = sess.run("echo NEVER_RUN", timeout_s=10)
+        assert (r.session_ended, r.not_run, r.exit_code, r.stdout) == (True, True, -signal.SIGKILL, "")
+        assert sess.is_alive() is False
+    finally:
+        reg.close_all()
+
+
+def test_the_end_of_the_stream_alone_says_the_shell_ended(tmp_path, monkeypatch) -> None:
+    """Where the terminal still takes input after its shell ended (the write does not fail), the
+    end of the output stream is the only sign: it is the shell ending, not one more deadline."""
+    from abstractcore.tools import shell_session
+
+    monkeypatch.setattr(shell_session, "_RESYNC_ATTEMPT_TIMEOUT_S", 0.5)
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.run("exec sleep 100", timeout_s=1).timed_out is True
+        write = sess._write
+
+        def never_refuses(data: str) -> None:
+            try:
+                write(data)
+            except OSError:
+                pass
+
+        monkeypatch.setattr(sess, "_write", never_refuses)
+        r = sess.run("echo NEVER_RUN", timeout_s=10)
+        assert (r.session_ended, r.not_run, r.exit_code, r.stdout) == (True, True, -signal.SIGINT, "")
+    finally:
+        reg.close_all()

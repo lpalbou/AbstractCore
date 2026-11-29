@@ -11,9 +11,16 @@ exit-code sentinel over the same stdin as the command, so a stdin-consuming comm
 REPL, `read`), `set -x`, or an unterminated quote could swallow or desync the sentinel; binary
 output killed the reader thread. The PTY design fixes all of these:
 
-- The command and its sentinel are written on ONE line (`<cmd>; printf … "$?"`). The shell reads and
-  parses the whole line before executing, so a stdin-consuming command inside `<cmd>` cannot eat the
-  sentinel (verified: `cat`, `set -x`, binary blobs all keep the boundary intact).
+- The command is written as a `{ … }` group and its status line (`printf … "$?"`, which prints
+  the sentinel) on the line after it, so the status line WAITS IN THE TERMINAL'S INPUT QUEUE while
+  the command runs. That is what lets a syntax error, or a shell the command `exec`s, still report
+  a status. Its cost: the first thing the command reads from the terminal is that status line. A
+  prompt (`read -p`, a `[Y/n]` question, Python's input()) takes it as its answer and carries on
+  with it, a REPL or a bare `cat` reads it as its first input, and the call then waits out its
+  timeout because no status line is left to print. Only a command whose input comes from
+  elsewhere (`echo y | cmd`, `cmd <<< y`, `cmd </dev/null`, a heredoc) is safe from this; later
+  reads of the same command can be fed with `write_stdin`. `set -x` and binary output keep the
+  boundary intact.
 - Terminal ECHO is disabled, so the command bytes we write are not echoed back into the read stream
   (the sentinel appears only via `printf`).
 - Output post-processing (`\r\n`) is normalized to `\n`; undecodable bytes are `errors="replace"`d
@@ -28,7 +35,9 @@ bounded for the model with an explicit `#[WARNING:TRUNCATION]` marker (ADR-0026)
 running regardless. A command with no output and no return (a bare `cat` with no input, an infinite
 loop) still hits the per-call timeout, which marks the session `_degraded`; the next `run()` then
 resyncs deterministically (Ctrl-C + a discard-until-sync sentinel) so stale output does not bleed
-into it; a foreground process that outlives every interrupt gets the session closed instead.
+into it; a foreground process that outlives every interrupt gets the session closed instead, and
+an interrupt that ends the shell itself (the command had `exec`ed over it, or an INT trap exits)
+is reported as an ended session with the shell's own status.
 
 The engine is hardened and adversarially verified (bounded O(n) sentinel scan + capped memory on
 huge output, deterministic post-timeout resync, fd-leak-free reopen, process-group teardown). It is
@@ -67,6 +76,10 @@ _READ_CHUNK_BYTES = 65536
 
 # Sentinel object marking end-of-stream on the reader queue.
 _EOF = object()
+
+# What interrupting a timed-out command led to: its shell printed a fresh sync marker, kept its
+# foreground process through the interrupt, or ended (its output stream closed).
+_SYNCED, _STUCK, _ENDED = "synced", "stuck", "ended"
 
 
 class _Read(NamedTuple):
@@ -130,6 +143,9 @@ class ShellCommandResult:
     session_ended: bool = False
     # The status line arrived but carried no readable exit code: never a success.
     exit_code_unreadable: bool = False
+    # With `session_ended`: the shell ended when the previous, timed-out command was interrupted
+    # (it had `exec`ed over the shell, or an INT trap exits), so THIS command was never run.
+    not_run: bool = False
 
 
 @dataclass
@@ -381,10 +397,19 @@ class ShellSession:
         #   previous call's; the blank line ends a trailing `\`, which keeps its status;
         # - nothing the command defines (`exit() { :; }`, `alias exit=true`) can shadow the
         #   status line, which uses no shell variable (a `readonly` cannot refuse it);
-        # - a prompt (`read -p`, Python's input()) reads the status line as its answer only after
-        #   the whole group was read, so it never answers a prompt: the call times out, as an
-        #   interactive command should. The cost: an alias defined and used in the same call is
-        #   not expanded (aliases apply from the next call).
+        # - a shell the command `exec`s reads the status line too, and reports.
+        # Two costs. The status line waits in the terminal's input queue while the command runs,
+        # so the first read the command makes from the terminal gets it: a prompt (`read -p`,
+        # Python's input()) takes it as its ANSWER and carries on with it, a REPL reads it as its
+        # first input, and the call then waits out its timeout (no status line is left to print).
+        # The status line cannot be held back until the group has returned (it IS the signal
+        # that it returned). On the command's own logical line (the group inside an `eval '…'`
+        # followed by the printf, tried 2026-11-29) a shell the command `exec`s never prints it
+        # (the call waits out its timeout) and `set -x` traces the whole envelope; with the
+        # printf outside the `eval`, `set -e` also ends the session on a harmless
+        # `false && true`. So callers are told instead: give a prompt its answer in the command
+        # (`echo y | cmd`, `cmd </dev/null`). And an alias defined and used in the same call is
+        # not expanded (aliases apply from the next call).
         # When the session has pipefail, the status line also says whether this shell still
         # accepts it (measured in a subshell: `exec dash`), then puts it back (`set +o
         # pipefail`) with its trace and any DEBUG-trap output discarded, so nothing leaks into the
@@ -468,7 +493,13 @@ class ShellSession:
             # window bled into the next command. A process that outlives the interrupt gets more
             # (see _resync); a session that never syncs is closed, never reused.
             if self._degraded:
-                if not self._resync():
+                resynced = self._resync()
+                if resynced == _ENDED:
+                    # The interrupt ended the shell itself (the timed-out command had `exec`ed
+                    # over it, or an INT trap exits): nothing kept running. It is an ended
+                    # session, with the shell's own status, and this command was not run.
+                    return ShellCommandResult(stdout="", exit_code=self._reap(), session_ended=True, not_run=True)
+                if resynced != _SYNCED:
                     # Output that no sync marker closed may still belong to the old command:
                     # the session is not reused (closed, like a dead one; open() replaces it).
                     self.close()
@@ -482,14 +513,15 @@ class ShellSession:
             result.pipefail = self.pipefail
             return result
 
-    def _resync(self) -> bool:
+    def _resync(self) -> str:
         """Interrupt the timed-out command, then discard output up to a FRESH sync marker.
 
         The shell prints a marker only once the foreground command has ended, and runs queued
         lines in order, so everything before the latest marker is the old command's (an earlier
         attempt's marker included). A command that outlives an interrupt (a trapped SIGINT, or
         bash continuing a loop whose child exited as the signal landed) gets another interrupt
-        and a new marker. Returns False when no attempt's marker arrives.
+        and a new marker. Returns `_SYNCED` once a marker arrived, `_ENDED` when the shell ended
+        instead (its output stream closed), `_STUCK` when no attempt's marker arrives.
         """
         # The Ctrl-C discarded the pending status line, and with it the pipefail re-assert.
         reassert = "{ set -o pipefail || :; } >/dev/null 2>&1; " if self.pipefail else ""
@@ -499,28 +531,32 @@ class ShellSession:
                 self._write("\x03")  # ETX -> SIGINT to the foreground process group
                 self._write(f"{reassert}printf '\\n%s\\n' '{sync}'\n")
             except Exception:
-                return False
+                # The terminal took no input: the shell is gone once its output stream has closed.
+                return _ENDED if self._pty_closed.wait(_RESYNC_ATTEMPT_TIMEOUT_S) else _STUCK
             # Matched with its newline: the marker as printed, never as typed (quoted).
-            if self._discard_until(sync + "\n", deadline=time.monotonic() + _RESYNC_ATTEMPT_TIMEOUT_S):
-                return True
-        return False
+            outcome = self._discard_until(sync + "\n", deadline=time.monotonic() + _RESYNC_ATTEMPT_TIMEOUT_S)
+            if outcome != _STUCK:
+                return outcome
+        return _STUCK
 
-    def _discard_until(self, marker: str, *, deadline: float) -> bool:
+    def _discard_until(self, marker: str, *, deadline: float) -> str:
+        """Discard output up to `marker`: `_SYNCED` once it was read, `_ENDED` when the stream
+        ended first (the shell is gone, so no later attempt can help), `_STUCK` at the deadline."""
         seen = ""
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return False
+                return _STUCK
             try:
                 chunk = self._chunks.get(timeout=min(remaining, 0.5))
             except queue.Empty:
                 continue
             if chunk is _EOF:
-                return False
+                return _ENDED
             # Only a tail long enough to hold a marker split across chunks is kept.
             seen = (seen + chunk)[-(len(marker) + 4096):]
             if marker in seen:
-                return True
+                return _SYNCED
 
     def write_stdin(self, data: str) -> None:
         """Feed raw input to the session (for interactive prompts / REPLs)."""

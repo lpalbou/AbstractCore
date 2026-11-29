@@ -97,7 +97,7 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
 def _failure(result: ShellCommandResult, *, timeout_s: Optional[float] = None) -> Optional[str]:
     """The failure sentence of a command result, or None when it succeeded."""
     if result.session_ended:
-        return session_ended_sentence(result.exit_code)
+        return session_ended_sentence(result.exit_code, not_run=result.not_run)
     if result.timed_out:
         within = f" after {timeout_s:g}s" if timeout_s else ""
         return f"Command timed out{within}; the session survives (feed it with shell_write_stdin, or shell_close it)"
@@ -113,10 +113,12 @@ def _refused(command: str, message: str, rendered: Optional[str] = None) -> Dict
 
 
 @tool(
+    # The prompt warning is what really happens (shell_session._run_raw): the status line waits
+    # in the terminal's input queue, so a prompt reads it as its answer and carries on.
     description=(
-        "Run a command in a PERSISTENT shell session (cwd/env/venv persist across calls). "
-        "Sandboxed to this run's workspaces when the host sets a workspace policy; NOT durable "
-        "(never survives a host restart)."
+        "Run a command in a PERSISTENT shell session (cwd/env/venv persist; sandboxed under a "
+        "workspace policy; NOT durable). A prompt reads the tool's status line as its answer: "
+        "pipe one in (echo y | cmd)."
     ),
     when_to_use=(
         "Stateful shell work (venv, cd, background & jobs); a 'new shell session' notice means "
@@ -146,7 +148,16 @@ def shell_exec(
     `working_directory` sets the INITIAL cwd when the session is first created (ignored on an
     existing session — use `cd` there). `timeout` bounds this call in seconds; on timeout the
     session survives and resyncs on the next call (one that cannot resync is closed, and that
-    call says so).
+    call says so; one whose shell the interrupt ended is reported as ended, with the shell's exit
+    code or signal, and that call's command is not run).
+
+    Do not start a command that prompts (`read -p`, a `[Y/n]` confirmation, an installer's
+    question) bare: the tool's status line is already waiting in the terminal's input queue, so
+    the prompt reads it as its answer and carries on with it, and the call then waits out its
+    timeout. Give the answer in the command (`echo y | cmd`, `cmd <<< y`, the command's own
+    `--yes` flag) or take its input away (`cmd </dev/null`). A REPL reads that line as its first
+    input (one error message), then waits for `shell_write_stdin`, which also answers any later
+    prompt of the same command.
 
     Args:
         command: Shell command line to run in the session (bash syntax; pipelines use pipefail, so any failing stage sets exit_code; a trailing `&` starts a background process that outlives the call).

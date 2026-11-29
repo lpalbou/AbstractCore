@@ -13457,34 +13457,70 @@ from .command_verdict import command_failure_sentence as _command_failure_senten
 from .command_verdict import head_and_tail as _head_and_tail  # noqa: E402
 
 
+def _execute_command_guidance(os_name: str) -> Dict[str, Any]:
+    """What the model is told about `execute_command` (description, when_to_use, examples) on
+    the platform the command runs on, chosen the way the tool chooses its shell (`os.name`):
+    a POSIX shell with pipefail on macOS and Linux, else `cmd.exe`, which has no pipefail and
+    none of the POSIX grouping syntax. Every sentence must be true where it is shown."""
+    if os_name == "posix":
+        return {
+            "description": "Run a shell command; pipelines use pipefail, so any failing stage fails the command and the result gives the real exit code with stdout and stderr.",
+            "when_to_use": "Output is already previewed: never pipe into head (it cuts the command off). Keep grep tests in a group so cmd's failure still counts: cmd | { grep pat || [ $? -eq 1 ]; } allows no match; cmd | { grep pat >/dev/null && echo y || echo n; }",
+            "examples": [
+                {
+                    "description": "List current directory contents",
+                    "arguments": {
+                        "command": "ls -la"
+                    }
+                },
+                {
+                    "description": "Filter a build's errors: a failing build still fails the command, no match is fine, no `| head` needed",
+                    "arguments": {
+                        "command": "cargo build 2>&1 | { grep -E '^error' -A 7 || [ $? -eq 1 ]; }"
+                    }
+                },
+                {
+                    "description": "Safe mode with confirmation",
+                    "arguments": {
+                        "command": "rm temp_file.txt",
+                        "require_confirmation": True
+                    }
+                }
+            ],
+        }
+    return {
+        "description": "Run a command in cmd.exe; the result gives its exit code with stdout and stderr. A pipeline (a | b) reports only its last command's exit code, so a failing earlier stage is not reported.",
+        "when_to_use": "Output is already previewed, so do not pipe it into more or findstr to shorten it. Run a command whose failure matters on its own: after build | findstr error the exit code is findstr's (0 on a match, 1 on none), not the build's.",
+        "examples": [
+            {
+                "description": "List current directory contents",
+                "arguments": {
+                    "command": "dir"
+                }
+            },
+            {
+                "description": "Run a build on its own, so a failing build fails the command (piped into findstr, only findstr's exit code would be reported)",
+                "arguments": {
+                    "command": "cargo build 2>&1"
+                }
+            },
+            {
+                "description": "Safe mode with confirmation",
+                "arguments": {
+                    "command": "del temp_file.txt",
+                    "require_confirmation": True
+                }
+            }
+        ],
+    }
+
+
 @tool(
-    description="Run a shell command; pipelines use pipefail, so any failing stage fails the command and the result gives the real exit code with stdout and stderr.",
-    when_to_use="Output is already previewed: never pipe into head (it cuts the command off). Keep grep tests in a group so cmd's failure still counts: cmd | { grep pat || [ $? -eq 1 ]; } allows no match; cmd | { grep pat >/dev/null && echo y || echo n; }",
+    **_execute_command_guidance(os.name),
     tags=["mutating"],
     # Round 12: the host stamps the run's workspace set here (paths only); the command runs
     # inside the OS sandbox built from it (abstractcore.tools.sandbox). Never model-facing.
     hide_args=["_sandbox"],
-    examples=[
-        {
-            "description": "List current directory contents",
-            "arguments": {
-                "command": "ls -la"
-            }
-        },
-        {
-            "description": "Filter a build's errors: a failing build still fails the command, no match is fine, no `| head` needed",
-            "arguments": {
-                "command": "cargo build 2>&1 | { grep -E '^error' -A 7 || [ $? -eq 1 ]; }"
-            }
-        },
-        {
-            "description": "Safe mode with confirmation",
-            "arguments": {
-                "command": "rm temp_file.txt",
-                "require_confirmation": True
-            }
-        }
-    ]
 )
 def execute_command(
     command: str,
@@ -13518,6 +13554,11 @@ def execute_command(
     is a process killed by SIGPIPE, usually cut off by a stage such as ``head`` that stopped
     reading. Output is already captured, previewed and kept in full by the tool, so piping
     into ``head`` to shorten it is unnecessary.
+
+    On Windows the command runs in ``cmd.exe``, which has no pipefail: a pipeline reports its
+    last command's exit code, ``pipefail`` is false and every result says so. The description,
+    when_to_use and examples the model reads are the ones for the platform the tool runs on
+    (``_execute_command_guidance``).
 
     Args:
         command: The shell command to execute
@@ -13807,7 +13848,8 @@ def execute_command(
                 # The command finished, but inside a SHORTER window than the
                 # caller asked for — say so here too, not only on timeouts.
                 output_parts.append(timeout_clamp_note)
-            if is_posix and not pipefail:
+            if not pipefail:
+                # Also on Windows: cmd.exe has no pipefail, and the model must read that there too.
                 output_parts.append(_NO_PIPEFAIL_NOTE)
 
             stdout_full = result.stdout or ""
