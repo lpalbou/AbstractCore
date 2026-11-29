@@ -265,7 +265,8 @@ the same command. Once a call has timed out on a first prompt, nothing is waitin
 `shell_write_stdin` returns
 `success`, `error`, `session_id`, `return_code`/`exit_code` (null unless the input ended the
 shell), `session_ended`, `output_truncated` and `rendered`; its refusal (no active session, a
-failed write) is `{success: false, error, session_id, rendered}`. Sessions run pipelines with pipefail
+failed write) is `{success: false, error, session_id, rendered}`. `shell_close` returns one sentence of
+text saying whether a session was closed. Sessions run pipelines with pipefail
 and turn it back on after every command and after a timeout; a shell that refuses it (for example
 after `exec dash`) is then reported as having none. A long failing or timed-out output keeps its
 head and its tail.
