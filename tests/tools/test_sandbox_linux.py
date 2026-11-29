@@ -175,3 +175,27 @@ def test_landlock_allowed_child_of_a_refused_parent(nested, monkeypatch):
     assert (t / "home/parent/child/new.txt").exists()
     res = execute_command(f"cat {t}/home/parent/secret.txt", working_directory=str(t / "priv"), _sandbox=stamp)
     assert MARK not in (res.get("stdout") or "") + (res.get("stderr") or "")
+
+
+# --- pipelines fail when any stage fails, inside the sandbox too (2026-11-17) -----------
+
+
+def _check_pipelines(t, posture, default_mode="rw"):
+    stamp = _stamp(t, posture, default_mode)
+    cwd = str(t / "priv")
+    res = execute_command("sh -c 'echo error: x; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60", working_directory=cwd, _sandbox=stamp)
+    assert res["pipefail"] is True, res["rendered"]
+    assert res["success"] is False and res["return_code"] == 101 and "error: x" in res["stdout"], res["rendered"]
+    res = execute_command("printf 'a\\nb\\n' | grep b | cat", working_directory=cwd, _sandbox=stamp)
+    assert res["success"] is True and res["stdout"] == "b\n", res["rendered"]
+
+
+@pytest.mark.parametrize("posture,default_mode", [("any_except_denied", "rw"), ("allowed_only", "rw")])
+def test_bwrap_pipeline_failure_is_reported(t, posture, default_mode):
+    _need_bwrap()
+    _check_pipelines(t, posture, default_mode)
+
+
+def test_landlock_pipeline_failure_is_reported(t, monkeypatch):
+    _need_landlock(monkeypatch)
+    _check_pipelines(t, "allowed_only")

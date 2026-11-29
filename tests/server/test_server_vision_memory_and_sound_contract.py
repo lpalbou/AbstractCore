@@ -298,7 +298,9 @@ def test_an_engine_outside_abstractvisions_version_bounds_is_501_with_its_messag
     real_version = metadata.version
 
     def old_mlx(distribution):
-        return {"mlx": "0.31.2", "mlx-gen": "0.40.3"}.get(distribution) or real_version(distribution)
+        # An MLX below AbstractVision's floor, with an mlx-gen AbstractVision accepts (its own floor, whatever
+        # the installed AbstractVision sets it to), so the refusal is about MLX.
+        return {"mlx": "0.31.2", "mlx-gen": mflux.MLX_GEN_VERSION_FLOOR}.get(distribution) or real_version(distribution)
 
     # The stand-ins skip the engine's version check; this test puts AbstractVision's own back.
     _REAL_VERSION_GATE.cache_clear()
@@ -311,7 +313,7 @@ def test_an_engine_outside_abstractvisions_version_bounds_is_501_with_its_messag
     assert resp.status_code == 501, resp.text
     error = resp.json()["error"]
     assert error["code"] == "not_implemented"
-    assert "mlx>=0.32.4" in error["message"] and "0.31.2" in error["message"]
+    assert f"mlx>={mflux.MLX_VERSION_FLOOR}" in error["message"] and "0.31.2" in error["message"]
 
 
 def test_a_model_a_failed_default_run_left_loaded_is_listed_and_unloads(client):

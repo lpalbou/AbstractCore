@@ -244,24 +244,29 @@ def test_model_cannot_forge_wider_stamp_flag(t, monkeypatch):
 # --- persistent shell session ------------------------------------------------------------
 
 
+def _rendered(res) -> str:
+    assert isinstance(res, dict) and isinstance(res.get("rendered"), str), res
+    return res["rendered"]
+
+
 def test_shell_session_is_sandboxed_for_its_whole_life(t):
     stamp = _stamp(t, "allowed_only")
     ns = "r12-test"
     try:
-        out = shell_exec("cd /", _registry_namespace=ns, working_directory=str(t / "priv"), _sandbox=stamp)
+        out = _rendered(shell_exec("cd /", _registry_namespace=ns, working_directory=str(t / "priv"), _sandbox=stamp))
         assert "Sandbox: macOS sandbox-exec" in out
-        out = shell_exec(f"cd {t}/refused; cat secret.txt; cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cd {t}/refused; cat secret.txt; cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp))
         assert REFUSED_MARK not in out
-        out = shell_exec(f"cat {t}/home/outside/f.txt", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cat {t}/home/outside/f.txt", _registry_namespace=ns, _sandbox=stamp))
         assert OUTSIDE_MARK not in out
-        out = shell_exec(f"cat {t}/ro/f.txt; echo hi > {t}/rw/s.txt && echo WROTE", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cat {t}/ro/f.txt; echo hi > {t}/rw/s.txt && echo WROTE", _registry_namespace=ns, _sandbox=stamp))
         assert RO_MARK in out and "WROTE" in out
         # A different (wider) sandbox replaces the session: it never keeps old access, and a
         # narrower call never inherits a wider session either.
         wider = _stamp(t, "any_except_denied", refused=())
-        out = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=wider)
+        out = _rendered(shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=wider))
         assert "new shell session" in out and REFUSED_MARK in out  # positive control
-        out = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp)
+        out = _rendered(shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace=ns, _sandbox=stamp))
         assert "new shell session" in out and REFUSED_MARK not in out
     finally:
         get_shell_session_registry().close_namespace(ns)
@@ -269,8 +274,9 @@ def test_shell_session_is_sandboxed_for_its_whole_life(t):
 
 def test_shell_session_fails_closed(t, monkeypatch):
     monkeypatch.setattr(sb, "SANDBOX_EXEC", str(t / "no-such-sandbox-exec"))
-    out = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace="r12-fc", _sandbox=_stamp(t))
-    assert out.startswith("Error: Commands are not sandboxed on this gateway host")
+    res = shell_exec(f"cat {t}/refused/secret.txt", _registry_namespace="r12-fc", _sandbox=_stamp(t))
+    assert res["success"] is False and res["error"].startswith("Commands are not sandboxed on this gateway host")
+    assert res["rendered"].startswith("Error: Commands are not sandboxed on this gateway host")
     assert get_shell_session_registry().get("r12-fc::main") is None
 
 
@@ -313,3 +319,42 @@ def test_allow_list_denies_unlisted_files_in_the_shared_temp_roots(t):
         import shutil
 
         shutil.rmtree(vf_dir, ignore_errors=True)
+
+
+# --- pipelines fail when any stage fails, inside the sandbox too (2026-11-17) -----------
+
+
+@pytest.mark.parametrize("posture,default_mode", POSTURES)
+def test_sandboxed_pipeline_failure_is_reported(t, posture, default_mode):
+    stamp = _stamp(t, posture, default_mode)
+    cmd = "sh -c 'echo error: x; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60"
+    res, _ = _run(t, cmd, stamp)
+    assert res["sandbox"]["kind"] == "macos-sandbox-exec"
+    assert res["pipefail"] is True
+    assert res["success"] is False and res["return_code"] == 101, res["rendered"]
+    assert "error: x" in res["stdout"]
+    assert res["rendered"].endswith("❌ Command failed (exit code 101)")
+
+
+@pytest.mark.parametrize("posture,default_mode", POSTURES)
+def test_sandboxed_pipeline_success_and_sigpipe(t, posture, default_mode):
+    stamp = _stamp(t, posture, default_mode)
+    res, _ = _run(t, "printf 'a\\nb\\n' | grep b | cat", stamp)
+    assert res["success"] is True and res["return_code"] == 0 and res["stdout"] == "b\n", res["rendered"]
+    res, _ = _run(t, "yes | head -n 1", stamp)
+    assert res["success"] is False and res["return_code"] == 141, res["rendered"]
+    assert "killed by SIGPIPE" in res["error"]
+
+
+def test_sandboxed_call_resolves_the_shell_once(t, monkeypatch):
+    calls = []
+    answers = iter([(("/bin/sh", "-c"), False), (("/bin/sh", "-o", "pipefail", "-c"), True)])
+
+    def flaky():
+        calls.append(1)
+        return next(answers)
+
+    monkeypatch.setattr(sb, "posix_shell", flaky)
+    res, _ = _run(t, "sh -c 'exit 3' | cat", _stamp(t))
+    assert len(calls) == 1
+    assert res["pipefail"] is False and res["return_code"] == 0, res["rendered"]

@@ -11,9 +11,16 @@ exit-code sentinel over the same stdin as the command, so a stdin-consuming comm
 REPL, `read`), `set -x`, or an unterminated quote could swallow or desync the sentinel; binary
 output killed the reader thread. The PTY design fixes all of these:
 
-- The command and its sentinel are written on ONE line (`<cmd>; printf … "$?"`). The shell reads and
-  parses the whole line before executing, so a stdin-consuming command inside `<cmd>` cannot eat the
-  sentinel (verified: `cat`, `set -x`, binary blobs all keep the boundary intact).
+- The command is written as a `{ … }` group and its status line (`printf … "$?"`, which prints
+  the sentinel) on the line after it, so the status line WAITS IN THE TERMINAL'S INPUT QUEUE while
+  the command runs. That is what lets a syntax error, or a shell the command `exec`s, still report
+  a status. Its cost: the first thing the command reads from the terminal is that status line. A
+  prompt (`read -p`, a `[Y/n]` question, Python's input()) takes it as its answer and carries on
+  with it, a REPL or a bare `cat` reads it as its first input, and the call then waits out its
+  timeout because no status line is left to print. Only a command whose input comes from
+  elsewhere (`echo y | cmd`, `cmd <<< y`, `cmd </dev/null`, a heredoc) is safe from this; later
+  reads of the same command can be fed with `write_stdin`. `set -x` and binary output keep the
+  boundary intact.
 - Terminal ECHO is disabled, so the command bytes we write are not echoed back into the read stream
   (the sentinel appears only via `printf`).
 - Output post-processing (`\r\n`) is normalized to `\n`; undecodable bytes are `errors="replace"`d
@@ -28,7 +35,10 @@ bounded for the model with an explicit `#[WARNING:TRUNCATION]` marker (ADR-0026)
 running regardless. A command with no output and no return (a bare `cat` with no input, an infinite
 loop) still hits the per-call timeout, which marks the session `_degraded`; the next `run()` then
 resyncs deterministically (Ctrl-C + a discard-until-sync sentinel) so stale output does not bleed
-into it; a foreground process that outlives every interrupt gets the session closed instead.
+into it; a foreground process that outlives every interrupt gets the session closed instead, and
+a shell that ends while it is being interrupted (the command had `exec`ed over it, an INT trap
+exits, it exits by itself, or the session is closed from another thread) is reported as an ended
+session with the shell's own status.
 
 The engine is hardened and adversarially verified (bounded O(n) sentinel scan + capped memory on
 huge output, deterministic post-timeout resync, fd-leak-free reopen, process-group teardown). It is
@@ -48,10 +58,14 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple, Optional, Tuple
+
+from .command_verdict import head_and_tail, join_head_and_tail
 
 _DEFAULT_TIMEOUT_S = 120.0
 _MAX_OUTPUT_CHARS = 20000
+# On a failing command the preview keeps its first quarter and its last three quarters.
+_FAILURE_TAIL_CHARS = _MAX_OUTPUT_CHARS - _MAX_OUTPUT_CHARS // 4
 _STARTUP_DRAIN_TIMEOUT_S = 5.0
 # After a timed-out command: interrupts sent, each followed by a fresh sync marker awaited this long.
 _RESYNC_ATTEMPTS = 3
@@ -63,6 +77,25 @@ _READ_CHUNK_BYTES = 65536
 
 # Sentinel object marking end-of-stream on the reader queue.
 _EOF = object()
+
+# What interrupting a timed-out command led to: its shell printed a fresh sync marker, kept its
+# foreground process through the interrupt, or ended (its output stream closed).
+_SYNCED, _STUCK, _ENDED = "synced", "stuck", "ended"
+
+
+class _Read(NamedTuple):
+    out: str                      # the output (its head once the reader stopped growing it)
+    code: Optional[int]           # the command's exit code (None: no sentinel)
+    timed_out: bool
+    tail: Optional[str]           # the kept tail when `out` is only the head
+    total: int                    # output chars in total
+    eof: bool                     # the shell ended (the PTY closed)
+    reasserted: Optional[bool]    # pipefail re-asserted after the command (None: not tried)
+
+
+def _strip_sentinel_newline(text: str) -> str:
+    # The sentinel printf prepends a newline; drop the single trailing newline it added.
+    return text[:-1] if text.endswith("\n") else text
 
 
 def _pick_shell() -> Optional[str]:
@@ -77,8 +110,24 @@ def _shell_argv(shell_path: str) -> list[str]:
     # Non-login, non-rc shell to avoid profile banners / user rc noise. `sh` ignores these flags
     # it doesn't know only if they exist; dash accepts neither, so only add them for bash.
     if os.path.basename(shell_path).startswith("bash"):
-        return [shell_path, "--norc", "--noprofile"]
+        # `+H`: no history expansion, so `!` in "Hello, World!" or "#!/bin/sh" is plain text
+        # (an interactive bash turns it on, and an unmatched event failed the command silently).
+        return [shell_path, "--norc", "--noprofile", "+H"]
     return [shell_path]
+
+
+def _quiet_terminal(fd: int) -> None:
+    """Clear ECHO (our written command bytes are not echoed back) and ONLCR (newlines are not
+    turned into \\r\\n) on the terminal ``fd``."""
+    import termios
+
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[3] = attrs[3] & ~termios.ECHO  # lflag
+        attrs[1] = attrs[1] & ~termios.ONLCR  # oflag
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -87,6 +136,18 @@ class ShellCommandResult:
     exit_code: Optional[int]
     timed_out: bool = False
     truncated: bool = False
+    # Whether the session shell runs pipelines with pipefail (a failing stage fails the
+    # pipeline). None = not a command result (startup / read_output), or unknown.
+    pipefail: Optional[bool] = None
+    # The command ended the session shell itself (`exit`, `set -e` then a failure, a sourced
+    # script that exits); `exit_code` is then the shell's own exit status (None if unknown).
+    session_ended: bool = False
+    # The status line arrived but carried no readable exit code: never a success.
+    exit_code_unreadable: bool = False
+    # With `session_ended`: the shell ended while the previous, timed-out command was being
+    # interrupted (by that interrupt, by itself, or closed from another thread: not told apart),
+    # so THIS command was never run.
+    not_run: bool = False
 
 
 @dataclass
@@ -107,10 +168,15 @@ class ShellSession:
     # None = no workspace policy (library use). Fixed at start: a `cd` cannot leave it.
     sandbox: Any = field(default=None, repr=False)
     sandbox_key: str = ""
+    # Measured in THIS session at start (a failing first stage must decide the status) and
+    # re-asserted after every command. None = unknown (the measurement did not finish).
+    pipefail: Optional[bool] = None
+    _exit_status: Optional[int] = field(default=None, repr=False)  # set once the shell ended
+    _reap_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _pty_closed: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def start(self, *, env: Optional[Dict[str, str]] = None) -> None:
         import pty
-        import termios
 
         argv = _shell_argv(self.shell_path)
         sandbox = self.sandbox
@@ -132,17 +198,12 @@ class ShellSession:
 
         pid, master_fd = pty.fork()
         if pid == 0:  # child
-            # Disable ECHO (so our written command bytes aren't echoed back) and ONLCR (so newlines
-            # are not translated to \r\n in the output stream) BEFORE the shell starts: set from the
-            # parent, this raced the shell's startup, and a readline that read the terminal first
-            # kept echoing every command (the sentinel line included) for the whole session.
-            try:
-                attrs = termios.tcgetattr(0)
-                attrs[3] = attrs[3] & ~termios.ECHO  # lflag
-                attrs[1] = attrs[1] & ~termios.ONLCR  # oflag
-                termios.tcsetattr(0, termios.TCSANOW, attrs)
-            except Exception:
-                pass
+            # ECHO (so our written command bytes aren't echoed back) and ONLCR (so newlines are not
+            # translated to \r\n in the output stream) are cleared HERE, before exec, so the shell
+            # can never start its line editor with echo still on: set from the parent, this raced
+            # the shell's startup, and a readline that read the terminal first kept echoing every
+            # command (the sentinel line included) for the whole session.
+            _quiet_terminal(0)
             try:
                 if self.cwd:
                     os.chdir(self.cwd)
@@ -159,6 +220,10 @@ class ShellSession:
         self._master_fd = master_fd
 
         def _drain() -> None:
+            # Line endings are normalised HERE, once, so every length the readers compute (the
+            # omitted count of a long output) is on the text the caller sees. A `\r\n` split
+            # across two reads is still one newline.
+            pending_cr = False
             while True:
                 try:
                     data = os.read(master_fd, _READ_CHUNK_BYTES)
@@ -166,7 +231,12 @@ class ShellSession:
                     break  # EIO on child exit
                 if not data:
                     break
-                self._chunks.put(data.decode("utf-8", errors="replace"))
+                text = data.decode("utf-8", errors="replace")
+                if pending_cr and text.startswith("\n"):
+                    text = text[1:]
+                pending_cr = text.endswith("\r")
+                self._chunks.put(text.replace("\r\n", "\n").replace("\r", "\n"))
+            self._pty_closed.set()
             self._chunks.put(_EOF)
 
         self._reader = threading.Thread(target=_drain, daemon=True)
@@ -180,60 +250,105 @@ class ShellSession:
         # on close would ORPHAN those children. With job control off, background jobs stay in the
         # shell's process group and close()'s killpg reaps the whole tree. Job listing (`jobs`) and
         # `&` still work.
-        self._run_raw("set +m", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        # No completion either: a literal TAB in a command (a Makefile written by a heredoc) was
+        # eaten by readline's completion. `bind` is bash's; other shells ignore the line.
+        self._run_raw("set +m; bind 'set disable-completion on' 2>/dev/null || :", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        # Pipelines fail when any stage fails, as in execute_command (2026-11-17: a failing
+        # `cargo build | grep | head` reported exit 0). Tried in a subshell first so a shell
+        # without the option never errors in the session itself, then measured here: the
+        # answer is what this session's own shell does, not an assumption about its name.
+        self._run_raw("(set -o pipefail) 2>/dev/null && set -o pipefail", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        probe = self._run_raw("false | true", timeout_s=_STARTUP_DRAIN_TIMEOUT_S)
+        self.pipefail = {1: True, 0: False}.get(probe.exit_code) if not probe.timed_out else None
 
     def is_alive(self) -> bool:
-        if self._pid is None or self._closed:
+        if self._pty_closed.is_set() and self._pid is not None and not self._closed:
+            # The shell is gone (its terminal closed): kill the group while the exited shell
+            # still holds the pid, then reap it, in that order (`_reap`).
+            self._reap()
             return False
-        try:
-            done, _ = os.waitpid(self._pid, os.WNOHANG)
-            # waitpid returns (0, 0) while alive; (pid, status) once it exited.
-            return done == 0
-        except ChildProcessError:
+        with self._reap_lock:
+            pid = self._pid
+            if pid is None or self._closed:
+                return False
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                self._pid = None
+                return False
+            except Exception:
+                return True
+            if done == 0:
+                return True  # waitpid returns (0, 0) while alive
+            # It exited while something (a background job) still holds its terminal, and THIS
+            # call reaped it: keep its status for the command that ended it (a concurrent run()
+            # reports it), end its group at once (that job keeps the group id in use, so it cannot
+            # name another process), and forget the pid so close() never signals a reused one.
+            self._exit_status = os.waitstatus_to_exitcode(status)
+            self._kill_group(pid)
+            self._pid = None
             return False
-        except Exception:
-            return True
 
-    def _read_until_sentinel(self, sentinel: str, *, deadline: float) -> tuple[str, Optional[int], bool]:
-        """Accumulate output until `sentinel:<code>\\n` appears. Returns (output, exit_code, timed_out).
+    @staticmethod
+    def _kill_group(pid: int) -> None:
+        try:
+            os.killpg(pid, signal.SIGKILL)  # pty.fork made the shell its group's leader
+        except Exception:
+            pass
+
+    def _read_until_sentinel(self, sentinel: str, *, deadline: float) -> "_Read":
+        """Accumulate output until `sentinel:<code>[:<pipefail re-asserted>]\\n` appears.
+
+        Returns a `_Read`: `tail` is None when `out` is the whole output, else the last chars
+        kept once the head stopped growing (also on a timeout or when the shell ended, so the
+        LATEST output is never lost); `total` is the number of output chars (the sentinel's own
+        newline excluded).
 
         Bounded in BOTH cpu and memory (adversarial-review hardening):
         - Incremental marker search (a search offset), so a large output is scanned once — O(n),
           not O(n²) which turned a finished big-output command into a FALSE timeout.
         - The accumulated buffer is capped: once output exceeds a head cap we stop growing it and
-          keep only a small rolling tail for marker detection, so multi-hundred-MB output cannot
-          blow up the reader's heap. `_run_raw` applies the final `_MAX_OUTPUT_CHARS` preview cap.
+          keep only a rolling tail (marker detection + the failure preview's tail), so
+          multi-hundred-MB output cannot blow up the reader's heap. `_run_raw` applies the final
+          `_MAX_OUTPUT_CHARS` preview cap.
         """
         marker = sentinel + ":"
         head_cap = _MAX_OUTPUT_CHARS + 4096
-        window = max(4096, 4 * len(marker))
+        window = max(4096, 4 * len(marker)) + _FAILURE_TAIL_CHARS
         head = ""            # bounded output capture (<= head_cap)
         head_search_from = 0  # incremental find offset into `head`
         tail = ""            # rolling last `window` chars once we stop growing head
+        received = 0         # chars received in total
         truncated = False
 
-        def _finish(out: str, after: str) -> tuple[str, Optional[int], bool]:
-            code_str = after.split("\n", 1)[0].strip()
+        def _parse(after: str) -> Tuple[Optional[int], Optional[bool]]:
+            fields = after.split("\n", 1)[0].strip().split(":")
             try:
-                code: Optional[int] = int(code_str)
+                code: Optional[int] = int(fields[0])
             except ValueError:
                 code = None
-            # The sentinel printf prepends a newline; drop the single trailing newline it added.
-            if out.endswith("\n"):
-                out = out[:-1]
-            return self._normalize(out), code, False
+            reasserted = None if len(fields) < 2 else fields[1] == "1"
+            return code, reasserted
+
+        def _unfinished(*, timed_out: bool, eof: bool) -> "_Read":
+            # No sentinel: a timeout or the shell ended. Keep the latest output too.
+            if not truncated:
+                out = self._normalize(head)
+                return _Read(out, None, timed_out, None, len(out), eof, None)
+            return _Read(self._normalize(head), None, timed_out, self._normalize(tail), received, eof, None)
 
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._degraded = True
-                return self._normalize(head), None, True
+                return _unfinished(timed_out=True, eof=False)
             try:
                 chunk = self._chunks.get(timeout=min(remaining, 0.5))
             except queue.Empty:
                 continue
             if chunk is _EOF:
-                return self._normalize(head), None, False
+                return _unfinished(timed_out=False, eof=True)
+            received += len(chunk)
 
             if not truncated:
                 head += chunk
@@ -244,7 +359,9 @@ class ShellSession:
                         # Exit-code newline not fully arrived; wait, but don't rescan from 0.
                         head_search_from = idx
                         continue
-                    return _finish(head[:idx], after)
+                    out = self._normalize(_strip_sentinel_newline(head[:idx]))
+                    code, reasserted = _parse(after)
+                    return _Read(out, code, False, None, len(out), False, reasserted)
                 head_search_from = len(head)
                 if len(head) > head_cap:
                     # Switch to bounded mode: freeze the captured head, keep only a rolling tail.
@@ -258,13 +375,12 @@ class ShellSession:
                     if "\n" not in after:
                         continue
                     # Middle was dropped; return the captured head (‹_run_raw› adds the truncation
-                    # note since head_cap > _MAX_OUTPUT_CHARS) and the exit code from the tail.
-                    code_str = after.split("\n", 1)[0].strip()
-                    try:
-                        code = int(code_str)
-                    except ValueError:
-                        code = None
-                    return self._normalize(head), code, False
+                    # note since head_cap > _MAX_OUTPUT_CHARS), the kept tail and the exit code.
+                    before = tail[:idx]
+                    kept = _strip_sentinel_newline(before)
+                    total = received - (len(tail) - idx) - (len(before) - len(kept))
+                    code, reasserted = _parse(after)
+                    return _Read(self._normalize(head), code, False, self._normalize(kept), total, False, reasserted)
 
     @staticmethod
     def _normalize(text: str) -> str:
@@ -276,24 +392,90 @@ class ShellSession:
 
     def _run_raw(self, command: str, *, timeout_s: float) -> ShellCommandResult:
         sentinel = f"__ABSTRACT_SENTINEL_{uuid.uuid4().hex}__"
-        printf = f"printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
-        # NEWLINE sentinel: the printf runs as its own statement on the line AFTER the command, so
-        # multi-line commands, heredocs (`cat <<EOF … EOF`), pipelines, and quoted blocks stay
-        # syntactically intact (a same-line `; printf` would collide with a heredoc terminator or an
-        # unterminated quote). A genuinely INTERACTIVE command that reads the tty with no supplied
-        # input (a bare `cat`, a REPL) will consume the printf line and the call will hit its
-        # timeout — the honest behavior for a still-running interactive process; the caller feeds it
-        # via write_stdin or recycles the session after the timeout.
-        line = printf if not command else f"{command}\n{printf}"
+        # The command runs inside `{ :\n<command>\n\n}` and the status line after it is a plain
+        # `printf … "$?"`. The group is parsed as a whole before it runs, so:
+        # - a command line left open (a trailing `&&`, `||`, `|`, `f()`, an unclosed `if`/quote)
+        #   is a syntax error at the `}` and fails at once with its own status, never the
+        #   previous call's; the blank line ends a trailing `\`, which keeps its status;
+        # - nothing the command defines (`exit() { :; }`, `alias exit=true`) can shadow the
+        #   status line, which uses no shell variable (a `readonly` cannot refuse it);
+        # - a shell the command `exec`s reads the status line too, and reports.
+        # Two costs. The status line waits in the terminal's input queue while the command runs,
+        # so the first read the command makes from the terminal gets it: a prompt (`read -p`,
+        # Python's input()) takes it as its ANSWER and carries on with it, a REPL reads it as its
+        # first input, and the call then waits out its timeout (no status line is left to print).
+        # The status line cannot be held back until the group has returned (it IS the signal
+        # that it returned). On the command's own logical line (the group inside an `eval '…'`
+        # followed by the printf, tried 2026-11-29) a shell the command `exec`s never prints it
+        # (the call waits out its timeout) and `set -x` traces the whole envelope; with the
+        # printf outside the `eval`, `set -e` also ends the session on a harmless
+        # `false && true`. So callers are told instead: give a prompt its answer in the command
+        # (`echo y | cmd`, `cmd </dev/null`). And an alias defined and used in the same call is
+        # not expanded (aliases apply from the next call).
+        # When the session has pipefail, the status line also says whether this shell still
+        # accepts it (measured in a subshell: `exec dash`), then puts it back (`set +o
+        # pipefail`) with its trace and any DEBUG-trap output discarded, so nothing leaks into the
+        # next call's output.
+        if self.pipefail:
+            printf = (
+                f"printf '\\n%s:%s:%s\\n' '{sentinel}' \"$?\" "
+                "\"$(set -o pipefail 2>/dev/null && echo 1 || echo 0)\"; "
+                "{ set -o pipefail || :; } >/dev/null 2>&1\n"
+            )
+        else:
+            printf = f"printf '\\n%s:%s\\n' '{sentinel}' \"$?\"\n"
+        line = printf if not command else f"{{ :\n{command}\n\n}}\n{printf}"
         self._write(line)
         deadline = time.monotonic() + max(1.0, float(timeout_s))
-        out, code, timed_out = self._read_until_sentinel(sentinel, deadline=deadline)
+        r = self._read_until_sentinel(sentinel, deadline=deadline)
+        out, code = r.out, r.code
+        if r.reasserted is False:
+            self.pipefail = False
+        if r.eof:
+            code = self._reap()
         truncated = False
-        if len(out) > _MAX_OUTPUT_CHARS:
+        unfinished = r.timed_out or r.eof
+        if (unfinished or code not in (None, 0)) and (r.tail is not None or len(out) > _MAX_OUTPUT_CHARS):
+            # A failing, timed-out or ending command says why at the END: keep its head AND its
+            # tail (the same split as execute_command). `tail` is what the reader kept once it
+            # stopped growing `out`.
+            if r.tail is None:
+                out, truncated = head_and_tail(out, limit=_MAX_OUTPUT_CHARS)
+            else:
+                head_part = out[: _MAX_OUTPUT_CHARS // 4]
+                tail_part = r.tail[-_FAILURE_TAIL_CHARS:]
+                out = join_head_and_tail(head_part, tail_part, max(0, r.total - len(head_part) - len(tail_part)))
+                truncated = True
+        elif len(out) > _MAX_OUTPUT_CHARS:
             #[WARNING:TRUNCATION] bounded session-command preview for the model
             out = out[:_MAX_OUTPUT_CHARS].rstrip() + "\n… (truncated; full output exceeded the preview bound)"
             truncated = True
-        return ShellCommandResult(stdout=out, exit_code=code, timed_out=timed_out, truncated=truncated)
+        return ShellCommandResult(
+            stdout=out,
+            exit_code=code,
+            timed_out=r.timed_out,
+            truncated=truncated,
+            session_ended=r.eof,
+            exit_code_unreadable=code is None and not unfinished,
+        )
+
+    def _reap(self) -> Optional[int]:
+        """The ended shell's exit status. Its process group is killed while the exited shell
+        (a zombie) still holds the pid, then it is reaped and the pid forgotten, so close() can
+        never signal a process that reuses it. A concurrent is_alive() that reaped first left
+        the status in `_exit_status`."""
+        with self._reap_lock:
+            pid = self._pid
+            if pid is None:
+                return self._exit_status
+            self._kill_group(pid)
+            try:
+                _, status = os.waitpid(pid, 0)
+                self._exit_status = os.waitstatus_to_exitcode(status)
+            except ChildProcessError:
+                pass
+            self._pid = None
+            return self._exit_status
 
     def run(self, command: str, *, timeout_s: float = _DEFAULT_TIMEOUT_S) -> ShellCommandResult:
         """Run one command in the persistent session; returns its output + exit code.
@@ -313,7 +495,14 @@ class ShellSession:
             # window bled into the next command. A process that outlives the interrupt gets more
             # (see _resync); a session that never syncs is closed, never reused.
             if self._degraded:
-                if not self._resync():
+                resynced = self._resync()
+                if resynced == _ENDED:
+                    # The shell ended during the interrupt: the interrupt ended it (the timed-out
+                    # command had `exec`ed over it, or an INT trap exits), it exited by itself, or
+                    # another thread closed the session. Nothing kept running: it is an ended
+                    # session, with the shell's status when known, and this command was not run.
+                    return ShellCommandResult(stdout="", exit_code=self._reap(), session_ended=True, not_run=True)
+                if resynced != _SYNCED:
                     # Output that no sync marker closed may still belong to the old command:
                     # the session is not reused (closed, like a dead one; open() replaces it).
                     self.close()
@@ -323,45 +512,66 @@ class ShellSession:
                         f"{_RESYNC_ATTEMPTS} interrupts); the session was closed, start a new one"
                     )
                 self._degraded = False
-            return self._run_raw(cmd, timeout_s=timeout_s)
+            result = self._run_raw(cmd, timeout_s=timeout_s)
+            result.pipefail = self.pipefail
+            return result
 
-    def _resync(self) -> bool:
+    def _resync(self) -> str:
         """Interrupt the timed-out command, then discard output up to a FRESH sync marker.
 
-        The shell prints a marker only once the foreground command has ended, and runs queued
-        lines in order, so everything before the latest marker is the old command's (an earlier
-        attempt's marker included). A command that outlives an interrupt (a trapped SIGINT, or
+        The command may still be running, may have ended on its own since the timeout (the
+        shell is then idle at its prompt), or may be waiting in a `read`: all three end with
+        the marker and the session kept. The shell prints a marker only once the foreground
+        command has ended, and runs queued lines in order, so everything before the latest
+        marker is the old command's (an earlier attempt's marker included). A command that outlives an interrupt (a trapped SIGINT, or
         bash continuing a loop whose child exited as the signal landed) gets another interrupt
-        and a new marker. Returns False when no attempt's marker arrives.
+        and a new marker. Returns `_SYNCED` once a marker arrived, `_ENDED` when the shell ended
+        instead (its output stream closed), `_STUCK` when no attempt's marker arrives.
         """
+        # The Ctrl-C discarded the pending status line, and with it the pipefail re-assert.
+        reassert = "{ set -o pipefail || :; } >/dev/null 2>&1; " if self.pipefail else ""
         for _attempt in range(_RESYNC_ATTEMPTS):
             sync = f"__ABSTRACT_SYNC_{uuid.uuid4().hex}__"
             try:
                 self._write("\x03")  # ETX -> SIGINT to the foreground process group
-                self._write(f"printf '\\n%s\\n' '{sync}'\n")
+                # A no-op line goes first. A reader that was waiting on the terminal when the
+                # Ctrl-C landed (the shell itself, idle because the command had ended on its
+                # own, or its `read`) can be handed what follows the Ctrl-C BEFORE it handles the
+                # interrupt, and then drops it with the line it was reading: on Linux bash lost
+                # the sync line's first byte (`rintf: command not found`) and dash the whole
+                # line, on every attempt, so an idle session was closed as stuck. What such a
+                # reader drops is one read: a byte, or in dash a line. The `:` line is that
+                # read (100/100 on bash, bash --noediting and dash; without it 0 to 11). It is
+                # `:` and not an empty line, which a prompt that survives the interrupt would
+                # take as "the default answer".
+                self._write(f":\n{reassert}printf '\\n%s\\n' '{sync}'\n")
             except Exception:
-                return False
+                # The terminal took no input: the shell is gone once its output stream has closed.
+                return _ENDED if self._pty_closed.wait(_RESYNC_ATTEMPT_TIMEOUT_S) else _STUCK
             # Matched with its newline: the marker as printed, never as typed (quoted).
-            if self._discard_until(sync + "\n", deadline=time.monotonic() + _RESYNC_ATTEMPT_TIMEOUT_S):
-                return True
-        return False
+            outcome = self._discard_until(sync + "\n", deadline=time.monotonic() + _RESYNC_ATTEMPT_TIMEOUT_S)
+            if outcome != _STUCK:
+                return outcome
+        return _STUCK
 
-    def _discard_until(self, marker: str, *, deadline: float) -> bool:
+    def _discard_until(self, marker: str, *, deadline: float) -> str:
+        """Discard output up to `marker`: `_SYNCED` once it was read, `_ENDED` when the stream
+        ended first (the shell is gone, so no later attempt can help), `_STUCK` at the deadline."""
         seen = ""
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return False
+                return _STUCK
             try:
                 chunk = self._chunks.get(timeout=min(remaining, 0.5))
             except queue.Empty:
                 continue
             if chunk is _EOF:
-                return False
+                return _ENDED
             # Only a tail long enough to hold a marker split across chunks is kept.
             seen = (seen + chunk)[-(len(marker) + 4096):]
             if marker in seen:
-                return True
+                return _SYNCED
 
     def write_stdin(self, data: str) -> None:
         """Feed raw input to the session (for interactive prompts / REPLs)."""
@@ -385,6 +595,7 @@ class ShellSession:
             idle = max(0.05, float(idle_s))
             out = ""
             got_any = False
+            ended = False
             while True:
                 now = time.monotonic()
                 if now >= deadline:
@@ -398,6 +609,7 @@ class ShellSession:
                         break
                     continue
                 if chunk is _EOF:
+                    ended = True
                     break
                 out += chunk
                 got_any = True
@@ -409,14 +621,19 @@ class ShellSession:
                 #[WARNING:TRUNCATION] bounded interactive-read preview for the model
                 out = out[:max_chars].rstrip() + "\n… (truncated; full output exceeded the preview bound)"
                 truncated = True
+            if ended:
+                # The input ended the shell (`exit 3` typed into it): its status, reaped.
+                return ShellCommandResult(stdout=out, exit_code=self._reap(), truncated=truncated, session_ended=True)
             return ShellCommandResult(stdout=out, exit_code=None, timed_out=False, truncated=truncated)
 
     def close(self) -> None:
         self._closed = True
-        pid = self._pid
         fd = self._master_fd
         # Kill the whole process group (the PTY session leader), reaping foreground + background
         # children so nothing is orphaned; then reap the shell to avoid a zombie.
+        with self._reap_lock:
+            pid = self._pid
+            self._pid = None
         if pid is not None:
             try:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
