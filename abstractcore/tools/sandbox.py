@@ -952,13 +952,91 @@ def _windows_python() -> str:
 Command = Union[str, Sequence[str]]
 
 
+# --------------------------------------------------------------------------------------
+# The shell a string command runs in
+# --------------------------------------------------------------------------------------
+
+# A pipeline's exit status is its LAST stage's without pipefail: `cargo build 2>&1 | grep
+# error | head` exited 0 while the build failed, and the tool reported success (2026-11-17).
+# String commands therefore run with pipefail: in /bin/sh itself when it honours the option
+# (macOS /bin/sh is bash in POSIX mode; Ubuntu's dash 0.5.12 and busybox ash have it), so each
+# platform keeps its own /bin/sh semantics; else in `bash --posix` (older dash lacks it).
+# Neither reads a startup file for `-c`: /bin/sh and `--posix` never source $BASH_ENV (plain
+# `bash -c` does), and $ENV is only read by interactive shells. The caller reports the answer.
+_BASH_CANDIDATES: Tuple[str, ...] = ("/bin/bash", "/usr/bin/bash")
+_POSIX_SH = "/bin/sh"
+_SHELL_LOCK = threading.Lock()
+_SHELL: Optional[Tuple[Tuple[str, ...], bool]] = None
+
+
+def _honours_pipefail(shell_argv: Sequence[str]) -> Optional[bool]:
+    """True when ``shell_argv + ["false | true"]`` exits 1: the option is accepted AND the
+    failing first stage decides the status (an unknown option exits 2 in dash). None when
+    the probe gave no answer (it could not run, timed out, or a signal killed it): nothing
+    to cache."""
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            list(shell_argv) + ["false | true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    if done.returncode < 0:
+        return None
+    return done.returncode == 1
+
+
+def _resolve_posix_shell() -> Tuple[Tuple[Tuple[str, ...], bool], bool]:
+    """``((argv prefix, pipefail), conclusive)``. Not conclusive when a probe that could have
+    changed the choice gave no answer: the caller uses the answer for this call and probes
+    again next time."""
+    conclusive = True
+    candidates = [(_POSIX_SH, "-o", "pipefail", "-c")]
+    candidates += [(bash, "--posix", "-o", "pipefail", "-c") for bash in _BASH_CANDIDATES if os.path.isfile(bash) and os.access(bash, os.X_OK)]
+    for argv in candidates:
+        ok = _honours_pipefail(argv)
+        if ok:
+            return (argv, True), conclusive
+        if ok is None:
+            conclusive = False
+    return ((_POSIX_SH, "-c"), False), conclusive
+
+
+def posix_shell() -> Tuple[Tuple[str, ...], bool]:
+    """``(argv prefix ending in "-c", pipefail)`` for a POSIX string command. Resolved once
+    per process (one probe run per candidate, then cached); never probed per call. A probe
+    that raised is not an answer: that resolution is used once and not cached."""
+    global _SHELL
+    if _SHELL is None:
+        with _SHELL_LOCK:
+            if _SHELL is None:
+                choice, conclusive = _resolve_posix_shell()
+                if not conclusive:
+                    return choice
+                _SHELL = choice
+    return _SHELL
+
+
+def _reset_posix_shell_for_tests() -> None:
+    global _SHELL
+    with _SHELL_LOCK:
+        _SHELL = None
+
+
 @dataclass(frozen=True)
 class Sandbox:
     kind: str
     spec: Optional[SandboxSpec]
     reason: str = ""  # why commands are refused (kind none)
     _prefix: Tuple[str, ...] = ()
-    _shell: Tuple[str, ...] = ("/bin/sh", "-c")  # what runs a command given as one string
+    # What runs a command given as one string, when the sandbox brings its own (Windows: the
+    # launcher's --shell). None: the POSIX shell wrap() resolves (pipefail when available).
+    _shell: Optional[Tuple[str, ...]] = None
     _exec: Tuple[str, ...] = ()  # what introduces a command given as a list
     # Drives this sandbox reads and writes as the user can (Windows: no access lists, a
     # network share), each with its sentence; shown wherever writes would be limited.
@@ -1026,15 +1104,29 @@ class Sandbox:
                 base[key] = tmp
         return base
 
-    def wrap(self, command: Command, cwd: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> Tuple[List[str], Dict[str, str]]:
+    def wrap(
+        self,
+        command: Command,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        *,
+        shell: Optional[Sequence[str]] = None,
+    ) -> Tuple[List[str], Dict[str, str]]:
         """(argv, env) to pass to ``subprocess.Popen(argv, shell=False, cwd=cwd, env=env)``.
-        A string command runs through ``/bin/sh -c`` (the Windows sandbox: through
-        ``%ComSpec% /c``, as ``Popen(command, shell=True)`` does there). Raises SandboxError
-        when this sandbox refuses commands (kind none): callers must check ``refuses`` first."""
+        A string command runs through a shell: the sandbox's own when it brings one (the Windows
+        sandbox: the launcher's ``--shell``, which runs ``%ComSpec% /c`` as
+        ``Popen(command, shell=True)`` does there; ``shell`` is not used), else ``shell`` (an
+        argv prefix ending in ``-c``), by default :func:`posix_shell` (pipefail when the host's
+        shells have it). An argv list runs as given, never through a shell (the Windows sandbox
+        hands it to the launcher after ``--``). Raises SandboxError when this sandbox refuses
+        commands (kind none): callers must check ``refuses`` first."""
         if self.refuses:
             raise SandboxError(self.refusal())
         if isinstance(command, str):
-            argv = [*self._shell, command]
+            if self._shell is not None:
+                argv = [*self._shell, command]
+            else:
+                argv = [*(shell or posix_shell()[0]), command]
         else:
             argv = [str(a) for a in command]
             if not argv:
@@ -1130,6 +1222,7 @@ __all__ = [
     "macos_profile",
     "normalize_spec",
     "path_readable",
+    "posix_shell",
     "private_tmpdir",
     "refusal_result",
     "sandbox_for_tool_call",

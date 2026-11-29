@@ -32,6 +32,17 @@ def _fresh_host():
     sb._reset_host_for_tests()
 
 
+# The shell a string command runs in, pinned so no probe runs here (test_posix_shell.py
+# covers the resolution itself).
+BASH_PIPEFAIL = ("/bin/bash", "--posix", "-o", "pipefail", "-c")
+
+
+@pytest.fixture
+def pinned_shell(monkeypatch):
+    monkeypatch.setattr(sb, "_SHELL", (BASH_PIPEFAIL, True))
+    return list(BASH_PIPEFAIL)
+
+
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -152,13 +163,13 @@ def test_no_sandbox_binary_fails_closed(tree, monkeypatch):
     assert res["success"] is False and res["sandbox"]["kind"] == "none"
 
 
-def test_host_flag_reenables_unsandboxed(tree, monkeypatch):
+def test_host_flag_reenables_unsandboxed(tree, monkeypatch, pinned_shell):
     monkeypatch.setattr(sb, "host_sandbox_kind", lambda posture="allowed_only": KIND_NONE)
     configure_host(env={"PATH": "/usr/bin"}, unsandboxed_commands_allowed=True)
     box = sandbox_for_tool_call(_spec(tree).to_stamp())
     assert box.kind == KIND_UNSANDBOXED and not box.refuses
     argv, env = box.wrap("echo hi")
-    assert argv == ["/bin/sh", "-c", "echo hi"] and env["PATH"] == "/usr/bin"
+    assert argv == pinned_shell + ["echo hi"] and env["PATH"] == "/usr/bin"
 
 
 def test_macos_missing_sandbox_exec_is_none(monkeypatch):
@@ -223,6 +234,9 @@ def test_windows_wraps_commands_with_the_launcher(tree, monkeypatch):
 
     assert json.loads(zlib.decompress(base64.urlsafe_b64decode(argv[3]))) == {"rules": sb.windows_rules(_spec(tree)), "state": str(tree / "machine/state")}
     assert argv[4:] == ["--shell", "echo hi"]  # one string: the launcher runs it as `shell=True` does
+    # The launcher's shell is the only one this sandbox has: a caller's POSIX shell (what
+    # execute_command resolves on macOS and Linux) is never put in front of the command.
+    assert box.wrap("echo hi", shell=("/bin/sh", "-o", "pipefail", "-c"))[0][4:] == ["--shell", "echo hi"]
     assert box.wrap(["git", "status"])[0][4:] == ["--", "git", "status"]
     assert env["TEMP"] == env["TMP"] == str(tree / "priv" / ".tmp")
     with pytest.raises(SandboxError):
@@ -456,10 +470,16 @@ def test_profile_posture_floor(tree):
     assert '(deny file-write* (subpath "/"))' in prof_any_ro
 
 
-def test_profile_never_parses_the_command(tree):
+def test_profile_never_parses_the_command(tree, pinned_shell):
     box = sb.Sandbox(kind=sb.KIND_MACOS, spec=_spec(tree), _prefix=("/usr/bin/sandbox-exec", "-p", "PROFILE"))
     argv, _ = box.wrap("cat $(echo x) && cd .. ; ls")
-    assert argv == ["/usr/bin/sandbox-exec", "-p", "PROFILE", "/bin/sh", "-c", "cat $(echo x) && cd .. ; ls"]
+    assert argv == ["/usr/bin/sandbox-exec", "-p", "PROFILE"] + pinned_shell + ["cat $(echo x) && cd .. ; ls"]
+    # An argv list runs as given (no shell, no pipefail prefix).
+    argv, _ = box.wrap(["ls", "-la"])
+    assert argv == ["/usr/bin/sandbox-exec", "-p", "PROFILE", "ls", "-la"]
+    # The caller's already-resolved shell is used as given (one resolution per call).
+    argv, _ = box.wrap("ls", shell=("/x/sh", "-o", "pipefail", "-c"))
+    assert argv == ["/usr/bin/sandbox-exec", "-p", "PROFILE", "/x/sh", "-o", "pipefail", "-c", "ls"]
 
 
 # --- bwrap / Landlock rule generation ----------------------------------------------------
@@ -491,7 +511,7 @@ def test_bwrap_argv_order_and_masks(tree):
     assert ["--bind", "/", "/"] != allow_argv[2:5] and "/home" not in allow_argv
 
 
-def test_landlock_refuses_what_it_cannot_express(tree, monkeypatch):
+def test_landlock_refuses_what_it_cannot_express(tree, monkeypatch, pinned_shell):
     monkeypatch.setattr(sb, "host_sandbox_kind", lambda posture="allowed_only": sb.KIND_LANDLOCK)
     nested = _spec(tree, posture="allowed_only", allowed=(SandboxRow(str(tree / "allowed"), "rw"),), refused=(str(tree / "allowed/sub"),))
     box = build_sandbox(nested)
@@ -500,7 +520,7 @@ def test_landlock_refuses_what_it_cannot_express(tree, monkeypatch):
     ok = build_sandbox(flat)
     assert ok.kind == sb.KIND_LANDLOCK
     argv, _ = ok.wrap("ls")
-    assert argv[1:3] == ["-m", "abstractcore.tools.sandbox"] and argv[-3:] == ["/bin/sh", "-c", "ls"]
+    assert argv[1:3] == ["-m", "abstractcore.tools.sandbox"] and argv[-6:] == pinned_shell + ["ls"]
     rules = dict(json.loads(argv[3]))
     assert rules[str(tree / "rw")] == "rw" and rules[str(tree / "ro")] == "ro"
     assert str(tree / "refused") not in rules

@@ -1,11 +1,15 @@
 """Persistent shell session (backlog 0215)."""
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
+import threading
+import time
 
 import pytest
 
-from abstractcore.tools.shell_session import ShellSessionRegistry
+from abstractcore.tools.shell_session import ShellCommandResult, ShellSession, ShellSessionRegistry
 
 _HAS_SHELL = bool(shutil.which("bash") or shutil.which("sh"))
 pytestmark = pytest.mark.skipif(not _HAS_SHELL, reason="no POSIX shell available")
@@ -153,8 +157,9 @@ def test_large_output_returns_exit_code_not_false_timeout(tmp_path) -> None:
     reg = ShellSessionRegistry()
     sess = reg.open(cwd=str(tmp_path))
     try:
-        # ~2 MB of output on stdout, then exits 0.
-        r = sess.run("yes ABCDEFGHIJ | head -n 200000", timeout_s=20)
+        # ~2 MB of output on stdout, then exits 0. (Not `yes | head`: under pipefail `yes` is cut
+        # off by SIGPIPE and the pipeline honestly exits 141.)
+        r = sess.run("awk 'BEGIN { for (i = 0; i < 200000; i++) print \"ABCDEFGHIJ\" }'", timeout_s=20)
         assert r.timed_out is False, "large output should not false-timeout"
         assert r.exit_code == 0
         assert r.truncated is True  # bounded to the preview cap
@@ -298,10 +303,13 @@ def test_reopen_after_death_does_not_leak_master_fd(tmp_path) -> None:
             # waitpid(WNOHANG) sees the child gone (observed under a loaded CI matrix,
             # 2026-11-08). Wait for that exit itself, which the SIGKILL makes certain,
             # instead of a deadline; is_alive() then reports the reaped shell as dead.
+            # run() reaps a shell that ended during its command and forgets the pid (None).
             import contextlib
 
-            with contextlib.suppress(ChildProcessError):  # run() may have reaped it already
-                os.waitpid(s._pid, 0)
+            pid = s._pid
+            if pid is not None:
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(pid, 0)
             assert s.is_alive() is False
             if i == 1:
                 baseline = _open_fd_count()
@@ -363,3 +371,542 @@ def test_close_namespace_only_reaps_that_namespace(tmp_path) -> None:
         assert reg.get(namespaced_session_id("run-b", "main")) is not None
     finally:
         reg.close_all()
+
+
+def test_session_pipelines_use_pipefail(tmp_path) -> None:
+    # 2026-11-17: the operator's failing `cargo build | grep | head` reported exit 0 in shell_exec too.
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.pipefail is True
+        r = sess.run("sh -c 'echo error: x; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60")
+        assert r.exit_code == 101 and "error: x" in r.stdout and r.pipefail is True
+        ok = sess.run("printf 'a\\nb\\n' | grep b | cat")
+        assert ok.exit_code == 0 and ok.stdout.strip() == "b"
+    finally:
+        reg.close_all()
+
+
+def test_shell_exec_renders_the_failure_like_execute_command(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+
+    res = shell_tools.shell_exec("sh -c 'exit 3' | cat", session_id="pf_render", working_directory=str(tmp_path))
+    try:
+        out = res["rendered"]
+        assert res["success"] is False and res["return_code"] == res["exit_code"] == 3 and res["pipefail"] is True
+        assert res["error"] == "Command failed (exit code 3)"
+        assert "exit_code: 3" in out
+        assert out.endswith("(no output)\n❌ Command failed (exit code 3)")
+        assert "pipefail" not in out  # on, so nothing to warn about
+        ok = shell_tools.shell_exec("echo fine", session_id="pf_render")
+        assert ok["success"] is True and ok["error"] is None
+        assert "❌" not in ok["rendered"] and "fine" in ok["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_all()
+
+
+def test_shell_exec_when_to_use_teaches_the_grouped_idioms() -> None:
+    from abstractcore.tools import shell_tools
+
+    w = shell_tools.shell_exec._tool_definition.when_to_use
+    assert "Never pipe into head" in w
+    assert "cmd | { grep pat || [ $? -eq 1 ]; }" in w and "cmd | { grep pat >/dev/null && echo y || echo n; }" in w
+
+
+def test_pipefail_survives_a_command_that_turns_it_off(tmp_path) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.pipefail is True
+        sess.run("set +o pipefail")
+        r = sess.run("false | true")
+        assert r.exit_code == 1 and r.pipefail is True
+    finally:
+        reg.close_all()
+
+
+@pytest.mark.skipif(not os.access("/bin/dash", os.X_OK), reason="no /bin/dash on this host")
+def test_a_real_dash_session_reports_what_it_measured(tmp_path) -> None:
+    # The session's pipefail is measured in the session, never assumed from the shell's name.
+    sess = ShellSession(session_id="dash_probe", shell_path="/bin/dash", cwd=str(tmp_path))
+    sess.start()
+    try:
+        r = sess.run("false | true")
+        honours = subprocess.run(["/bin/dash", "-c", "set -o pipefail 2>/dev/null && false | true"]).returncode == 1
+        assert sess.pipefail is honours and r.pipefail is honours
+        assert r.exit_code == (1 if honours else 0)
+    finally:
+        sess.close()
+
+
+def test_unknown_pipefail_is_said_as_unknown() -> None:
+    from abstractcore.tools import shell_tools
+
+    unknown = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=None))
+    assert "whether this shell has pipefail is unknown" in unknown
+    off = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=False))
+    assert "this shell has no pipefail" in off
+    on = shell_tools._render_result(ShellCommandResult(stdout="x", exit_code=0, pipefail=True))
+    assert "pipefail" not in on
+
+
+def test_start_probe_that_times_out_leaves_pipefail_unknown(tmp_path, monkeypatch) -> None:
+    real = ShellSession._run_raw
+
+    def slow_probe(self, command, *, timeout_s):
+        if command == "false | true":
+            return ShellCommandResult(stdout="", exit_code=None, timed_out=True)
+        return real(self, command, timeout_s=timeout_s)
+
+    monkeypatch.setattr(ShellSession, "_run_raw", slow_probe)
+    sess = ShellSession(session_id="slow_probe", shell_path=shutil.which("bash") or "/bin/sh", cwd=str(tmp_path))
+    sess.start()
+    try:
+        assert sess.pipefail is None
+    finally:
+        sess.close()
+
+
+def test_long_failing_session_output_keeps_its_tail(tmp_path) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        # ~2 MB, then the error at the very end: past the reader's head cap (bounded mode).
+        cmd = "awk 'BEGIN { for (i = 0; i < 200000; i++) print \"filler\" i }'; echo FINAL_SESSION_ERROR; (exit 2)"
+        r = sess.run(cmd, timeout_s=30)
+        assert r.exit_code == 2 and r.truncated is True
+        full = "".join(f"filler{i}\n" for i in range(200000)) + "FINAL_SESSION_ERROR\n"
+        assert r.stdout == f"{full[:5000]}\n... ({len(full) - 20000} chars omitted) ...\n{full[-15000:]}"
+        # Just over the preview cap (complete in the reader): same split.
+        r = sess.run("awk 'BEGIN { for (i = 0; i < 2800; i++) print \"mid\" i }'; echo FINAL_SMALL_ERROR; (exit 4)", timeout_s=30)
+        full = "".join(f"mid{i}\n" for i in range(2800)) + "FINAL_SMALL_ERROR\n"
+        assert r.exit_code == 4
+        assert r.stdout == f"{full[:5000]}\n... ({len(full) - 20000} chars omitted) ...\n{full[-15000:]}"
+        # A successful long output keeps its head only (unchanged).
+        ok = sess.run("awk 'BEGIN { for (i = 0; i < 200000; i++) print \"filler\" i }'; echo FINAL_OK", timeout_s=30)
+        assert ok.exit_code == 0 and "FINAL_OK" not in ok.stdout
+    finally:
+        reg.close_all()
+
+
+# --- a command that ends the session shell is a failure (2026-11-17 re-gate) ----------------
+
+
+@pytest.mark.parametrize(
+    "commands,code",
+    [
+        (["set -euo pipefail", "false"], 1),
+        (["printf 'echo sourcing\\nexit 1\\n' > setup.sh", ". ./setup.sh"], 1),
+        (["exit 3"], 3),
+    ],
+)
+def test_a_command_that_ends_the_shell_fails(tmp_path, commands, code) -> None:
+    from abstractcore.tools import shell_tools
+
+    ns = f"ended-{code}-{len(commands)}"
+    try:
+        for c in commands[:-1]:
+            assert shell_tools.shell_exec(c, working_directory=str(tmp_path), _registry_namespace=ns)["success"] is True
+        res = shell_tools.shell_exec(commands[-1], working_directory=str(tmp_path), _registry_namespace=ns)
+        assert res["success"] is False and res["session_ended"] is True
+        assert res["return_code"] == code
+        assert res["error"].startswith(f"The shell session ended during this command (exit code {code})")
+        assert res["rendered"].endswith(f"❌ {res['error']}")
+        again = shell_tools.shell_exec("echo back", _registry_namespace=ns)
+        assert again["success"] is True and "new shell session" in again["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_namespace(ns)
+
+
+def test_a_timeout_keeps_the_latest_output(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+
+    ns = "timeout-tail"
+    cmd = "awk 'BEGIN { for (i = 0; i < 9000; i++) print \"line_\" i \"_xxx\" }'; echo LAST_BEFORE_SLEEP; sleep 30"
+    try:
+        res = shell_tools.shell_exec(cmd, timeout=3, working_directory=str(tmp_path), _registry_namespace=ns)
+        assert res["success"] is False and res["timed_out"] is True
+        assert "timed out after 3s" in res["error"]
+        assert "LAST_BEFORE_SLEEP" in res["rendered"] and "line_0_xxx" in res["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_namespace(ns)
+
+
+def test_exec_into_a_shell_without_pipefail_stops_claiming_it(tmp_path) -> None:
+    if not os.access("/bin/dash", os.X_OK):
+        pytest.skip("no /bin/dash on this host")
+    if subprocess.run(["/bin/dash", "-c", "set -o pipefail 2>/dev/null"]).returncode == 0:
+        pytest.skip("this host's dash has pipefail")
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        assert sess.pipefail is True
+        sess.run("exec /bin/dash")
+        r = sess.run("false | true")
+        assert sess.pipefail is False and r.pipefail is False and r.exit_code == 0
+        assert "Illegal option" not in r.stdout and r.stdout == ""
+    finally:
+        reg.close_all()
+
+
+def test_a_failing_shell_exec_is_a_failure_for_the_registry_and_the_runtime(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+    from abstractcore.tools.core import ToolCall
+    from abstractcore.tools.registry import ToolRegistry
+
+    ns = "registry-verdict"
+    try:
+        registry = ToolRegistry()
+        registry.register(shell_tools.shell_exec)
+        bad = registry.execute_tool(ToolCall(name="shell_exec", arguments={"command": "sh -c 'exit 5' | cat", "_registry_namespace": ns}, call_id="c1"))
+        assert bad.success is False and "exit code 5" in str(bad.error)
+        ok = registry.execute_tool(ToolCall(name="shell_exec", arguments={"command": "echo fine", "_registry_namespace": ns}, call_id="c2"))
+        assert ok.success is True
+        try:
+            from abstractruntime.integrations.abstractcore.tool_executor import MappingToolExecutor
+        except Exception:
+            return  # abstractruntime is not installed next to abstractcore here
+        out = MappingToolExecutor.from_tools([shell_tools.shell_exec]).execute(
+            tool_calls=[{"name": "shell_exec", "arguments": {"command": "sh -c 'exit 6' | cat", "_registry_namespace": ns}, "call_id": "c3"}]
+        )
+        res = out["results"][0]
+        assert res["success"] is False and "exit code 6" in res["error"]
+        assert "❌ Command failed (exit code 6)" in res["output"]["rendered"]
+    finally:
+        shell_tools.get_shell_session_registry().close_namespace(ns)
+
+
+# --- review round 5 (2026-11-17) --------------------------------------------------------------
+
+
+def _exec(cmd: str, ns: str, **kw):
+    from abstractcore.tools import shell_tools
+
+    return shell_tools.shell_exec(cmd, _registry_namespace=ns, **kw)
+
+
+def _close(ns: str) -> None:
+    from abstractcore.tools.shell_session import get_shell_session_registry
+
+    get_shell_session_registry().close_namespace(ns)
+
+
+@pytest.mark.parametrize(
+    "before,cmd,success,code",
+    [
+        # A line left open is a syntax error at the group's `}`: a failure, never a stale status.
+        ("true", "sh -c 'exit 2' 2>&1 &&", False, None),
+        ("(exit 7)", "true ||", False, None),
+        ("true", "echo hello |", False, None),  # its output is not swallowed into a success
+        ("true", "f()", False, None),
+        ("true", "if true; then echo x", False, None),
+        ("true", "sh -c 'exit 4' \\", False, 4),  # a trailing backslash keeps its status
+    ],
+)
+def test_a_command_line_left_open_never_reports_a_stale_status(tmp_path, before, cmd, success, code) -> None:
+    ns = f"open-line-{abs(hash(cmd))}"
+    try:
+        _exec(before, ns, working_directory=str(tmp_path))
+        res = _exec(cmd, ns, timeout=10)
+        assert res["timed_out"] is False
+        assert res["success"] is success, res
+        if code is not None:
+            assert res["return_code"] == code
+        assert _exec("echo next", ns)["success"] is True
+    finally:
+        _close(ns)
+
+
+def test_an_unreadable_exit_code_is_a_failure() -> None:
+    from abstractcore.tools import shell_tools
+
+    r = ShellCommandResult(stdout="x", exit_code=None, exit_code_unreadable=True)
+    assert shell_tools._failure(r) == "Command failed: its exit code could not be read, so it is not reported as a success"
+    assert shell_tools._render_result(r).endswith("❌ " + shell_tools._failure(r))
+
+
+def test_reap_kills_the_group_before_freeing_the_pid_and_close_never_signals_it(monkeypatch) -> None:
+    from abstractcore.tools import shell_session as ss
+
+    calls = []
+    monkeypatch.setattr(ss.os, "killpg", lambda pid, sig: calls.append(("killpg", pid, sig)))
+    monkeypatch.setattr(ss.os, "kill", lambda pid, sig: calls.append(("kill", pid, sig)))
+    monkeypatch.setattr(ss.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(ss.os, "waitpid", lambda pid, flags: calls.append(("waitpid", pid, flags)) or (pid, 3 << 8))
+    sess = ss.ShellSession(session_id="fake", shell_path="/bin/sh")
+    sess._pid = 424242
+    assert sess._reap() == 3
+    assert calls == [("killpg", 424242, ss.signal.SIGKILL), ("waitpid", 424242, 0)]
+    assert sess._pid is None and sess._exit_status == 3
+    calls.clear()
+    sess.close()
+    assert calls == []  # the freed pid is never signalled
+    assert sess._reap() == 3
+
+
+def test_is_alive_that_reaps_keeps_the_status_and_forgets_the_pid(tmp_path) -> None:
+    sess = ShellSession(session_id="alive_reap", shell_path=shutil.which("bash") or "/bin/sh", cwd=str(tmp_path))
+    sess.start()
+    try:
+        sess._write("exit 6\n")
+        deadline = time.monotonic() + 10
+        while sess.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert sess._pid is None and sess._exit_status == 6
+        assert sess._reap() == 6
+    finally:
+        sess.close()
+
+
+def test_a_concurrent_is_alive_does_not_lose_the_exit_code(tmp_path) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    stop = threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            sess.is_alive()
+
+    t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    try:
+        r = sess.run("exit 5", timeout_s=10)
+        assert r.session_ended is True and r.exit_code == 5
+    finally:
+        stop.set()
+        t.join(timeout=5)
+        reg.close_all()
+
+
+def test_pipefail_is_back_after_a_timeout(tmp_path) -> None:
+    ns = "timeout-pipefail"
+    try:
+        res = _exec("set +o pipefail; sleep 30", ns, timeout=2, working_directory=str(tmp_path))
+        assert res["timed_out"] is True
+        after = _exec("false | true", ns, timeout=10)
+        assert after["success"] is False and after["return_code"] == 1 and after["pipefail"] is True
+    finally:
+        _close(ns)
+
+
+def test_readonly_and_nounset_cannot_break_the_status_line(tmp_path) -> None:
+    ns = "readonly-status"
+    try:
+        assert _exec("readonly __abstract_rc __abstract_pf 2>/dev/null; set -u; true", ns, working_directory=str(tmp_path))["success"] is True
+        res = _exec("false", ns, timeout=10)
+        assert res["timed_out"] is False and res["success"] is False and res["return_code"] == 1
+        assert _exec("echo ok", ns, timeout=10)["success"] is True
+    finally:
+        _close(ns)
+
+
+def test_a_signal_that_ends_the_session_is_named(tmp_path) -> None:
+    ns = "signal-ended"
+    try:
+        res = _exec("kill -KILL $$", ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is False and res["session_ended"] is True and res["return_code"] == -9
+        assert "(exit code -9: terminated by SIGKILL)" in res["error"]
+    finally:
+        _close(ns)
+
+
+def test_crlf_output_counts_the_normalised_text(tmp_path) -> None:
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        r = sess.run("awk 'BEGIN { for (i = 0; i < 200000; i++) printf \"filler%d\\r\\n\", i }'; (exit 2)", timeout_s=30)
+        full = "".join(f"filler{i}\n" for i in range(200000))
+        assert r.exit_code == 2
+        assert r.stdout == f"{full[:5000]}\n... ({len(full) - 20000} chars omitted) ...\n{full[-15000:]}"
+    finally:
+        reg.close_all()
+
+
+def test_exit_0_ending_the_session_is_still_a_failure(tmp_path) -> None:
+    ns = "exit-zero"
+    try:
+        res = _exec("exit 0", ns, working_directory=str(tmp_path))
+        assert res["success"] is False and res["session_ended"] is True and res["return_code"] == 0
+        assert "(exit code 0)" in res["error"] and "is lost" in res["error"]
+    finally:
+        _close(ns)
+
+
+def test_shell_exec_refusals_are_failure_dicts(monkeypatch) -> None:
+    from abstractcore.tools import shell_tools
+
+    empty = shell_tools.shell_exec("   ")
+    assert empty == {"success": False, "error": "command must be a non-empty string", "command": "", "rendered": "Error: command must be a non-empty string"}
+
+    class Broken:
+        def get(self, key):
+            return None
+
+        def open(self, **kw):
+            raise RuntimeError("no pty")
+
+    monkeypatch.setattr(shell_tools, "get_shell_session_registry", lambda: Broken())
+    failed = shell_tools.shell_exec("echo hi")
+    assert failed["success"] is False and failed["error"] == "shell session failed: no pty"
+    assert failed["rendered"] == "Error: shell session failed: no pty"
+
+
+def test_write_stdin_that_ends_the_session_is_a_failure(tmp_path) -> None:
+    from abstractcore.tools import shell_tools
+
+    ns = "stdin-ends"
+    try:
+        assert _exec("sleep 2", ns, timeout=1, working_directory=str(tmp_path))["timed_out"] is True
+        res = shell_tools.shell_write_stdin("exit 3", read_timeout=10, _registry_namespace=ns)
+        assert res["success"] is False and res["session_ended"] is True and res["return_code"] == 3
+        assert res["error"].startswith("The shell session ended during this command (exit code 3)")
+        missing = shell_tools.shell_write_stdin("hi", _registry_namespace="nowhere-r5")
+        assert missing["success"] is False and "no active shell session" in missing["error"]
+    finally:
+        _close(ns)
+
+
+# --- review round 6 (2026-11-17) --------------------------------------------------------------
+
+
+def test_a_prompt_is_never_answered_by_the_tool(tmp_path) -> None:
+    ns = "prompt"
+    try:
+        cmd = "read -p 'Proceed? [Y/n] ' a; case \"${a:-Y}\" in Y|y) echo PROCEEDED;; *) echo ABORTED;; esac"
+        res = _exec(cmd, ns, timeout=2, working_directory=str(tmp_path))
+        assert res["success"] is False and res["timed_out"] is True
+        assert "PROCEEDED" not in res["rendered"]
+        assert _exec("echo after", ns, timeout=10)["success"] is True
+    finally:
+        _close(ns)
+
+
+def test_a_shadowed_exit_cannot_turn_a_failure_into_success(tmp_path) -> None:
+    ns = "shadowed-exit"
+    try:
+        assert _exec("exit() { :; }; alias exit=true; alias false=true 2>/dev/null; :", ns, working_directory=str(tmp_path))["success"] is True
+        res = _exec("sh -c 'exit 9'", ns, timeout=10)
+        assert res["success"] is False and res["return_code"] == 9
+        assert _exec("command false", ns, timeout=10)["return_code"] == 1
+    finally:
+        _close(ns)
+
+
+def test_set_e_with_a_failing_and_list_keeps_the_session(tmp_path) -> None:
+    ns = "set-e-and"
+    try:
+        res = _exec("set -e; false && true", ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is False and res["return_code"] == 1 and res["session_ended"] is False
+        assert _exec("echo still", ns, timeout=10)["success"] is True
+    finally:
+        _close(ns)
+
+
+def test_a_status_line_without_a_code_fails_the_call(tmp_path, monkeypatch) -> None:
+    from abstractcore.tools import shell_session as ss
+    from abstractcore.tools import shell_tools
+
+    sess = ShellSession(session_id="no_code", shell_path=shutil.which("bash") or "/bin/sh", cwd=str(tmp_path))
+    sess.start()
+    try:
+        monkeypatch.setattr(ss.ShellSession, "_read_until_sentinel", lambda self, sentinel, *, deadline: ss._Read("out", None, False, None, 3, False, None))
+        r = sess.run("echo hi", timeout_s=5)
+        assert r.exit_code is None and r.exit_code_unreadable is True
+        assert shell_tools._failure(r) is not None
+    finally:
+        sess.close()
+
+
+def test_history_expansion_is_off(tmp_path) -> None:
+    ns = "no-history"
+    try:
+        res = _exec('echo "Hello, World!"', ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is True and "Hello, World!" in res["rendered"] and "event not found" not in res["rendered"]
+        res = _exec('echo "#!/bin/sh" > a.sh', ns, timeout=10)
+        assert res["success"] is True and (tmp_path / "a.sh").read_text() == "#!/bin/sh\n"
+    finally:
+        _close(ns)
+
+
+def test_a_literal_tab_reaches_the_command(tmp_path) -> None:
+    ns = "literal-tab"
+    try:
+        cmd = "cat > Makefile <<'EOF'\nall:\n\techo built\nEOF"
+        res = _exec(cmd, ns, timeout=10, working_directory=str(tmp_path))
+        assert res["success"] is True, res["rendered"]
+        assert (tmp_path / "Makefile").read_text() == "all:\n\techo built\n"
+    finally:
+        _close(ns)
+
+
+def test_no_echo_even_when_the_parent_is_slow_to_configure_the_terminal(tmp_path, monkeypatch) -> None:
+    import termios
+
+    parent = os.getpid()
+    real = termios.tcgetattr
+
+    def slow_in_parent(fd):
+        if os.getpid() == parent:
+            time.sleep(1.5)  # the shell and its line editor start before the parent gets here
+        return real(fd)
+
+    monkeypatch.setattr(termios, "tcgetattr", slow_in_parent)
+    reg = ShellSessionRegistry()
+    sess = reg.open(cwd=str(tmp_path))
+    try:
+        r = sess.run("echo XYZZY_MARKER")
+        assert r.stdout == "XYZZY_MARKER\n", r.stdout
+        r = sess.run("pwd")
+        assert r.stdout.strip().endswith(os.path.basename(str(tmp_path))) and "pwd" not in r.stdout
+    finally:
+        reg.close_all()
+
+
+def test_the_reassert_trace_never_reaches_the_next_call(tmp_path) -> None:
+    ns = "xtrace"
+    try:
+        _exec("set -x; trap 'echo DEBUG_TRAP_RAN' DEBUG", ns, timeout=10, working_directory=str(tmp_path))
+        res = _exec("echo clean", ns, timeout=10)
+        assert res["success"] is True
+        assert "pipefail" not in res["rendered"].split("\n+ echo clean", 1)[0]
+    finally:
+        _close(ns)
+
+
+def test_is_alive_kills_the_group_before_reaping_a_shell_whose_terminal_closed(monkeypatch) -> None:
+    from abstractcore.tools import shell_session as ss
+
+    calls = []
+    monkeypatch.setattr(ss.os, "killpg", lambda pid, sig: calls.append(("killpg", pid)))
+    monkeypatch.setattr(ss.os, "waitpid", lambda pid, flags: calls.append(("waitpid", pid, flags)) or (pid, 2 << 8))
+    sess = ss.ShellSession(session_id="fake_alive", shell_path="/bin/sh")
+    sess._pid = 434343
+    sess._pty_closed.set()
+    assert sess.is_alive() is False
+    assert calls == [("killpg", 434343), ("waitpid", 434343, 0)]
+    assert sess._pid is None and sess._exit_status == 2
+
+
+# --- merged with 2.40.0's resync (a session that cannot resynchronise is closed) -----------------
+
+
+def test_shell_exec_says_a_session_closed_after_a_failed_resync_and_the_next_call_starts_fresh(tmp_path, monkeypatch) -> None:
+    from abstractcore.tools import shell_session
+    from abstractcore.tools.shell_session import get_shell_session_registry, namespaced_session_id
+
+    # The child ignores SIGINT, so no attempt's marker can ever print: any limit gives this outcome.
+    monkeypatch.setattr(shell_session, "_RESYNC_ATTEMPT_TIMEOUT_S", 0.5)
+    ns = "resync-closed"
+    try:
+        assert _exec("true", ns, timeout=10, working_directory=str(tmp_path))["success"] is True
+        _start_child(get_shell_session_registry().get(namespaced_session_id(ns, "main")), _IGNORES_INTERRUPTS)
+        res = _exec("echo FRESH_ONLY", ns, timeout=5)
+        assert res["success"] is False and res["command"] == "echo FRESH_ONLY"
+        assert res["error"].startswith("shell session failed: ") and "could not be resynchronised" in res["error"]
+        assert res["rendered"] == "Error: " + res["error"]
+        fresh = _exec("echo FRESH_ONLY", ns, timeout=10)
+        assert fresh["success"] is True and fresh["return_code"] == 0
+        assert "new shell session 'main' started" in fresh["rendered"]
+        assert fresh["rendered"].endswith("FRESH_ONLY\n") and "STALE" not in fresh["rendered"]
+    finally:
+        _close(ns)

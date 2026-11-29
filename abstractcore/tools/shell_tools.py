@@ -28,8 +28,15 @@ output ("new session started") so the model never assumes state survived.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Dict, Optional
 
+from .command_verdict import (
+    NO_PIPEFAIL_NOTE,
+    UNKNOWN_PIPEFAIL_NOTE,
+    UNREADABLE_EXIT_CODE_SENTENCE,
+    command_failure_sentence,
+    session_ended_sentence,
+)
 from .core import tool
 from .sandbox import KIND_UNSANDBOXED, sandbox_for_tool_call
 from .shell_session import (
@@ -72,9 +79,37 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
         )
     if result.exit_code is not None:
         parts.append(f"exit_code: {result.exit_code}")
+        # Same verdict wording as execute_command (exit code only, output never scanned).
+        if result.session_ended:
+            pass
+        elif result.pipefail is False:
+            parts.append(NO_PIPEFAIL_NOTE)
+        elif result.pipefail is None:
+            parts.append(UNKNOWN_PIPEFAIL_NOTE)
     out = result.stdout if result.stdout else "(no output)"
     parts.append(out)
+    failure = _failure(result)
+    if failure and not result.timed_out:
+        parts.append(f"❌ {failure}")
     return "\n".join(parts)
+
+
+def _failure(result: ShellCommandResult, *, timeout_s: Optional[float] = None) -> Optional[str]:
+    """The failure sentence of a command result, or None when it succeeded."""
+    if result.session_ended:
+        return session_ended_sentence(result.exit_code)
+    if result.timed_out:
+        within = f" after {timeout_s:g}s" if timeout_s else ""
+        return f"Command timed out{within}; the session survives (feed it with shell_write_stdin, or shell_close it)"
+    if result.exit_code_unreadable:
+        return UNREADABLE_EXIT_CODE_SENTENCE
+    if result.exit_code not in (None, 0):
+        return command_failure_sentence(int(result.exit_code))
+    return None
+
+
+def _refused(command: str, message: str, rendered: Optional[str] = None) -> Dict[str, Any]:
+    return {"success": False, "error": message, "command": command, "rendered": rendered or f"Error: {message}"}
 
 
 @tool(
@@ -84,9 +119,9 @@ def _render_result(result: ShellCommandResult, *, prefix_lines: Optional[list] =
         "(never survives a host restart)."
     ),
     when_to_use=(
-        "Multi-step shell workflows where state must persist: activate a venv then run tools in it, "
-        "cd and work there, start a background process (`&`) and inspect it later. A 'new shell "
-        "session' notice in output means prior state is gone."
+        "Stateful shell work (venv, cd, background & jobs); a 'new shell session' notice means "
+        "prior state is gone. Never pipe into head. Group grep tests: cmd | { grep pat || [ $? -eq 1 ]; }, "
+        "cmd | { grep pat >/dev/null && echo y || echo n; }"
     ),
     # Side-effect tag for consumers (abstractagent repeat-guard reads
     # ToolDefinition.tags); mirrors tools/inventory.py — test-pinned.
@@ -105,7 +140,7 @@ def shell_exec(
     timeout: float = 120,
     _registry_namespace: str = "",
     _sandbox: Optional[dict] = None,
-) -> str:
+) -> Dict[str, Any]:
     """Run `command` in the persistent session `session_id`, creating it if needed.
 
     `working_directory` sets the INITIAL cwd when the session is first created (ignored on an
@@ -114,24 +149,25 @@ def shell_exec(
     call says so).
 
     Args:
-        command: Shell command line to run in the session (bash syntax; a trailing `&` starts a background process that outlives the call).
+        command: Shell command line to run in the session (bash syntax; pipelines use pipefail, so any failing stage sets exit_code; a trailing `&` starts a background process that outlives the call).
         session_id: Name of the persistent session to run in (default: "main"); a new name starts a separate shell with its own cwd and environment.
         working_directory: Initial directory of the session when this call creates it (default: the current directory); ignored on an existing session, use `cd` there.
         timeout: Seconds this call waits for the command (default: 120); on timeout the output so far is returned, the session survives and resyncs on the next call (or is closed if it cannot).
     """
     cmd = str(command or "").strip()
     if not cmd:
-        return "Error: command must be a non-empty string"
+        return _refused(cmd, "command must be a non-empty string")
     sid = str(session_id or "").strip() or _DEFAULT_SESSION_ID
     key = namespaced_session_id(_registry_namespace, sid)
     registry = get_shell_session_registry()
 
     sandbox = sandbox_for_tool_call(_sandbox)
     if sandbox.refuses:
-        return f"Error: {sandbox.refusal()}\n{sandbox.rendered_line()}"
+        return _refused(cmd, sandbox.refusal(), f"Error: {sandbox.refusal()}\n{sandbox.rendered_line()}")
     bound = sandbox if (sandbox.spec is not None or sandbox.kind != KIND_UNSANDBOXED) else None
 
     existing = registry.get(key)
+    timeout_s = _coerce_float(timeout, 120.0, cap=_MAX_TIMEOUT_S)
     try:
         session = registry.open(
             session_id=key,
@@ -139,14 +175,33 @@ def shell_exec(
             sandbox=bound,
         )
         created = session is not existing
-        result = session.run(cmd, timeout_s=_coerce_float(timeout, 120.0, cap=_MAX_TIMEOUT_S))
+        result = session.run(cmd, timeout_s=timeout_s)
+        timeout_s = max(1.0, timeout_s)  # the session's own floor: the wait that really applied
     except Exception as e:
-        return f"Error: shell session failed: {e}"
+        return _refused(cmd, f"shell session failed: {e}")
 
     prefix = [_new_session_notice(sid)] if created else []
     if bound is not None:
         prefix.append(bound.rendered_line())
-    return _render_result(result, prefix_lines=prefix or None)
+    failure = _failure(result, timeout_s=timeout_s)
+    # Shaped like execute_command's result, so hosts see a failure as a failure (`success`)
+    # while the model reads the same text as before (`rendered`).
+    out: Dict[str, Any] = {
+        "success": failure is None,
+        "error": failure,
+        "command": cmd,
+        "session_id": sid,
+        "return_code": result.exit_code,
+        "exit_code": result.exit_code,
+        "pipefail": result.pipefail,
+        "timed_out": bool(result.timed_out),
+        "session_ended": bool(result.session_ended),
+        "output_truncated": bool(result.truncated),
+        "rendered": _render_result(result, prefix_lines=prefix or None),
+    }
+    if bound is not None:
+        out["sandbox"] = bound.describe()
+    return out
 
 
 @tool(
@@ -170,7 +225,7 @@ def shell_write_stdin(
     session_id: str = _DEFAULT_SESSION_ID,
     read_timeout: float = 5,
     _registry_namespace: str = "",
-) -> str:
+) -> Dict[str, Any]:
     """Write `input` (newline-terminated) to the session's foreground process and read output.
 
     Args:
@@ -182,16 +237,29 @@ def shell_write_stdin(
     key = namespaced_session_id(_registry_namespace, sid)
     session = get_shell_session_registry().get(key)
     if session is None or not session.is_alive():
-        return (
-            f"Error: no active shell session '{sid}'. Start one with shell_exec first "
+        message = (
+            f"no active shell session '{sid}'. Start one with shell_exec first "
             "(sessions do not survive host restarts)."
         )
+        return {"success": False, "error": message, "session_id": sid, "rendered": f"Error: {message}"}
     try:
         session.write_stdin(str(input if input is not None else ""))
         result = session.read_output(timeout_s=_coerce_float(read_timeout, 5.0, cap=_MAX_TIMEOUT_S))
     except Exception as e:
-        return f"Error: shell session failed: {e}"
-    return _render_result(result)
+        message = f"shell session failed: {e}"
+        return {"success": False, "error": message, "session_id": sid, "rendered": f"Error: {message}"}
+    # An interactive read has no exit code; only input that ended the shell is a failure.
+    failure = _failure(result)
+    return {
+        "success": failure is None,
+        "error": failure,
+        "session_id": sid,
+        "return_code": result.exit_code,
+        "exit_code": result.exit_code,
+        "session_ended": bool(result.session_ended),
+        "output_truncated": bool(result.truncated),
+        "rendered": _render_result(result),
+    }
 
 
 @tool(

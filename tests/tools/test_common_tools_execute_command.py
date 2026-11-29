@@ -279,3 +279,208 @@ def test_success_render_byte_stable_without_clamp() -> None:
         ]
     )
     assert out["rendered"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Pipelines fail when any stage fails (2026-11-17: `cargo build 2>&1 | grep -E
+# '^error' -A 7 | head -60` failed to build, and the tool said "Return code: 0"
+# and "Command completed successfully"). The verdict comes from the exit code
+# alone; stdout/stderr are kept in full and never scanned.
+# ---------------------------------------------------------------------------
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="pipefail applies to POSIX shells")
+
+
+@posix_only
+def test_failing_first_stage_of_a_pipe_fails_the_command() -> None:
+    out = execute_command("sh -c 'exit 3' | cat", timeout=10)
+    assert out["pipefail"] is True
+    assert out["success"] is False
+    assert out["return_code"] == 3
+    assert out["error"] == "Command failed (exit code 3)"
+    assert "❌ Command failed (exit code 3)" in out["rendered"]
+
+
+@posix_only
+def test_the_reported_cargo_shape_is_a_failure_with_its_output() -> None:
+    cmd = "sh -c 'echo error: x; echo noise; exit 101' 2>&1 | grep -E '^error' -A 7 | head -60"
+    out = execute_command(cmd, timeout=10)
+    assert out["success"] is False
+    assert out["return_code"] == 101
+    assert "error: x" in out["stdout"]
+    rendered = out["rendered"]
+    assert "🔢 Return code: 101" in rendered
+    assert "error: x" in rendered
+    assert rendered.endswith("❌ Command failed (exit code 101)")
+    assert "completed successfully" not in rendered
+    assert "non-zero exit code" not in rendered
+
+
+@posix_only
+def test_successful_pipeline_succeeds() -> None:
+    out = execute_command("printf 'a\\nb\\n' | grep b | cat", timeout=10)
+    assert out["success"] is True
+    assert out["return_code"] == 0
+    assert out["error"] is None
+    assert out["stdout"] == "b\n"
+    assert out["pipefail"] is True
+
+
+@posix_only
+def test_sigpipe_exit_141_is_a_failure_that_names_the_cut_off() -> None:
+    out = execute_command("yes | head -n 1", timeout=10)
+    assert out["success"] is False
+    assert out["return_code"] == 141
+    assert out["stdout"] == "y\n"
+    assert "killed by SIGPIPE" in out["error"] and "cut off before finishing" in out["error"]
+    assert "rerun without that stage" in out["rendered"]
+
+
+@posix_only
+def test_nonzero_exit_without_capture_still_says_failed() -> None:
+    out = execute_command("exit 5", timeout=10, capture_output=False)
+    assert out["success"] is False
+    assert "❌ Command failed (exit code 5)" in out["rendered"]
+
+
+@posix_only
+def test_shell_without_pipefail_is_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    from abstractcore.tools import sandbox as sb
+
+    monkeypatch.setattr(sb, "_SHELL", (("/bin/sh", "-c"), False))
+    out = execute_command("echo hi", timeout=10)
+    assert out["success"] is True
+    assert out["pipefail"] is False
+    assert "this shell has no pipefail" in out["rendered"]
+
+
+def test_tool_metadata_teaches_pipefail_and_no_truncating_pipes() -> None:
+    td = execute_command._tool_definition
+    assert "pipefail" in td.description
+    assert "head" in td.when_to_use and "[ $? -eq 1 ]" in td.when_to_use
+    for ex in td.examples or []:
+        assert "| head" not in str(ex.get("arguments", {}).get("command", ""))
+
+
+# --- review round 2 (2026-11-17) --------------------------------------------------------
+
+
+@posix_only
+def test_taught_match_test_after_a_pipe_survives_a_large_producer() -> None:
+    # `grep -q` exits at the first match; the producer then gets SIGPIPE (141) and pipefail
+    # fails the pipeline, inverting `&& yes || no`. The taught `grep pat >/dev/null` reads it all.
+    out = execute_command("seq 1 200000 | grep -E '^5$' >/dev/null && echo yes || echo no", timeout=30)
+    assert out["success"] is True and out["stdout"] == "yes\n", out["rendered"]
+    td = execute_command._tool_definition
+    assert "cmd | { grep pat >/dev/null && echo y || echo n; }" in td.when_to_use
+
+
+@posix_only
+def test_taught_match_test_keeps_a_failing_producer() -> None:
+    # Ungrouped, `producer | grep pat >/dev/null && echo yes || echo no` answers CLEAN with rc 0
+    # when the producer fails (the `||` branch swallows the pipeline's failure).
+    cmd = "sh -c 'echo \"error: boom\"; exit 101' 2>&1 | { grep error >/dev/null && echo HAS_ERRORS || echo CLEAN; }"
+    out = execute_command(cmd, timeout=10)
+    assert out["success"] is False and out["return_code"] == 101
+    assert out["stdout"] == "HAS_ERRORS\n"
+    no_match = execute_command("echo a | { grep zzz >/dev/null && echo yes || echo no; }", timeout=10)
+    assert no_match["success"] is True and no_match["stdout"] == "no\n"
+    big = execute_command("seq 1 200000 | { grep -E '^5$' >/dev/null && echo yes || echo no; }", timeout=30)
+    assert big["success"] is True and big["stdout"] == "yes\n", big["rendered"]
+
+
+@posix_only
+def test_taught_no_match_form_keeps_the_producers_and_greps_own_failure() -> None:
+    failed = execute_command("sh -c 'echo a; exit 101' | { grep zzz || [ $? -eq 1 ]; }", timeout=10)
+    assert failed["success"] is False and failed["return_code"] == 101
+    no_match = execute_command("echo a | { grep zzz || [ $? -eq 1 ]; }", timeout=10)
+    assert no_match["success"] is True and no_match["return_code"] == 0
+    bad_pattern = execute_command("echo a | { grep -E '(' || [ $? -eq 1 ]; }", timeout=10)
+    assert bad_pattern["success"] is False  # grep's own error (exit 2) still fails
+    td = execute_command._tool_definition
+    assert "cmd | { grep pat || [ $? -eq 1 ]; }" in td.when_to_use
+    assert "|| true" not in td.when_to_use
+    assert all("|| true" not in str(ex["arguments"]["command"]) for ex in td.examples)
+
+
+@posix_only
+def test_long_failing_output_keeps_its_tail() -> None:
+    cmd = "i=0; while [ $i -lt 2000 ]; do echo \"filler_line_${i}_xxxxxxxxxx\"; i=$((i+1)); done; printf 'FINAL_%s\\n' BUILD_ERROR; exit 2"
+    out = execute_command(cmd, timeout=30)
+    assert len(out["stdout"]) > 51_000
+    assert out["success"] is False and out["return_code"] == 2
+    assert out["stdout_truncated"] is True
+    rendered = out["rendered"]
+    assert "FINAL_BUILD_ERROR" in rendered
+    assert "filler_line_0_" in rendered  # the head is kept too
+    stdout = out["stdout"]
+    assert f"\n... ({len(stdout) - 20000} chars omitted) ...\n{stdout[-15000:]}" in rendered
+    assert f"📤 STDOUT:\n{stdout[:5000]}\n... (" in rendered
+    assert "`stdout`" not in rendered and "field" not in rendered  # the runtime may pop/offload it
+    assert rendered.endswith("❌ Command failed (exit code 2)")
+
+
+@posix_only
+def test_long_successful_output_still_keeps_its_head_only() -> None:
+    cmd = "i=0; while [ $i -lt 1700 ]; do echo \"filler_line_${i}_xxxxxxxxxx\"; i=$((i+1)); done; printf 'FINAL_%s\\n' OK_MARK"
+    out = execute_command(cmd, timeout=30)
+    assert out["success"] is True
+    assert "FINAL_OK_MARK" not in out["rendered"] and "(output truncated," in out["rendered"]
+
+
+@posix_only
+def test_failure_without_output_says_so() -> None:
+    out = execute_command("exit 9", timeout=10)
+    assert out["success"] is False
+    assert out["rendered"].endswith("\n(no output)\n\n❌ Command failed (exit code 9)")
+    noisy = execute_command("echo something; exit 9", timeout=10)
+    assert "(no output)" not in noisy["rendered"]
+
+
+@posix_only
+def test_a_signal_that_killed_the_shell_is_named() -> None:
+    out = execute_command("kill -KILL $$", timeout=10)
+    assert out["success"] is False and out["return_code"] == -9
+    assert out["error"] == "Command failed (exit code -9): terminated by SIGKILL"
+    assert "terminated by SIGKILL" in out["rendered"]
+
+
+def test_head_is_still_warned_against_tail_is_not() -> None:
+    w = execute_command._tool_definition.when_to_use
+    assert "never pipe into head" in w and "tail" not in w
+
+
+@posix_only
+def test_long_failing_stderr_keeps_its_tail() -> None:
+    cmd = "i=0; while [ $i -lt 600 ]; do echo \"err_line_${i}_xxxxxxxxxx\" >&2; i=$((i+1)); done; printf 'LAST_%s\\n' STDERR_ERROR >&2; exit 3"
+    out = execute_command(cmd, timeout=30)
+    assert len(out["stderr"]) > 5000 and out["stderr_truncated"] is True
+    assert "LAST_STDERR_ERROR" in out["rendered"]
+    stderr = out["stderr"]
+    assert f"❌ STDERR:\n{stderr[:1250]}\n... ({len(stderr) - 5000} chars omitted) ...\n{stderr[-3750:]}" in out["rendered"]
+    assert "err_line_0_" in out["rendered"]
+
+
+@posix_only
+def test_plain_exit_141_is_not_blamed_on_a_pipeline_stage() -> None:
+    out = execute_command("exit 141", timeout=10)
+    assert out["success"] is False and out["return_code"] == 141
+    assert "later pipeline stage" not in out["error"]
+    assert "usually" in out["error"]
+
+
+@posix_only
+def test_the_shell_is_resolved_once_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from abstractcore.tools import sandbox as sb
+
+    calls = []
+    answers = iter([(("/bin/sh", "-c"), False), (("/bin/sh", "-o", "pipefail", "-c"), True)])
+
+    def flaky():
+        calls.append(1)
+        return next(answers)
+
+    monkeypatch.setattr(sb, "posix_shell", flaky)
+    out = execute_command("sh -c 'exit 3' | cat", timeout=10)
+    assert len(calls) == 1
+    assert out["pipefail"] is False and out["return_code"] == 0  # the argv and the field agree
