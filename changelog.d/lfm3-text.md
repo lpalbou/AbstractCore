@@ -33,14 +33,19 @@
   MLX keeps reporting what it could not carry in `media_dropped`. Ollama now sends an attachment on a plain prompt
   too (it used the route that ignores attachments), and an Ollama or LM Studio vision model given a picture and a
   document receives both (the document's text in the message).
-- **Through AbstractCore's server a refused request is HTTP 400** (`server/app.py`) with `type`
-  `invalid_request_error` and code `unsupported_feature`, never a 500 that remote clients retry; in process it
-  keeps its type (`providers/base.py` wrapped it into a `ProviderAPIError`, which was retried). A streamed request
-  opens at once as before (the model is called on the stream's own thread, where a busy shared model is waited
-  for); its refusal arrives as the stream's error event, typed `invalid_request_error` with the code
-  `unsupported_feature` (other errors keep the `server_error` event). AbstractCore's own OpenAI-compatible provider
-  raises `UnsupportedFeatureError`, not retried, for that event as for the 400. A streamed request that waited for
-  a busy shared Hugging Face model and was stopped meanwhile no longer starts its generation.
+- **Through AbstractCore's server a refused request is the caller's error, never a server fault**
+  (`server/app.py`): a plain request gets HTTP 400 with `type` `invalid_request_error` and code
+  `unsupported_feature`, where it used to get a 500 that remote clients retried; in process the error keeps its type
+  (`providers/base.py` wrapped it into a `ProviderAPIError`, which was retried). A streamed request opens at once as
+  before (the model is called on the stream's own thread, where a busy shared model is waited for); its refusal
+  arrives as the stream's error event, typed `invalid_request_error` with the code `unsupported_feature` (an invalid
+  request: `invalid_request_error` / `invalid_request`; any other error keeps the `server_error` event).
+  AbstractCore's own OpenAI-compatible provider raises `UnsupportedFeatureError`, not retried, for that event as for
+  the 400 (and `InvalidRequestError` for the invalid-request event); another server's events are read as before.
+- **A request stopped while it waited for a busy shared Hugging Face model never starts its generation**
+  (`providers/huggingface_provider.py`), streamed or not: when an instance serves another run (a host pool, the
+  server lending a resident model), a caller that stopped in the meantime (its cancel event set, e.g. a client that
+  left) gets `GenerationCancelledError` instead of a generation started once the model is free.
 - **The `abstractcore[apple]` setting needs mlx-vlm 0.7.12 or newer** (still below 0.8.0): the first release
   that loads LFM3 without leaking its reasoning into the answer. It brings mlx 0.32.4 and transformers 5.14 or
   newer with it.

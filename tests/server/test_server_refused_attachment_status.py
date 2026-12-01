@@ -476,6 +476,24 @@ def test_cores_own_provider_raises_the_same_refusal_for_the_event_and_the_400(mo
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("error,expected", [
+    ({"message": "m", "type": "invalid_request_error", "code": "unsupported_feature"}, "UnsupportedFeatureError"),
+    ({"message": "m", "type": "invalid_request_error", "code": "invalid_request"}, "InvalidRequestError"),
+    ({"message": "m", "type": "invalid_request_error", "code": "context_length_exceeded"}, "ProviderAPIError"),
+    ({"message": "m", "type": "invalid_request_error"}, "ProviderAPIError"),
+    ({"message": "m", "type": "server_error"}, "ProviderAPIError"),
+], ids=["core-unsupported", "core-invalid", "other-code", "no-code", "server-error"])
+def test_only_cores_own_codes_change_how_a_stream_error_event_is_raised(error, expected):
+    """Review 4th pass U1: another server's event typed `invalid_request_error` (another code, or none)
+    is handled as on 2.41.0 (a retried `ProviderAPIError`); only AbstractCore's two codes are typed."""
+    from abstractcore.providers.openai_compatible_provider import OpenAICompatibleProvider
+
+    p = OpenAICompatibleProvider(model="m", base_url="http://127.0.0.1:9/v1")
+    with pytest.raises(Exception) as e:
+        p._raise_on_stream_error_event({"error": error})
+    assert type(e.value).__name__ == expected
+
+
 @pytest.mark.parametrize("path", PATHS)
 def test_an_error_after_the_stream_opened_is_a_typed_event(monkeypatch, path):
     class _LateRefusal(StaticProvider):

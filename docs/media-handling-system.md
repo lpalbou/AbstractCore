@@ -299,8 +299,9 @@ A file that cannot be read is refused the same way, with the reader's own cause,
 `[Document: name]` placeholder: a corrupt PDF or DOCX ("Cannot read document file 'x.pdf': ..."), a
 PDF or Office file whose reader is not installed (the error says what to install), and a binary
 file of a type AbstractCore has no reader for (`.zip`, `.bin`...). Text files of any extension are
-read as text. Through AbstractCore's server these refusals are HTTP 400 `invalid_request_error`
-with the code `unsupported_feature`, so a client never retries them as a server fault. A streamed
+read as text. Through AbstractCore's server a plain request with such a refusal gets HTTP 400
+`invalid_request_error` with the code `unsupported_feature`, so a client never retries it as a server
+fault. A streamed
 request opens at once; its refusal arrives as the stream's error event with the same type and
 code, and AbstractCore's OpenAI-compatible provider raises `UnsupportedFeatureError` for it.
 

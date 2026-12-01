@@ -1690,13 +1690,15 @@ class OpenAICompatibleProvider(BaseProvider):
             return
         err = chunk.get("error") if isinstance(chunk, dict) else None
         if isinstance(err, dict) and err.get("type") == "invalid_request_error":
-            # A typed refusal (AbstractCore's server: a streamed request is prepared on the
-            # stream's own thread, so its refusal is an event, not a 400): the same error, not
-            # retried, as the 400 of the same request (`_raise_for_status`).
+            # AbstractCore's own server types a streamed refusal with one of its two codes (the
+            # provider is called on the stream's own thread, so the refusal is an event, not a
+            # 400): the same error, not retried, as the 400 of the same request. Any other
+            # server's event keeps the 2.41.0 handling below.
             label = self.PROVIDER_DISPLAY_NAME
             if err.get("code") == "unsupported_feature":
                 raise UnsupportedFeatureError(f"{label} refused the request: {message}")
-            raise InvalidRequestError(f"{label} API error (400): {message}", status_code=400)
+            if err.get("code") == "invalid_request":
+                raise InvalidRequestError(f"{label} API error (400): {message}", status_code=400)
         raise ProviderAPIError(
             f"{self.__class__.__name__.replace('Provider', '')} stream failed mid-generation: {message}"
         )
