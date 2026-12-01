@@ -9,25 +9,34 @@ used to start its generation anyway once the worker was free. Now the queued cal
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 
 from abstractcore.exceptions import GenerationCancelledError
 from abstractcore.providers.huggingface_provider import _InstanceGenerationWorker
+from tests.timing import patient
+
+LIMIT = patient(20.0)
 
 
-def _busy(worker: _InstanceGenerationWorker, seconds: float = 0.6) -> threading.Thread:
-    holder = threading.Thread(target=lambda: worker.run(lambda: time.sleep(seconds)), daemon=True)
+def _hold(worker: _InstanceGenerationWorker):
+    """Another run holds the worker until the returned event is set (deterministic: no sleeps)."""
+    released, holding = threading.Event(), threading.Event()
+
+    def run():
+        holding.set()
+        released.wait(LIMIT)
+
+    holder = threading.Thread(target=lambda: worker.run(run), daemon=True)
     holder.start()
-    time.sleep(0.1)
-    return holder
+    assert holding.wait(LIMIT)
+    return released, holder
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "stream"])
 def test_a_call_cancelled_while_queued_never_runs(streamed):
     worker = _InstanceGenerationWorker("test-cancel-queued")
-    holder = _busy(worker)
+    released, holder = _hold(worker)
     ran, outcome = [], {}
     cancel = threading.Event()
 
@@ -44,17 +53,26 @@ def test_a_call_cancelled_while_queued_never_runs(streamed):
 
     t = threading.Thread(target=caller, daemon=True)
     t.start()
-    time.sleep(0.1)
-    cancel.set()  # the caller stops while the holder still has the model
-    holder.join(timeout=5)
-    t.join(timeout=5)
+    cancel.set()  # the caller stops while the holder still has the model (queued or about to queue)
+    released.set()
+    holder.join(LIMIT)
+    t.join(LIMIT)
     assert ran == [] and "cancelled" in outcome, outcome
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "stream"])
 def test_a_call_not_cancelled_still_runs_after_the_holder(streamed):
     worker = _InstanceGenerationWorker("test-not-cancelled")
-    holder = _busy(worker, 0.3)
-    result = worker.stream(lambda: iter(["x"])) if streamed else worker.run(lambda: "x")
-    assert (list(result) if streamed else result) == (["x"] if streamed else "x")
-    holder.join(timeout=5)
+    released, holder = _hold(worker)
+    out = {}
+
+    def caller():
+        result = worker.stream(lambda: iter(["x"])) if streamed else worker.run(lambda: "x")
+        out["result"] = list(result) if streamed else result
+
+    t = threading.Thread(target=caller, daemon=True)
+    t.start()
+    released.set()
+    t.join(LIMIT)
+    holder.join(LIMIT)
+    assert out["result"] == (["x"] if streamed else "x")

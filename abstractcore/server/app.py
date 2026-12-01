@@ -3196,6 +3196,9 @@ def generate_streaming_responses_response(
             cleanup_thread = threading.Thread(target=delayed_streaming_cleanup, daemon=True)
             cleanup_thread.start()
 
+    except GenerationCancelledError as e:
+        # A Stop (the client left, or the host cancelled): nobody is reading, not a failure.
+        logger.info("Stream cancelled", request_id=request_id, detail=str(e))
     except Exception as e:
         logger.error(
             "❌ Responses streaming failed",
@@ -11019,6 +11022,9 @@ def generate_streaming_response(
             cleanup_thread = threading.Thread(target=delayed_streaming_cleanup, daemon=True)
             cleanup_thread.start()
 
+    except GenerationCancelledError as e:
+        # A Stop (the client left, or the host cancelled): nobody is reading, not a failure.
+        logger.info("Stream cancelled", request_id=request_id, detail=str(e))
     except Exception as e:
         logger.error(
             "❌ Streaming failed",

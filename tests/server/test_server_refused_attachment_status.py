@@ -179,7 +179,12 @@ def test_in_process_the_refusal_keeps_its_type_and_is_not_retried():
     assert len(calls) == 1
 
 
-# --- Streams: 2.41.0 timing on a free and on a busy shared model; typed refusal event -------
+# --- Streams: 2.41.0 behaviour on a free and on a busy shared model; typed refusal event ------
+# Deterministic (ADR 0050 rule 6): the stub providers and the busy model wait on events the test
+# controls, and the tests assert ORDER (headers while the provider is still blocked, the cancel seen
+# while it is still blocked, only then released). Waits are bounded by `patient(20)` only to turn a
+# hang into a failure. The latencies are reported by `timing_budget`, asserted under
+# ABSTRACTCORE_TIMING_STRICT=1 only.
 
 import asyncio
 import json as _json
@@ -188,6 +193,10 @@ import threading
 import time as _time
 
 from abstractcore.core.types import GenerateResponse as _GR
+from tests.timing import patient, timing_budget
+
+LIMIT = patient(20.0)
+PATHS = ["/v1/chat/completions", "/v1/responses"]
 
 
 def _install(monkeypatch, provider_cls, *, resident=None):
@@ -202,39 +211,57 @@ def _install(monkeypatch, provider_cls, *, resident=None):
     return core
 
 
-def _slow_provider(state, first_after=4.0):
-    class _Slow(StaticProvider):
+class _Gate:
+    """What a gated stub provider reports, and the event that releases its first token."""
+
+    def __init__(self):
+        self.entered = threading.Event()       # the provider is producing (blocked before its first token)
+        self.release = threading.Event()       # set by the test: produce the first token
+        self.cancelled = threading.Event()     # the provider saw the route's cancel event
+        self.first_token = threading.Event()   # the first token was produced
+        self.cancel_event = None
+
+
+def _gated_provider(gate: _Gate, *, then_block: bool = False):
+    """A concurrent provider (the route gives it a cancel event) whose first token waits for
+    `gate.release`; with `then_block`, it yields one token at once and then waits."""
+
+    class _Gated(StaticProvider):
         def supports_concurrent_generation(self):
             return True
 
         def generate(self, prompt="", **kw):
             ev = kw.get("_cancel_event") or kw.get("cancel_event")
+            gate.cancel_event = ev
             model = self.model
 
+            def wait_release_or_cancel() -> bool:
+                while not gate.release.is_set():
+                    if ev is not None and ev.wait(0.01):
+                        gate.cancelled.set()
+                        return False
+                return True
+
             def gen():
-                t0 = _time.time()
-                while _time.time() - t0 < first_after:
-                    if ev is not None and ev.is_set():
-                        state["cancel_seen_after_s"] = _time.time() - t0
-                        return
-                    _time.sleep(0.02)
-                state["first_chunk_after_s"] = _time.time() - t0
-                yield _GR(content="ok", model=model)
-                for _ in range(200):
-                    if ev is not None and ev.is_set():
-                        state["cancel_seen_after_first_chunk_s"] = _time.time() - t0
-                        return
-                    _time.sleep(0.02)
+                gate.entered.set()
+                if then_block:
+                    gate.first_token.set()
+                    yield _GR(content="ok", model=model)
+                if not wait_release_or_cancel():
+                    return
+                if not then_block:
+                    gate.first_token.set()
+                    yield _GR(content="ok", model=model)
                 yield _GR(content="", model=model, finish_reason="stop")
 
             return gen()
 
-    return _Slow
+    return _Gated
 
 
 def _shared_busy_model(state):
-    """A provider instance lent to the route (the gateway's case) whose model another run holds:
-    its calls go through the real `_InstanceGenerationWorker` of the Hugging Face provider."""
+    """A provider instance lent to the route (the gateway's case) whose calls go through the real
+    `_InstanceGenerationWorker` of the Hugging Face provider; `_hold(worker)` makes another run hold it."""
     from abstractcore.providers.huggingface_provider import _InstanceGenerationWorker
 
     worker = _InstanceGenerationWorker("test-busy-model")
@@ -242,6 +269,7 @@ def _shared_busy_model(state):
     class _Shared(StaticProvider):
         def generate(self, prompt="", **kw):
             model = self.model
+            state.setdefault("cancel_events", []).append(kw.get("cancel_event"))
             if kw.get("refuse"):
                 raise self._media_not_delivered(["clip.wav"], route="this route", cause="it carries no audio")
 
@@ -259,192 +287,245 @@ def _shared_busy_model(state):
     return _Shared("busy"), worker
 
 
+def _hold(worker):
+    """Another run holds the shared model until the returned event is set."""
+    released, holding = threading.Event(), threading.Event()
+
+    def run():
+        holding.set()
+        released.wait(LIMIT)
+
+    thread = threading.Thread(target=lambda: worker.run(run), daemon=True)
+    thread.start()
+    assert holding.wait(LIMIT)
+    return released, thread
+
+
+def _drained(worker):
+    """Every call queued on the worker before this one has been handled (the worker is FIFO)."""
+    worker.run(lambda: None)
+
+
 def _body(path, model):
     payload = {"model": f"huggingface/{model}", "stream": True}
     payload.update({"input": "hi"} if path.endswith("responses") else {"messages": [{"role": "user", "content": "hi"}]})
     return _json.dumps(payload).encode()
 
 
-def _asgi(core, path, *, model="m", leave_after=None, leave_after_first_body=False, timeout=8.0):
-    """Drive the app at ASGI level: [(t, type, status, body)]."""
-    body = _body(path, model)
-    sent = []
+class _Client:
+    """An ASGI client driven by the test: it leaves (http.disconnect) when `leave` is set."""
 
-    async def main():
-        t0 = _time.time()
-        msgs = [{"type": "http.request", "body": body, "more_body": False}]
-        got_body = asyncio.Event()
+    def __init__(self, core, path, model="m"):
+        self.core, self.path, self.model = core, path, model
+        self.t0 = _time.monotonic()
+        self.started = asyncio.Event()
+        self.created = asyncio.Event()
+        self.got_body = asyncio.Event()
+        self.leave = asyncio.Event()
+        self.started_after = None
+        self.events = []
 
-        async def receive():
-            if msgs:
-                return msgs.pop(0)
-            if leave_after_first_body:
-                await got_body.wait()
-            else:
-                await asyncio.sleep(leave_after if leave_after is not None else timeout + 5)
-            return {"type": "http.disconnect"}
+    async def receive(self):
+        if not hasattr(self, "_sent_body"):
+            self._sent_body = True
+            return {"type": "http.request", "body": _body(self.path, self.model), "more_body": False}
+        await self.leave.wait()
+        return {"type": "http.disconnect"}
 
-        async def send(message):
-            sent.append((_time.time() - t0, message["type"], message.get("status"), message.get("body") or b""))
-            if message["type"] == "http.response.body" and message.get("body"):
-                got_body.set()
+    async def send(self, message):
+        if message["type"] == "http.response.start":
+            self.started_after = _time.monotonic() - self.t0
+            self.status = message.get("status")
+            self.started.set()
+        elif message["type"] == "http.response.body":
+            body = message.get("body") or b""
+            for line in body.decode(errors="replace").splitlines():
+                if line.startswith("data: {"):
+                    self.events.append(_json.loads(line[6:]))
+            if b"response.created" in body:
+                self.created.set()
+            if body and b"response.created" not in body:
+                self.got_body.set()
 
-        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "path": path,
-                 "raw_path": path.encode(), "query_string": b"", "headers": [(b"content-type", b"application/json"),
-                 (b"host", b"t")], "client": ("127.0.0.1", 1), "server": ("t", 80), "scheme": "http", "root_path": ""}
-        try:
-            await asyncio.wait_for(core.app(scope, receive, send), timeout=timeout)
-        except Exception:
-            pass
-        await asyncio.sleep(0.3)
-
-    asyncio.run(main())
-    return sent
+    def run(self):
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                 "path": self.path, "raw_path": self.path.encode(), "query_string": b"",
+                 "headers": [(b"content-type", b"application/json"), (b"host", b"t")],
+                 "client": ("127.0.0.1", 1), "server": ("t", 80), "scheme": "http", "root_path": ""}
+        return asyncio.ensure_future(self.core.app(scope, self.receive, self.send))
 
 
-def _start(sent):
-    return next(s for s in sent if s[1] == "http.response.start")
+async def _until(event: "asyncio.Event", what: str):
+    try:
+        await asyncio.wait_for(event.wait(), LIMIT)
+    except asyncio.TimeoutError:
+        raise AssertionError(f"never happened: {what}") from None
 
 
-PATHS = ["/v1/chat/completions", "/v1/responses"]
+async def _until_thread(event: threading.Event, what: str):
+    if not await asyncio.to_thread(event.wait, LIMIT):
+        raise AssertionError(f"never happened: {what}")
+
+
+async def _finish(task):
+    try:
+        await asyncio.wait_for(task, LIMIT)
+    except Exception:
+        pass
 
 
 # Group 1: a free model ------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_free_model_headers_at_once_and_stop_before_the_first_token_cancels(monkeypatch, caplog, path):
-    state = {}
-    core = _install(monkeypatch, _slow_provider(state))
+def test_free_model_answers_before_the_first_token_and_a_stop_then_cancels(monkeypatch, caplog, path):
+    gate = _Gate()
+    core = _install(monkeypatch, _gated_provider(gate))
+
+    async def main():
+        client = _Client(core, path)
+        task = client.run()
+        await _until(client.started, "response headers")
+        if path.endswith("responses"):
+            await _until(client.created, "response.created")
+        assert client.status == 200 and not gate.first_token.is_set()  # answered while the provider waits
+        timing_budget(client.started_after, 0.3, "stream headers, first token pending")
+        await _until_thread(gate.entered, "the provider started")
+        t_leave = _time.monotonic()
+        client.leave.set()
+        await _until_thread(gate.cancelled, "the provider saw the cancel")
+        assert not gate.release.is_set() and not gate.first_token.is_set()  # cancelled while still blocked
+        timing_budget(_time.monotonic() - t_leave, 1.0, "stop before the first token: cancel seen")
+        gate.release.set()
+        await _finish(task)
+
     with caplog.at_level(logging.WARNING):
-        sent = _asgi(core, path, leave_after=0.5)
-    start = _start(sent)
-    assert start[2] == 200 and start[0] < 0.3, sent[:2]
-    if path.endswith("responses"):
-        first_body = next(s for s in sent if s[1] == "http.response.body" and s[3])
-        assert b"response.created" in first_body[3] and first_body[0] < 0.3
-    assert "cancel_seen_after_s" in state and state["cancel_seen_after_s"] < 1.0, state
-    assert "first_chunk_after_s" not in state
+        asyncio.run(main())
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
 
 
 def test_free_model_stop_after_the_first_token_cancels(monkeypatch):
-    state = {}
-    core = _install(monkeypatch, _slow_provider(state, first_after=0.2))
-    _asgi(core, "/v1/chat/completions", leave_after_first_body=True)
-    assert "first_chunk_after_s" in state and "cancel_seen_after_first_chunk_s" in state, state
-    assert state["cancel_seen_after_first_chunk_s"] - state["first_chunk_after_s"] < 1.0
+    gate = _Gate()
+    core = _install(monkeypatch, _gated_provider(gate, then_block=True))
+
+    async def main():
+        client = _Client(core, "/v1/chat/completions")
+        task = client.run()
+        await _until(client.got_body, "the first token")
+        client.leave.set()
+        await _until_thread(gate.cancelled, "the provider saw the cancel")
+        assert not gate.release.is_set()
+        gate.release.set()
+        await _finish(task)
+
+    asyncio.run(main())
 
 
-# Group 2: a busy shared model (another run holds it for 4 s) ---------------------------------
+# Group 2: a busy shared model (another run holds it) ------------------------------------------
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_busy_model_headers_at_once_and_a_stop_during_the_wait_never_generates(monkeypatch, path):
+def test_busy_model_answers_at_once_and_a_stop_during_the_wait_never_generates(monkeypatch, caplog, path):
     state = {}
     shared, worker = _shared_busy_model(state)
-    core = _install(monkeypatch, _slow_provider({}), resident=shared)
-    holder = threading.Thread(target=lambda: worker.run(lambda: _time.sleep(4.0)), daemon=True)
-    holder.start()
-    _time.sleep(0.1)
-    sent = _asgi(core, path, model="busy", leave_after=0.5)
-    start = _start(sent)
-    assert start[2] == 200 and start[0] < 0.3, sent[:2]
-    if path.endswith("responses"):
-        first_body = next(s for s in sent if s[1] == "http.response.body" and s[3])
-        assert b"response.created" in first_body[3] and first_body[0] < 0.3
-    holder.join(timeout=6)
-    _time.sleep(0.3)  # the queued call reaches the worker once the holder is done
-    assert state.get("generations", 0) == 0, state
+    core = _install(monkeypatch, _gated_provider(_Gate()), resident=shared)
+    released, holder = _hold(worker)
+
+    async def main():
+        client = _Client(core, path, model="busy")
+        task = client.run()
+        await _until(client.started, "response headers while the model is held")
+        if path.endswith("responses"):
+            await _until(client.created, "response.created while the model is held")
+        assert client.status == 200 and not released.is_set()
+        timing_budget(client.started_after, 0.3, "stream headers, shared model busy")
+        await _until_thread(_wait_for_cancel_event(state), "the route handed the provider a cancel event")
+        client.leave.set()
+        await _until_thread(state["cancel_events"][0], "the cancel event set by the Stop")
+        assert not released.is_set()  # seen while the model is still held
+        released.set()
+        await _finish(task)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(main())
+        holder.join(LIMIT)
+        _drained(worker)
+    assert state.get("generations", 0) == 0, state  # the queued request never generated
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
+
+
+def _wait_for_cancel_event(state) -> threading.Event:
+    """Set once the provider was called with its cancel event (the call happens on the stream's thread)."""
+    seen = threading.Event()
+
+    def poll():
+        while not state.get("cancel_events"):
+            if seen.wait(0.01):
+                return
+        seen.set()
+
+    threading.Thread(target=poll, daemon=True).start()
+    return seen
 
 
 def test_busy_model_queue_does_not_starve_a_stream_to_a_free_model(monkeypatch):
-    """30 streamed requests wait for the busy shared model; an unrelated stream to a free model gets
-    its first token within 0.5 s (no shared pool thread is parked per waiting request)."""
+    """30 streamed requests wait for the held shared model; an unrelated stream to a free model gets
+    its first token while the model is still held (no shared pool thread is parked per waiter)."""
     state = {}
     shared, worker = _shared_busy_model(state)
-
-    class _Free(StaticProvider):
-        def supports_concurrent_generation(self):
-            return True
-
-        def generate(self, prompt="", **kw):
-            model = self.model
-
-            def gen():
-                for i in range(5):
-                    _time.sleep(0.05)
-                    yield _GR(content=f"t{i} ", model=model)
-                yield _GR(content="", model=model, finish_reason="stop")
-
-            return gen()
-
-    core = _install(monkeypatch, _Free, resident=shared)
-    holder = threading.Thread(target=lambda: worker.run(lambda: _time.sleep(4.0)), daemon=True)
-    holder.start()
-    _time.sleep(0.1)
-    result = {}
+    free_gate = _Gate()
+    free_gate.release.set()  # the free model answers at once
+    core = _install(monkeypatch, _gated_provider(free_gate), resident=shared)
+    released, holder = _hold(worker)
 
     async def main():
-        loop_t0 = _time.time()
-
-        def scope(path):
-            return {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
-                    "path": path, "raw_path": path.encode(), "query_string": b"",
-                    "headers": [(b"content-type", b"application/json"), (b"host", b"t")],
-                    "client": ("127.0.0.1", 1), "server": ("t", 80), "scheme": "http", "root_path": ""}
-
-        def client(model, record=None):
-            msgs = [{"type": "http.request", "body": _body("/v1/chat/completions", model), "more_body": False}]
-
-            async def receive():
-                if msgs:
-                    return msgs.pop(0)
-                await asyncio.sleep(30)
-                return {"type": "http.disconnect"}
-
-            async def send(message):
-                if record is not None and message["type"] == "http.response.body" and b'"t0' in (message.get("body") or b""):
-                    record.setdefault("first_token_s", _time.time() - record["t0"])
-
-            return core.app(scope("/v1/chat/completions"), receive, send)
-
-        waiting = [asyncio.ensure_future(client("busy")) for _ in range(30)]
-        await asyncio.sleep(0.3)
-        result["t0"] = _time.time()
-        free = asyncio.ensure_future(client("free", result))
-        await asyncio.wait_for(free, timeout=8)
-        for w in waiting:
-            w.cancel()
-        await asyncio.gather(*waiting, return_exceptions=True)
+        waiting = [_Client(core, "/v1/chat/completions", model="busy") for _ in range(30)]
+        tasks = [c.run() for c in waiting]
+        for c in waiting:
+            await _until(c.started, "a queued stream answered")
+        free = _Client(core, "/v1/chat/completions", model="free")
+        t0 = _time.monotonic()
+        free_task = free.run()
+        await _until(free.got_body, "the free model's first token while the shared model is held")
+        assert not released.is_set()
+        timing_budget(_time.monotonic() - t0, 0.5, "free stream first token, 30 queued on a busy model")
+        await _finish(free_task)
+        for c in waiting:
+            c.leave.set()
+        released.set()
+        for t in tasks:
+            await _finish(t)
 
     asyncio.run(main())
-    holder.join(timeout=6)
-    assert result.get("first_token_s") is not None and result["first_token_s"] < 0.5, result
+    holder.join(LIMIT)
 
 
 # Group 3: a refusal is reported at once, typed, never delayed by a busy model -----------------
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_a_refused_stream_is_a_typed_first_error_at_once_even_with_a_busy_model(monkeypatch, path):
+def test_a_refused_stream_is_a_typed_first_error_while_the_model_is_held(monkeypatch, path):
     state = {}
     shared, worker = _shared_busy_model(state)
     original = type(shared).generate
     monkeypatch.setattr(type(shared), "generate", lambda self, prompt="", **kw: original(self, prompt, refuse=True, **kw))
-    core = _install(monkeypatch, _slow_provider({}), resident=shared)
-    holder = threading.Thread(target=lambda: worker.run(lambda: _time.sleep(4.0)), daemon=True)
-    holder.start()
-    _time.sleep(0.1)
-    sent = _asgi(core, path, model="busy", timeout=3.0)
-    events = [(t, _json.loads(line[6:])) for t, kind, _, body in sent if kind == "http.response.body"
-              for line in body.decode().splitlines() if line.startswith("data: {")]
-    errors = [(t, e["error"]) for t, e in events if "error" in e]
-    assert errors, events
-    t, err = errors[0]
-    assert t < 0.3 and err["type"] == "invalid_request_error" and err["code"] == "unsupported_feature"
-    assert "clip.wav" in err["message"]
-    holder.join(timeout=6)
+    core = _install(monkeypatch, _gated_provider(_Gate()), resident=shared)
+    released, holder = _hold(worker)
+
+    async def main():
+        client = _Client(core, path, model="busy")
+        task = client.run()
+        await _finish(task)  # the stream ends on its error event
+        errors = [e["error"] for e in client.events if "error" in e]
+        assert errors and not released.is_set()  # reported while the model is still held
+        err = errors[0]
+        assert err["type"] == "invalid_request_error" and err["code"] == "unsupported_feature"
+        assert "clip.wav" in err["message"]
+        timing_budget(client.started_after, 0.3, "refused stream answered, shared model busy")
+
+    asyncio.run(main())
+    released.set()
+    holder.join(LIMIT)
 
 
 def test_cores_own_provider_raises_the_same_refusal_for_the_event_and_the_400(monkeypatch):
