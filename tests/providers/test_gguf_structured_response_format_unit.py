@@ -114,6 +114,10 @@ class _TemplateLlama(_RecordingLlama):
     ("bartowski/Llama-3.2-3B-Instruct-GGUF", "", True),  # no thinking block: one constrained generation
 ])
 def test_structured_output_is_one_generation(model, template, constrained):
+    if template:
+        # Whether the prompt opens a thinking block is read by rendering the template through
+        # llama-cpp-python's Jinja2ChatFormatter (the CI's [test] install has no llama-cpp-python).
+        pytest.importorskip("llama_cpp")
     p = _gguf(model)
     p.__dict__["_llm_own"] = _TemplateLlama(template)
     out = StructuredOutputHandler().generate_structured(p, "Ada is 36. Extract the person.", Person)

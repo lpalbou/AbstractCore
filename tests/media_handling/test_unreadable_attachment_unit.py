@@ -44,10 +44,28 @@ def test_a_corrupt_pdf_is_refused(tmp_path):
     assert "the attached file 'report.pdf'" in message  # not "the attached attachment"
 
 
-def test_a_corrupt_docx_is_refused(tmp_path):
+def _office_reader_without_importing_unstructured(monkeypatch, *, available: bool):
+    """The OfficeProcessor imports `unstructured`'s partitioners when it is built, and unstructured 0.18
+    (what Python 3.9/3.10 resolve) downloads NLTK data from raw.githubusercontent.com at that import:
+    a unit test must not. The reader's availability is set here instead; its parse is the stub below."""
+    from abstractcore.media.processors.office_processor import OfficeProcessor
+
+    monkeypatch.setattr(OfficeProcessor, "_check_dependencies",
+                        lambda self: setattr(self, "_unstructured_available", available))
+
+    def _parse_fails(self, file_path, **kwargs):
+        # What unstructured's partition_docx raises for a file that is not a ZIP container.
+        raise ValueError(f"not a ZIP archive (so not a DOCX file): {str(file_path)!r}")
+
+    monkeypatch.setattr(OfficeProcessor, "_process_docx", _parse_fails)
+
+
+def test_a_corrupt_docx_is_refused(tmp_path, monkeypatch):
+    _office_reader_without_importing_unstructured(monkeypatch, available=True)
     f = tmp_path / "notes.docx"
     f.write_bytes(b"PK\x03\x04 not really a docx")
-    assert "Cannot read document file 'notes.docx'" in _refused(f)
+    message = _refused(f)
+    assert "Cannot read document file 'notes.docx'" in message and "not a ZIP archive" in message
 
 
 def test_a_pdf_without_its_reader_says_what_to_install(tmp_path, monkeypatch):
@@ -64,16 +82,7 @@ def test_a_pdf_without_its_reader_says_what_to_install(tmp_path, monkeypatch):
 
 
 def test_a_docx_without_its_reader_says_what_to_install(tmp_path, monkeypatch):
-    from abstractcore.media.processors.office_processor import OfficeProcessor
-
-    monkeypatch.setattr(OfficeProcessor, "_unstructured_available", False, raising=False)
-    original_init = OfficeProcessor.__init__
-
-    def _init(self, *a, **k):
-        original_init(self, *a, **k)
-        self._unstructured_available = False
-
-    monkeypatch.setattr(OfficeProcessor, "__init__", _init)
+    _office_reader_without_importing_unstructured(monkeypatch, available=False)
     f = tmp_path / "notes.docx"
     f.write_bytes(b"PK\x03\x04 a zip archive")
     message = _refused(f)
