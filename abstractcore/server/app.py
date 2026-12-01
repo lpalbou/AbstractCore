@@ -24,7 +24,6 @@ Media Support:
 
 import os
 import asyncio
-import itertools
 import json
 import math
 import time
@@ -2947,6 +2946,7 @@ def generate_streaming_responses_response(
     ollama_key: Optional[Tuple[str, str, str]] = None,
     allow_unsafe_unload_after: bool = False,
     loaded_runtime: Optional["_GatewayLoadedRuntime"] = None,
+    provider_stream: Optional[Iterator[Any]] = None,
 ) -> Iterator[str]:
     """Generate OpenAI Responses API streaming events (SSE)."""
     provider_normalized = provider.strip().lower()
@@ -2986,6 +2986,9 @@ def generate_streaming_responses_response(
             sequence_number += 1
             yield f"data: {json.dumps(event)}\n\n"
 
+        # response.created
+        yield from _emit({"type": "response.created", "response": base_response})
+
         output_items: List[Dict[str, Any]] = []
 
         msg_id = f"msg_{uuid.uuid4().hex}"
@@ -2995,6 +2998,9 @@ def generate_streaming_responses_response(
         tool_items_emitted: Dict[str, int] = {}
 
         def _iter_chunks() -> Iterator[Any]:
+            if provider_stream is not None:
+                yield from provider_stream  # prepared by the route before the response started
+                return
             if loaded_runtime is not None:
                 yield from _stream_loaded_gateway_runtime(
                     loaded_runtime,
@@ -3004,14 +3010,7 @@ def generate_streaming_responses_response(
             yield from llm.generate(**gen_kwargs)
 
         provider_chunks = _iter_chunks()
-        # The provider builds the request first: a refusal (an attachment this route cannot
-        # carry...) is then a 400 status, so `response.created` waits for that first chunk.
-        first_chunks = _first_provider_chunk(provider_chunks)
-
-        # response.created
-        yield from _emit({"type": "response.created", "response": base_response})
-
-        for chunk in itertools.chain(first_chunks, provider_chunks):
+        for chunk in provider_chunks:
             if hasattr(chunk, "content") and chunk.content:
                 chunk_text = chunk.content
                 if syntax_rewriter.target_format in [SyntaxFormat.OPENAI, SyntaxFormat.CODEX]:
@@ -3201,15 +3200,13 @@ def generate_streaming_responses_response(
             cleanup_thread = threading.Thread(target=delayed_streaming_cleanup, daemon=True)
             cleanup_thread.start()
 
-    except _StreamRefused:
-        raise  # before the first byte: the route answers with a 400 (_first_sse_or_refusal)
     except Exception as e:
         logger.error(
             "❌ Responses streaming failed",
             request_id=request_id,
             error=str(e),
         )
-        error_chunk = {"error": {"message": str(e), "type": "server_error"}}
+        error_chunk = _stream_error_event(e)
         yield f"data: {json.dumps(error_chunk)}\n\n"
         yield "data: [DONE]\n\n"
     finally:
@@ -9265,93 +9262,16 @@ def _request_refusal_code(exc: BaseException) -> Optional[str]:
     return None
 
 
-class _StreamRefused(Exception):
-    """A streaming request refused before its first byte (see `_first_sse_or_refusal`)."""
-
-    def __init__(self, cause: BaseException):
-        super().__init__(str(cause))
-        self.cause = cause
-
-
-def _first_provider_chunk(provider_chunks: Iterator[Any]) -> List[Any]:
-    """Start the provider stream: [first chunk] (or [] when empty).
-
-    A refusal raised while the provider builds the request (`_request_refusal_code`) becomes
-    `_StreamRefused`, which the SSE generators let through so the route answers with a
-    status instead of a 200 stream carrying an error event."""
-    try:
-        return [next(provider_chunks)]
-    except StopIteration:
-        return []
-    except Exception as e:
-        if _request_refusal_code(e):
-            raise _StreamRefused(e) from e
-        raise
-
-
-async def _first_sse_or_refusal(source: Any, request: Any = None) -> Tuple[Optional[Any], Optional[Response]]:
-    """Advance an SSE body to its first event before any byte is sent.
-
-    Returns (body that replays that event then the rest, None), or (None, a 400 response)
-    when the provider refused the request. The body is iterated by the same machinery the
-    StreamingResponse would use (its own producer thread for `async_stream`, the thread pool
-    for a plain generator), so no iterator changes thread ownership.
-
-    While it waits, the client's connection is watched (`request.receive()`, as
-    `run_sync_with_disconnect` does): a client that leaves before the first token (a Stop)
-    cancels the wait, which closes the stream and fires its cancel (`async_stream`'s
-    `on_cancel`), as 2.41.0 did once the StreamingResponse had started."""
-    from starlette.concurrency import iterate_in_threadpool
-
-    stream = source if hasattr(source, "__anext__") else iterate_in_threadpool(source)
-    first_task = asyncio.ensure_future(stream.__anext__())
-    watcher = None
-    if request is not None:
-        async def _disconnected():
-            while True:
-                message = await request.receive()
-                if message.get("type") == "http.disconnect":
-                    return
-
-        watcher = asyncio.ensure_future(_disconnected())
-        await asyncio.wait({first_task, watcher}, return_when=asyncio.FIRST_COMPLETED)
-        if not first_task.done():
-            first_task.cancel()  # raises CancelledError inside the stream: its cancel fires
-            try:
-                await first_task
-            except BaseException:
-                pass
-            close = getattr(stream, "aclose", None)
-            if close is not None:
-                try:
-                    await close()
-                except BaseException:
-                    pass
-            return None, Response(status_code=499)  # nobody is listening any more
-        watcher.cancel()
-    try:
-        first = await first_task
-    except StopAsyncIteration:
-        first = None
-    except _StreamRefused as refused:
-        e = refused.cause
-        return None, JSONResponse(status_code=400, content={"error": {
-            "message": str(e), "type": "invalid_request_error", "code": _request_refusal_code(e)}})
-
-    async def _body():
-        try:
-            if first is not None:
-                yield first
-            async for item in stream:
-                yield item
-        finally:
-            # A client that leaves stops the producer now (async_stream's cancel), as when
-            # the StreamingResponse iterated it directly.
-            close = getattr(stream, "aclose", None)
-            if close is not None:
-                await close()
-
-    return _body(), None
+def _stream_error_event(exc: BaseException) -> Dict[str, Any]:
+    """The SSE error event for an error raised after a stream opened: a request this server
+    refuses keeps its type and code (`invalid_request_error`, `unsupported_feature`), as a
+    caller's own fault; anything else is the `server_error` 2.41.0 sent."""
+    code = _request_refusal_code(exc)
+    if code:
+        return {"error": {"message": str(exc), "type": "invalid_request_error", "code": code}}
+    if isinstance(exc, InvalidRequestError):
+        return {"error": {"message": str(exc), "type": "invalid_request_error", "code": "invalid_request"}}
+    return {"error": {"message": str(exc), "type": "server_error"}}
 
 
 def _provider_exception_status(exc: Exception) -> int:
@@ -10634,6 +10554,7 @@ async def process_chat_completion(
             )
         ]
 
+        stream_opened = False
         try:
             if response_model is not None:
                 return await _structured_chat_completion(
@@ -10641,6 +10562,14 @@ async def process_chat_completion(
                     request_id=request_id, cancel_event=cancel_event, loaded_runtime=loaded_runtime,
                 )
             if request.stream:
+                # The provider prepares the request at the `generate` call and returns its stream
+                # (every refusal is raised there, none inside the iterator): call it before the
+                # response starts, so a refusal is a status (400, or 404/503...) and an accepted
+                # request answers at once, as on 2.41.0. A lent resident model streams through its
+                # own executor and is started lazily (its errors arrive as an error event).
+                provider_stream = None
+                if loaded_runtime is None:
+                    provider_stream = await asyncio.to_thread(lambda: llm.generate(**gen_kwargs))
                 stream_content = (
                         generate_streaming_responses_response(
                             llm,
@@ -10655,6 +10584,7 @@ async def process_chat_completion(
                             ollama_key=ollama_key,
                             allow_unsafe_unload_after=allow_unsafe_unload_after,
                             loaded_runtime=loaded_runtime,
+                            provider_stream=provider_stream,
                         )
                         if openai_output_format == "responses"
                         else generate_streaming_response(
@@ -10669,16 +10599,12 @@ async def process_chat_completion(
                             ollama_key=ollama_key,
                             allow_unsafe_unload_after=allow_unsafe_unload_after,
                             loaded_runtime=loaded_runtime,
+                            provider_stream=provider_stream,
                         )
                     )
-                body, refused = await _first_sse_or_refusal(
-                    async_stream(stream_content, on_cancel=cancel_event.set) if cancel_event is not None else stream_content,
-                    http_request,
-                )
-                if refused is not None:
-                    return refused
+                stream_opened = True  # from here the SSE generator owns the cleanup
                 return StreamingResponse(
-                    body,
+                    async_stream(stream_content, on_cancel=cancel_event.set) if cancel_event is not None else stream_content,
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
                 )
@@ -10715,7 +10641,7 @@ async def process_chat_completion(
                     )
                 return openai_response
         finally:
-            if not request.stream or response_model is not None:
+            if not request.stream or response_model is not None or not stream_opened:
                 if loaded_runtime is not None and unload_after_requested:
                     _best_effort_unload_loaded_gateway_runtime(loaded_runtime, request_id=request_id)
                 elif provider_normalized == "ollama" and ollama_key is not None:
@@ -10910,6 +10836,7 @@ def generate_streaming_response(
     ollama_key: Optional[Tuple[str, str, str]] = None,
     allow_unsafe_unload_after: bool = False,
     loaded_runtime: Optional[_GatewayLoadedRuntime] = None,
+    provider_stream: Optional[Iterator[Any]] = None,
 ) -> Iterator[str]:
     """Generate OpenAI-compatible streaming response with syntax rewriting."""
     provider_normalized = provider.strip().lower()
@@ -10922,6 +10849,9 @@ def generate_streaming_response(
         last_native_metadata = {}
 
         def _iter_chunks() -> Iterator[Any]:
+            if provider_stream is not None:
+                yield from provider_stream  # prepared by the route before the response started
+                return
             if loaded_runtime is not None:
                 yield from _stream_loaded_gateway_runtime(
                     loaded_runtime,
@@ -10932,7 +10862,7 @@ def generate_streaming_response(
 
         reasoning_delta_emitted = False
         provider_chunks = _iter_chunks()
-        for chunk in itertools.chain(_first_provider_chunk(provider_chunks), provider_chunks):
+        for chunk in provider_chunks:
             if getattr(chunk, "finish_reason", None):
                 last_finish_reason = chunk.finish_reason
             if getattr(chunk, "usage", None):
@@ -11103,15 +11033,13 @@ def generate_streaming_response(
             cleanup_thread = threading.Thread(target=delayed_streaming_cleanup, daemon=True)
             cleanup_thread.start()
 
-    except _StreamRefused:
-        raise  # before the first byte: the route answers with a 400 (_first_sse_or_refusal)
     except Exception as e:
         logger.error(
             "❌ Streaming failed",
             request_id=request_id,
             error=str(e)
         )
-        error_chunk = {"error": {"message": str(e), "type": "server_error"}}
+        error_chunk = _stream_error_event(e)
         yield f"data: {json.dumps(error_chunk)}\n\n"
     finally:
         if "provider_chunks" in locals():

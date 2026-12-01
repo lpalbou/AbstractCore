@@ -210,3 +210,61 @@ def test_a_vision_message_that_cannot_carry_an_attachment_raises(tmp_path):
     h = LocalMediaHandler("ollama", get_model_capabilities("qwen3-vl:4b"), model_name="qwen3-vl:4b")
     with pytest.raises(MediaProcessingError, match="image 'sign.png' \\(file_path\\)"):
         h.create_multimodal_message("Describe it.", [_image(tmp_path)])
+
+
+# --- Streamed requests refuse at the call, before any iteration (review 2nd pass, 2026-12-01) ---
+# Core's server prepares a streamed request by calling the provider before the response starts, so a
+# refusal must be raised by the `generate(..., stream=True)` call itself, never at the first `next()`.
+
+
+def test_openai_compatible_stream_refuses_at_the_call(tmp_path, monkeypatch):
+    from abstractcore.providers.openai_compatible_provider import OpenAICompatibleProvider
+
+    p = OpenAICompatibleProvider(model="lfm3-omni-2b", base_url="http://127.0.0.1:9/v1")
+    monkeypatch.setattr(p, "_get_media_handler_for_model", lambda model: _Boom())
+    monkeypatch.setattr(p, "_process_media_content", lambda media, *a, **k: list(media))
+    monkeypatch.setattr(p.client, "post", _no_network)
+    monkeypatch.setattr(p.client, "stream", _no_network, raising=False)
+    with pytest.raises(UnsupportedFeatureError):
+        p.generate("What is in it?", media=[_image(tmp_path)], stream=True)  # no iteration
+
+
+def test_ollama_stream_refuses_at_the_call(tmp_path, monkeypatch):
+    from abstractcore.media import handlers
+    from abstractcore.providers.ollama_provider import OllamaProvider
+
+    p = OllamaProvider(model="qwen3-vl:4b", base_url="http://127.0.0.1:9")
+    monkeypatch.setattr(handlers, "LocalMediaHandler", _Boom)
+    monkeypatch.setattr(p, "_process_media_content", lambda media, *a, **k: list(media))
+    monkeypatch.setattr(p.client, "post", _no_network)
+    monkeypatch.setattr(p.client, "stream", _no_network, raising=False)
+    with pytest.raises(UnsupportedFeatureError):
+        p.generate("Describe it.", media=[_image(tmp_path)], stream=True)
+
+
+def test_anthropic_stream_refuses_at_the_call(tmp_path, monkeypatch):
+    pytest.importorskip("anthropic")
+    from abstractcore.media import handlers
+    from abstractcore.providers.anthropic_provider import AnthropicProvider
+
+    p = AnthropicProvider(model="claude-haiku-4-5", api_key="test-key-not-used")
+    monkeypatch.setattr(handlers, "AnthropicMediaHandler", _Boom)
+    monkeypatch.setattr(p, "_process_media_content", lambda media, *a, **k: list(media))
+    monkeypatch.setattr(p.client.messages, "create", _no_network)
+    monkeypatch.setattr(p.client.messages, "stream", _no_network, raising=False)
+    with pytest.raises(UnsupportedFeatureError):
+        p.generate("Describe it.", media=[_image(tmp_path)], stream=True)
+
+
+def test_gguf_stream_refuses_at_the_call(tmp_path):
+    p = _gguf("LiquidAI/LFM3-1.7B-GGUF")
+    with pytest.raises(UnsupportedFeatureError):
+        p._generate_gguf("What is said?", media=[_audio(tmp_path)], stream=True)
+
+
+def test_a_missing_file_refuses_at_the_call_for_a_streamed_request(tmp_path):
+    from abstractcore.providers.openai_compatible_provider import OpenAICompatibleProvider
+
+    p = OpenAICompatibleProvider(model="some-model", base_url="http://127.0.0.1:9/v1")
+    with pytest.raises(UnsupportedFeatureError):
+        p.generate("hi", media=[str(tmp_path / "missing.png")], stream=True)

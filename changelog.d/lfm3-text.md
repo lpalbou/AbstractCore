@@ -35,24 +35,25 @@
   document receives both (the document's text in the message).
 - **Through AbstractCore's server a refused request is HTTP 400** (`server/app.py`) with `type`
   `invalid_request_error` and code `unsupported_feature`, never a 500 that remote clients retry; in process it
-  keeps its type (`providers/base.py` wrapped it into a `ProviderAPIError`, which was retried). On a streaming
-  request the status now waits for the provider's first event, so the response headers (and, on the Responses API,
-  `response.created`) arrive with the first token instead of at once; a client that disconnects before it still
-  cancels the generation.
+  keeps its type (`providers/base.py` wrapped it into a `ProviderAPIError`, which was retried). A streaming
+  request is prepared before the response starts, so a refusal is the same HTTP 400 (and an unknown model a 404,
+  an invalid request a 400) instead of a `200` stream; an accepted stream starts at once, as before. An error
+  raised after the stream opened is an error event with its type and code (`invalid_request_error` /
+  `unsupported_feature` for a refusal; `server_error` for anything else, as before).
 - **The `abstractcore[apple]` setting needs mlx-vlm 0.7.12 or newer** (still below 0.8.0): the first release
   that loads LFM3 without leaking its reasoning into the answer. It brings mlx 0.32.4 and transformers 5.14 or
   newer with it.
 - **LFM3 registry entries follow the model's own files.** LFM3-1.7B uses the card's sampling (temperature 0.1,
   top_k 50, repetition penalty 1.1), allows several tool calls per reply, and switches thinking off with the
   template's own `<think></think>` (it was Qwen's `<think>\n\n</think>\n\n`, which the model was not trained on).
-  Thinking control is now declared per model, not for the whole LFM3 family (the Omni model has none). The
+  Thinking control is now declared per model, not for the whole LFM3 family (the Audio model has no switch; Omni's is off by default). The
   download catalog gives the real sizes, and the memory estimate counts only the 6 full-attention layers
   (12,288 bytes per token).
-- **LFM3 GGUFs get their template's own tool block** (`providers/huggingface_provider.py`). The tools reach the
+- **The LFM3-1.7B GGUF gets its template's own tool block** (`providers/huggingface_provider.py`). The tools reach the
   model exactly as its template writes them (`<tools>` JSON lines) instead of AbstractCore's prompted instructions,
   as the MLX provider already did, and tool results (`tool` turns) stay on the lane that honours `thinking="off"`.
-  This is opt-in per family in the registry (`gguf_template_tools` in `architecture_formats.json`, today LFM3
-  only); every other GGUF keeps the 2.41.0 behaviour. For LFM3 the GGUF context is built with flash attention and
+  This is opt-in per model in the registry (`gguf_template_tools` in `model_capabilities.json`, today
+  LFM3-1.7B only, the model it was run on); every other GGUF keeps the 2.41.0 behaviour. For LFM3 the GGUF context is built with flash attention and
   a window-sized sliding-attention cache (at 32K tokens: 320 MiB of cache and 880 MiB of compute buffer less).
   The model's chat template is compiled once, not at every render (about 24 ms per render for LFM3's template).
 - **The GGUF lane applies the model card's `top_k` and repetition penalty on every request**, not only on
@@ -78,7 +79,8 @@
   llama-cpp-python ignores, so the "native" attempt was unconstrained and a request could run twice; it is now
   sent as `{"type": "json_object", "schema": ...}`, from which llama.cpp builds a grammar. For a GGUF whose
   template opens a thinking block in the generation prompt (LFM3), the grammar would put the JSON inside that
-  block, so those models take the prompted lane directly: one generation.
+  block, so those models take the prompted lane directly: one generation, and like any other request it honours
+  `thinking="off"` (LFM3-1.7B: 0.4 s instead of 3.4-5.4 s with its default reasoning).
 - **Thinking switched off no longer leaves a stray `</think>` in LFM3's streamed answer.** LFM3-1.7B and LFM3-VL
   (registry `thinking_off_leaks_close_tag`) sometimes reason in the answer and then close a block they were never
   given; that one closing tag is removed from the stream and counted in `metadata["thinking_stray_close_tags"]`.

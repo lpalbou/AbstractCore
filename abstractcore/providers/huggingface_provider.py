@@ -1590,7 +1590,13 @@ class HuggingFaceProvider(BaseProvider):
             # the base ladder warns honestly. Text-shaped requests are served by the
             # control-plane local render, where both controls are real.
             shape = request_shape if isinstance(request_shape, dict) else {}
-            lane_blocked = bool(shape.get("has_response_model")) or bool(shape.get("has_media"))
+            # A structured request blocks the lane only when it takes llama.cpp's constrained
+            # output (response_format through create_chat_completion). Behind a template that opens
+            # a thinking block it takes the prompted lane instead (see the structured handler), an
+            # ordinary text request: it gets the same thinking control as any other.
+            lane_blocked = (
+                bool(shape.get("has_response_model")) and not self.gguf_constrained_output_lands_in_thinking()
+            ) or bool(shape.get("has_media"))
             # Lane-predicate PARITY (adversarial find V2-F2, 2026-08-20): the claim
             # must be computed with the same tests the control-plane gate applies at
             # generate time, or a claim-then-fallback path reaches
@@ -2918,10 +2924,11 @@ class HuggingFaceProvider(BaseProvider):
         return cloned
 
     def _gguf_template_tools_declared(self) -> bool:
-        """The family declares that its GGUF template's own tool block and `tool` turns are served
-        (`architecture_formats.json` -> `gguf_template_tools: true`)."""
-        handler = getattr(self, "tool_handler", None)
-        return (getattr(handler, "architecture_format", None) or {}).get("gguf_template_tools") is True
+        """The model's registry entry declares that its GGUF template's own tool block and `tool`
+        turns are served (`model_capabilities.json` -> `gguf_template_tools: true`), per model:
+        only what was run on real weights (LFM3-1.7B); its siblings' templates differ."""
+        caps = getattr(self, "model_capabilities", None)
+        return isinstance(caps, dict) and caps.get("gguf_template_tools") is True
 
     def _gguf_template_tools(self, tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
         """The request's tools as the model's OWN embedded chat template takes them (`tools=`),
@@ -2939,8 +2946,8 @@ class HuggingFaceProvider(BaseProvider):
         handler = getattr(self, "tool_handler", None)
         if not template or handler is None or not getattr(handler, "supports_prompted", False):
             return None
-        # Opt-in per family (`gguf_template_tools` in architecture_formats.json, verified on
-        # real weights: LFM3). Every other GGUF keeps the prompted block, as on 2.41.0: the
+        # Opt-in per model (`gguf_template_tools` in model_capabilities.json, verified on
+        # real weights: LFM3-1.7B). Every other GGUF keeps the prompted block, as on 2.41.0: the
         # parsers read a family's calls in its declared syntax, which is not always the one its
         # template teaches (Llama 3.1: bare JSON, not detected streamed; Mistral `[TOOL_CALLS]`).
         if not self._gguf_template_tools_declared():

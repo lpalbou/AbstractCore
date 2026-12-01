@@ -146,8 +146,6 @@ def test_architecture_entries_conform_to_v0_template():
         # config.json model_types mlx-lm has no module for that load through mlx-vlm,
         # verified on real weights: {model_type: minimum mlx-vlm version} (MLX provider).
         "mlx_vlm_model_types",
-        # GGUF lane: the template's own tool block and `tool` turns, opted in per family.
-        "gguf_template_tools",
     }
     allowed_keys = required_keys | prefix_suffix_keys | optional_keys
 
@@ -159,8 +157,6 @@ def test_architecture_entries_conform_to_v0_template():
         assert not extra, f"architectures[{arch_name}] contains unknown keys: {sorted(extra)}"
         if "bos_token" in cfg:
             assert _non_empty_str(cfg["bos_token"]), f"architectures[{arch_name}].bos_token must be a token string"
-        if "gguf_template_tools" in cfg:
-            assert cfg["gguf_template_tools"] is True, f"architectures[{arch_name}].gguf_template_tools must be true when present"
         if "mlx_vlm_model_types" in cfg:
             types_ = cfg["mlx_vlm_model_types"]
             assert isinstance(types_, dict) and types_ and all(

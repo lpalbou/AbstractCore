@@ -222,7 +222,8 @@ def parse_tool_calls(
     # object with the call's shape naming no offered tool is still returned, so the
     # caller reports it as a call to an unavailable tool (`tool_call_error`) instead
     # of taking it for the answer.
-    json_declared = tool_format == ToolFormat.RAW_JSON or not model_name
+    # With no tools offered nothing is a call: an empty roster keeps no call shape either.
+    json_declared = (tool_format == ToolFormat.RAW_JSON or not model_name) and bool(tool_names)
     json_kwargs = {"tool_names": tool_names, "keep_call_shapes": json_declared}
     if parser in (_parse_raw_json, _parse_any_format):
         calls = parser(response, **json_kwargs)

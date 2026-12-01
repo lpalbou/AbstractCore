@@ -111,3 +111,26 @@ def test_an_unreadable_attachment_is_not_retried(error):
     manager = RetryManager(RetryConfig())
     exc = getattr(media_base, error)("Cannot read document file 'x.json': network json timeout")
     assert manager.should_retry(exc, 1) is False
+
+
+def test_the_mlx_stream_cleanup_passes_the_offered_names(monkeypatch):
+    """`MLXProvider._stream_generate_with_tools` re-parses the streamed text to cut the tool results
+    after it (scheduled lane); that parse gets the offered names too (review 2nd pass, the one H2
+    call site left without a test)."""
+    from abstractcore.providers.mlx_provider import MLXProvider
+
+    p = _provider(MLXProvider, MODEL)
+    text = 'Calling.<|tool_call|>{"name": "get_weather", "arguments": {}}</|tool_call|>'
+
+    def fake_stream(*a, **k):
+        yield GenerateResponse(content=text, model=MODEL)
+        yield GenerateResponse(content="", model=MODEL, finish_reason="stop")
+
+    monkeypatch.setattr(p, "_stream_generate", fake_stream, raising=False)
+    monkeypatch.setattr(p, "supports_concurrent_generation", lambda: True, raising=False)
+    cleaned = p.tool_handler.real.parse_response(text, mode="prompted", tool_names={"get_weather"}).content or ""
+    monkeypatch.setattr(p, "_handle_prompted_tool_execution",
+                        lambda response, tools, **k: GenerateResponse(content=cleaned + "\nRESULT", model=MODEL), raising=False)
+    out = list(MLXProvider._stream_generate_with_tools(p, "prompt", 64, 0.0, 1.0, tools=TOOLS))
+    assert p.tool_handler.seen == [{"get_weather"}]
+    assert "".join(c.content or "" for c in out).endswith("\nRESULT")

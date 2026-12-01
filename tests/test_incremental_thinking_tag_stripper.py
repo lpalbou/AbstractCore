@@ -141,3 +141,30 @@ def test_only_models_declaring_the_leak_strip_it(model, expected):
     assert strips(_P(), True, False) is expected
     assert strips(_P(), False, False) is False
     assert strips(_P(), True, True) is False  # LM Studio's separated reasoning
+
+
+def test_the_stray_tag_count_reaches_the_streamed_metadata():
+    """Review 2nd pass S8: the removal is reported, `metadata["thinking_stray_close_tags"]`, on the chunk
+    whose text lost the tag (streamed through the provider base, thinking off, LFM3)."""
+    from abstractcore.core.types import GenerateResponse
+    from abstractcore.providers.base import ThinkingControlHandling
+    from tests.provider_stubs import StaticProvider
+
+    class _LeakingLFM3(StaticProvider):
+        def _apply_provider_thinking_kwargs(self, *, enabled, level, kwargs, request_shape=None):
+            return dict(kwargs or {}), ThinkingControlHandling(handled_enable_disable=True)
+
+        def _generate_internal(self, prompt, messages=None, system_prompt=None, tools=None, media=None, stream=False,
+                               response_model=None, execute_tools=None, media_metadata=None, **kwargs):
+            text = "The user asks for a greeting.</think>Hello! The tag </think> closes a block."
+            pieces = [GenerateResponse(content=text[i:i + 6], model=self.model) for i in range(0, len(text), 6)]
+            pieces.append(GenerateResponse(content="", model=self.model, finish_reason="stop"))
+            return iter(pieces)
+
+    p = _LeakingLFM3("LiquidAI/LFM3-1.7B-GGUF")
+    chunks = list(p.generate("Say hello.", stream=True, thinking="off"))
+    text = "".join(c.content or "" for c in chunks)
+    assert text == "The user asks for a greeting.Hello! The tag </think> closes a block."
+    counts = [c.metadata["thinking_stray_close_tags"] for c in chunks
+              if isinstance(c.metadata, dict) and "thinking_stray_close_tags" in c.metadata]
+    assert counts == [1]

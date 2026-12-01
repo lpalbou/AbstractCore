@@ -119,3 +119,36 @@ def test_structured_output_is_one_generation(model, template, constrained):
     out = StructuredOutputHandler().generate_structured(p, "Ada is 36. Extract the person.", Person)
     assert out == Person(name="Ada", age=36)
     assert p.__dict__["_llm_own"].calls == [constrained]
+
+
+# --- Review 2nd pass S3: the prompted structured request keeps the thinking control ---------
+
+
+class _ChatLlama(_TemplateLlama):
+    """With what the control plane's render needs (token texts)."""
+
+    class _Model:
+        @staticmethod
+        def token_get_text(token_id):
+            return {1: "<|startoftext|>", 2: "<|im_end|>"}[token_id]
+
+    _model = _Model()
+
+
+def test_a_structured_request_behind_a_thinking_template_can_switch_thinking_off():
+    """LFM3 GGUF: the structured request takes the prompted lane (the template opens <think>), an ordinary
+    text request, so `thinking="off"` is honoured on it like on any other (it was declined because a
+    structured request used to mean llama.cpp's constrained output, and LFM3 then reasoned ~4 s first)."""
+    pytest.importorskip("llama_cpp")
+    p = _gguf("LiquidAI/LFM3-1.7B-GGUF")
+    p.__dict__["_llm_own"] = _ChatLlama(_OPENS_THINKING_TEMPLATE)
+    assert p.gguf_constrained_output_lands_in_thinking() is True
+    new_kwargs, handling = p._apply_provider_thinking_kwargs(
+        enabled=False, level=None, kwargs={}, request_shape={"has_response_model": True})
+    assert handling.handled_enable_disable is True and new_kwargs.get("_acore_gguf_enable_thinking") is False
+    # A template whose prompt opens no thinking block keeps the constrained lane, where the switch has no
+    # transport: declined, as before.
+    q = _gguf("bartowski/Llama-3.2-3B-Instruct-GGUF")
+    _, handling = q._apply_provider_thinking_kwargs(
+        enabled=False, level=None, kwargs={}, request_shape={"has_response_model": True})
+    assert handling.handled_enable_disable is False
