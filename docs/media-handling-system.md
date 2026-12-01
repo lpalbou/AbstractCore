@@ -301,8 +301,8 @@ PDF or Office file whose reader is not installed (the error says what to install
 file of a type AbstractCore has no reader for (`.zip`, `.bin`...). Text files of any extension are
 read as text. Through AbstractCore's server these refusals are HTTP 400 `invalid_request_error`
 with the code `unsupported_feature`, so a client never retries them as a server fault. A streamed
-request is prepared before its response starts, so its refusal is the same 400; an error raised
-after the stream opened arrives as an error event with the same type and code.
+request opens at once; its refusal arrives as the stream's error event with the same type and
+code, and AbstractCore's OpenAI-compatible provider raises `UnsupportedFeatureError` for it.
 
 An Ollama or LM Studio vision model given a picture and a document receives both: the picture as
 an image, the document's text in the message, as for a text-only model.

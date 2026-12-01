@@ -2946,7 +2946,6 @@ def generate_streaming_responses_response(
     ollama_key: Optional[Tuple[str, str, str]] = None,
     allow_unsafe_unload_after: bool = False,
     loaded_runtime: Optional["_GatewayLoadedRuntime"] = None,
-    provider_stream: Optional[Iterator[Any]] = None,
 ) -> Iterator[str]:
     """Generate OpenAI Responses API streaming events (SSE)."""
     provider_normalized = provider.strip().lower()
@@ -2998,9 +2997,6 @@ def generate_streaming_responses_response(
         tool_items_emitted: Dict[str, int] = {}
 
         def _iter_chunks() -> Iterator[Any]:
-            if provider_stream is not None:
-                yield from provider_stream  # prepared by the route before the response started
-                return
             if loaded_runtime is not None:
                 yield from _stream_loaded_gateway_runtime(
                     loaded_runtime,
@@ -9263,9 +9259,10 @@ def _request_refusal_code(exc: BaseException) -> Optional[str]:
 
 
 def _stream_error_event(exc: BaseException) -> Dict[str, Any]:
-    """The SSE error event for an error raised after a stream opened: a request this server
-    refuses keeps its type and code (`invalid_request_error`, `unsupported_feature`), as a
-    caller's own fault; anything else is the `server_error` 2.41.0 sent."""
+    """The SSE error event for an error raised in a stream (the provider is called on the stream's
+    own thread, so a refusal arrives here): a request this server refuses keeps its type and code
+    (`invalid_request_error`, `unsupported_feature`), as a caller's own fault; anything else is the
+    `server_error` 2.41.0 sent."""
     code = _request_refusal_code(exc)
     if code:
         return {"error": {"message": str(exc), "type": "invalid_request_error", "code": code}}
@@ -10554,7 +10551,6 @@ async def process_chat_completion(
             )
         ]
 
-        stream_opened = False
         try:
             if response_model is not None:
                 return await _structured_chat_completion(
@@ -10562,14 +10558,11 @@ async def process_chat_completion(
                     request_id=request_id, cancel_event=cancel_event, loaded_runtime=loaded_runtime,
                 )
             if request.stream:
-                # The provider prepares the request at the `generate` call and returns its stream
-                # (every refusal is raised there, none inside the iterator): call it before the
-                # response starts, so a refusal is a status (400, or 404/503...) and an accepted
-                # request answers at once, as on 2.41.0. A lent resident model streams through its
-                # own executor and is started lazily (its errors arrive as an error event).
-                provider_stream = None
-                if loaded_runtime is None:
-                    provider_stream = await asyncio.to_thread(lambda: llm.generate(**gen_kwargs))
+                # The stream opens at once and the provider is called on the stream's own thread,
+                # as on 2.41.0: a shared model that is busy (a lent resident instance serving a
+                # run) is waited for there, never on a shared pool thread before the response
+                # starts. A refusal raised by that call arrives as the stream's first event, typed
+                # `invalid_request_error` / `unsupported_feature` (`_stream_error_event`).
                 stream_content = (
                         generate_streaming_responses_response(
                             llm,
@@ -10584,7 +10577,6 @@ async def process_chat_completion(
                             ollama_key=ollama_key,
                             allow_unsafe_unload_after=allow_unsafe_unload_after,
                             loaded_runtime=loaded_runtime,
-                            provider_stream=provider_stream,
                         )
                         if openai_output_format == "responses"
                         else generate_streaming_response(
@@ -10599,10 +10591,8 @@ async def process_chat_completion(
                             ollama_key=ollama_key,
                             allow_unsafe_unload_after=allow_unsafe_unload_after,
                             loaded_runtime=loaded_runtime,
-                            provider_stream=provider_stream,
                         )
                     )
-                stream_opened = True  # from here the SSE generator owns the cleanup
                 return StreamingResponse(
                     async_stream(stream_content, on_cancel=cancel_event.set) if cancel_event is not None else stream_content,
                     media_type="text/event-stream",
@@ -10641,7 +10631,7 @@ async def process_chat_completion(
                     )
                 return openai_response
         finally:
-            if not request.stream or response_model is not None or not stream_opened:
+            if not request.stream or response_model is not None:
                 if loaded_runtime is not None and unload_after_requested:
                     _best_effort_unload_loaded_gateway_runtime(loaded_runtime, request_id=request_id)
                 elif provider_normalized == "ollama" and ollama_key is not None:
@@ -10836,7 +10826,6 @@ def generate_streaming_response(
     ollama_key: Optional[Tuple[str, str, str]] = None,
     allow_unsafe_unload_after: bool = False,
     loaded_runtime: Optional[_GatewayLoadedRuntime] = None,
-    provider_stream: Optional[Iterator[Any]] = None,
 ) -> Iterator[str]:
     """Generate OpenAI-compatible streaming response with syntax rewriting."""
     provider_normalized = provider.strip().lower()
@@ -10849,9 +10838,6 @@ def generate_streaming_response(
         last_native_metadata = {}
 
         def _iter_chunks() -> Iterator[Any]:
-            if provider_stream is not None:
-                yield from provider_stream  # prepared by the route before the response started
-                return
             if loaded_runtime is not None:
                 yield from _stream_loaded_gateway_runtime(
                     loaded_runtime,

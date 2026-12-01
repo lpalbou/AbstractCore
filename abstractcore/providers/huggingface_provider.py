@@ -109,6 +109,13 @@ if TYPE_CHECKING:
 _MPS_GENERATION_LOCK = threading.Lock()
 
 
+def _raise_if_cancelled_while_queued(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        from .generation_cancel import cancelled_error
+
+        raise cancelled_error(provider="huggingface", where="while waiting for the model (another generation held it)")
+
+
 class _InstanceGenerationWorker:
     """Every operation on the model of ONE provider instance runs on ONE worker thread, one at a time.
 
@@ -165,7 +172,12 @@ class _InstanceGenerationWorker:
     def run(self, call: Any, *, cancel_event: Optional[threading.Event] = None) -> Any:
         if self._on_worker():
             return call()
-        future = self._submit(call)
+
+        def queued_call() -> Any:
+            _raise_if_cancelled_while_queued(cancel_event)
+            return call()
+
+        future = self._submit(queued_call)
         if future is None:
             return call()
         try:
@@ -193,6 +205,9 @@ class _InstanceGenerationWorker:
         def task() -> None:
             try:
                 try:
+                    # A caller that stopped while this call waited for the worker (a client that
+                    # left during a busy run) never starts its generation.
+                    _raise_if_cancelled_while_queued(cancel_event)
                     chunks = call()
                 except BaseException as exc:  # noqa: BLE001 - delivered to the caller at the call
                     started.set_exception(exc)
