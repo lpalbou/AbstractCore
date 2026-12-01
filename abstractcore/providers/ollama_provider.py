@@ -545,6 +545,9 @@ class OllamaProvider(BaseProvider):
             tools is not None
             or messages is not None
             or think_value is not None
+            # Attachments ride only the chat route: `/api/generate` below never sends them,
+            # so a media request there answered from the text alone.
+            or bool(media)
         )
 
         # Media enrichment metadata (populated only when we route media through LocalMediaHandler).
@@ -585,20 +588,8 @@ class OllamaProvider(BaseProvider):
                         })
                     else:
                         payload["messages"].append(multimodal_message)
-                except ImportError:
-                    self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                    if user_message_text:
-                        payload["messages"].append({
-                            "role": "user",
-                            "content": user_message_text
-                        })
                 except Exception as e:
-                    self.logger.warning(f"Failed to process media content: {e}")
-                    if user_message_text:
-                        payload["messages"].append({
-                            "role": "user",
-                            "content": user_message_text
-                        })
+                    raise self._media_not_delivered(media, route="Ollama chat API", cause=e) from e
 
             # Add prompt as separate message if provided (for backward compatibility)
             elif prompt and prompt.strip():
@@ -917,8 +908,8 @@ class OllamaProvider(BaseProvider):
             json_schema = response_model.model_json_schema()
             payload["format"] = json_schema
 
-        # Use chat format
-        use_chat_format = tools is not None or messages is not None
+        # Use chat format (attachments ride only the chat route, see the sync path)
+        use_chat_format = tools is not None or messages is not None or bool(media)
 
         if use_chat_format:
             payload["messages"] = []
@@ -945,10 +936,7 @@ class OllamaProvider(BaseProvider):
                     else:
                         payload["messages"].append(multimodal_message)
                 except Exception as e:
-                    if hasattr(self, 'logger'):
-                        self.logger.warning(f"Failed to process media: {e}")
-                    if user_message_text:
-                        payload["messages"].append({"role": "user", "content": user_message_text})
+                    raise self._media_not_delivered(media, route="Ollama chat API", cause=e) from e
 
             elif prompt and prompt.strip():
                 payload["messages"].append({"role": "user", "content": prompt})
@@ -1109,7 +1097,9 @@ class OllamaProvider(BaseProvider):
     def _handle_tool_execution(self, response: GenerateResponse, tools: List[Dict[str, Any]]) -> GenerateResponse:
         """Handle tool execution for prompted models"""
         # Parse tool calls from response
-        tool_call_response = self.tool_handler.parse_response(response.content, mode="prompted")
+        tool_call_response = self.tool_handler.parse_response(
+            response.content, mode="prompted", tool_names=self._offered_tool_names(tools)
+        )
 
         if not tool_call_response.has_tool_calls():
             return response

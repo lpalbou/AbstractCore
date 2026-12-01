@@ -1427,8 +1427,17 @@
       ]
     },
     "lfm3": {
-      "description": "Liquid AI LFM3 text tri-hybrid: im_start/end messages and Qwen3-Coder XML tools (official LFM3-1.7B chat template, 2026-10-30).",
+      "description": "Liquid AI LFM3 family: <|startoftext|> then im_start/end messages, Qwen3-Coder XML tools, tool results as a `tool` turn wrapping <tool_response> (official LFM3-1.7B chat template, checked 2026-11-30). Thinking control is declared per model: the members differ (enable_thinking on 1.7B/VL, prefill only on Audio, none on Omni). llama_cpp_context: flash attention on and a window-sized sliding-attention cache; the short-convolution state already stops llama.cpp from cutting a cached prefix, so a full-size sliding cache buys nothing (measured at n_ctx 32,768 on llama-cpp-python 0.3.38: sliding cache 320 MiB -> 7.5 MiB, Metal compute buffer 1,178 MiB -> 299 MiB). mlx_vlm_model_types: the config.json model_type mlx-lm ships no module for and mlx-vlm loads from the version given, verified on real weights (MLX provider; a model_type not declared anywhere keeps mlx-lm's own error). gguf_template_tools: on the GGUF lane the template's own tool block and tool turns are served (verified on real weights); undeclared families keep AbstractCore's prompted tool block.",
       "message_format": "im_start_end",
+      "bos_token": "<|startoftext|>",
+      "mlx_vlm_model_types": {
+        "lfm3": "0.7.12"
+      },
+      "gguf_template_tools": true,
+      "llama_cpp_context": {
+        "flash_attn": true,
+        "swa_full": false
+      },
       "system_prefix": "<|im_start|>system\n",
       "system_suffix": "<|im_end|>\n",
       "user_prefix": "<|im_start|>user\n",
@@ -1445,10 +1454,6 @@
         "<think>",
         "</think>"
       ],
-      "thinking_control": {
-        "template_kwarg": "enable_thinking",
-        "assistant_prefill_disable": "<think>\n\n</think>\n\n"
-      },
       "reasoning_support": true,
       "patterns": [
         "lfm3-",

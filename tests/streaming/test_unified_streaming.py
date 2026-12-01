@@ -478,7 +478,9 @@ class TestUnifiedStreamProcessor:
             "</function>",
             "</tool_call>",
         ]
-        results = list(processor.process_stream(self.create_test_stream(chunks)))
+        results = list(processor.process_stream(
+            self.create_test_stream(chunks), [{"name": "web_search", "description": "", "parameters": {}}]
+        ))
 
         visible = "".join(result.content or "" for result in results)
         all_tool_calls = []
@@ -527,7 +529,7 @@ class TestUnifiedStreamProcessor:
         ]
         stream = self.create_test_stream(chunks)
 
-        results = list(processor.process_stream(stream))
+        results = list(processor.process_stream(stream, [{"name": "calc", "description": "", "parameters": {}}]))
 
         all_tool_calls = []
         for result in results:
@@ -1057,3 +1059,21 @@ class TestPerformanceBenchmarks:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+def test_no_tool_call_is_yielded_for_a_request_that_offered_no_tools():
+    """A tool call exists only for a tool the request offered (LFM3 integration,
+    2026-11-30): without tools the model's markup is its content, exactly as the
+    non-streamed passthrough returns it. Without the fix the call was yielded and the
+    markup removed from the content."""
+    markup = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+    processor = UnifiedStreamProcessor("LiquidAI/LFM3-1.7B-MLX-4bit", execute_tools=False)
+    chunks = [GenerateResponse(content=markup[i:i + 7], model="m") for i in range(0, len(markup), 7)]
+    results = list(processor.process_stream(iter(chunks), None))
+    assert "".join(r.content or "" for r in results) == markup
+    assert not [tc for r in results for tc in (r.tool_calls or [])]
+
+    offered = [{"name": "get_weather", "description": "", "parameters": {}}]
+    chunks = [GenerateResponse(content=markup[i:i + 7], model="m") for i in range(0, len(markup), 7)]
+    results = list(processor.__class__("LiquidAI/LFM3-1.7B-MLX-4bit").process_stream(iter(chunks), offered))
+    assert [tc["name"] for r in results for tc in (r.tool_calls or [])] == ["get_weather"]

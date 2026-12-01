@@ -1097,20 +1097,11 @@ class OpenAICompatibleProvider(BaseProvider):
                         chat_messages[-1] = multimodal_message
                     else:
                         chat_messages.append(multimodal_message)
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                if user_message_text:
-                    chat_messages.append({
-                        "role": "user",
-                        "content": user_message_text
-                    })
             except Exception as e:
-                self.logger.warning(f"Failed to process media content: {e}")
-                if user_message_text:
-                    chat_messages.append({
-                        "role": "user",
-                        "content": user_message_text
-                    })
+                # Never the text alone: images and audio vanished here without a word.
+                raise self._media_not_delivered(
+                    media, route=f"OpenAI-compatible chat API at {self.base_url}", cause=e
+                ) from e
 
         # Add prompt as separate message if provided (for backward compatibility)
         elif prompt and prompt.strip():
@@ -1742,14 +1733,10 @@ class OpenAICompatibleProvider(BaseProvider):
                         chat_messages[-1] = multimodal_message
                     else:
                         chat_messages.append(multimodal_message)
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                if user_message_text:
-                    chat_messages.append({"role": "user", "content": user_message_text})
             except Exception as e:
-                self.logger.warning(f"Failed to process media content: {e}")
-                if user_message_text:
-                    chat_messages.append({"role": "user", "content": user_message_text})
+                raise self._media_not_delivered(
+                    media, route=f"OpenAI-compatible chat API at {self.base_url}", cause=e
+                ) from e
 
         # Add prompt as separate message if provided
         elif prompt and prompt.strip():

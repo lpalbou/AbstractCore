@@ -17,11 +17,11 @@ ASSET = Path(mc.__file__).resolve().parents[1] / "assets" / "llamacpp_known_arch
 def test_the_newest_release_table_is_shipped_and_knows_the_server_models():
     data = json.loads(ASSET.read_text(encoding="utf-8"))
     archs = set(data["architectures"])
-    assert data["llama_cpp_python"] == "0.3.36"
+    assert data["llama_cpp_python"] == "0.3.38"
     # spark2_5 (XHToken/Spark-X2.6-4B on the OVH server) and every catalog GGUF architecture
     # (checked against the Hub's gguf.architecture on 2026-10-29)
     for a in ("spark2_5", "qwen35", "qwen35moe", "gemma4", "lfm2", "lfm2moe", "qwen3vl", "granitehybrid", "hy_v3",
-              "minimax-m2", "gpt-oss", "deepseek2", "nomic-bert", "gemma3n"):
+              "minimax-m2", "gpt-oss", "deepseek2", "nomic-bert", "gemma3n", "lfm3"):
         assert a in archs, a
 
 
@@ -32,9 +32,9 @@ def old_install(monkeypatch):
 
 
 def test_an_architecture_the_newest_release_knows_offers_the_update(old_install):
-    assert mc.llamacpp_update_for("spark2_5") == {"architecture": "spark2_5", "installed": "0.3.35", "update_to": "0.3.36"}
+    assert mc.llamacpp_update_for("spark2_5") == {"architecture": "spark2_5", "installed": "0.3.35", "update_to": "0.3.38"}
     reason = mc.gguf_unloadable_reason("spark2_5")
-    assert "llama-cpp-python 0.3.36 can: update llama.cpp" in reason, "MUTANT: no update hint -> only greyed -> RED"
+    assert "llama-cpp-python 0.3.38 can: update llama.cpp" in reason, "MUTANT: no update hint -> only greyed -> RED"
 
 
 def test_an_architecture_no_release_knows_stays_greyed_with_the_sentence(old_install):
@@ -45,3 +45,13 @@ def test_an_architecture_no_release_knows_stays_greyed_with_the_sentence(old_ins
 def test_a_loadable_architecture_says_nothing(monkeypatch):
     monkeypatch.setattr(mc, "llamacpp_knows_architecture", lambda a: True)
     assert mc.gguf_unloadable_reason("spark2_5") is None and mc.llamacpp_update_for("spark2_5") is None
+
+
+def test_lfm3_on_an_older_llamacpp_names_the_release_that_loads_it(old_install):
+    """LFM3 GGUFs need llama-cpp-python 0.3.38 (the first release with a Metal wheel whose
+    llama.cpp names `lfm3`). The GGUF provider raises this sentence at load, before any
+    context is allocated."""
+    assert mc.gguf_unloadable_reason("lfm3") == (
+        "This computer's llama.cpp (llama-cpp-python 0.3.35) cannot load the lfm3 architecture; "
+        "llama-cpp-python 0.3.38 can: update llama.cpp."
+    )

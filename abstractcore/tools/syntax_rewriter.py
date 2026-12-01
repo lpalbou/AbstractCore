@@ -59,7 +59,8 @@ class ToolCallSyntaxRewriter:
         self,
         target_format: Union[str, SyntaxFormat],
         custom_config: Optional[CustomFormatConfig] = None,
-        model_name: Optional[str] = None
+        model_name: Optional[str] = None,
+        tool_names: Optional[Iterable[str]] = None,
     ):
         """
         Initialize the syntax rewriter.
@@ -68,6 +69,9 @@ class ToolCallSyntaxRewriter:
             target_format: Target format to convert to
             custom_config: Configuration for custom formats
             model_name: Model name for format auto-detection
+            tool_names: Names of the tools offered on the request whose content is
+                rewritten: a JSON object is a tool call only when it names one of
+                them (`parser.parse_tool_calls`). ``None``: not known.
         """
         if isinstance(target_format, str):
             try:
@@ -79,6 +83,7 @@ class ToolCallSyntaxRewriter:
 
         self.custom_config = custom_config
         self.model_name = model_name
+        self.tool_names = None if tool_names is None else {str(n) for n in tool_names if n}
 
         # Validate custom format configuration
         if self.target_format == SyntaxFormat.CUSTOM and not custom_config:
@@ -110,7 +115,7 @@ class ToolCallSyntaxRewriter:
 
         # Detect tool calls if not provided
         if detected_tool_calls is None:
-            detected_tool_calls = parse_tool_calls(content, self.model_name)
+            detected_tool_calls = parse_tool_calls(content, self.model_name, tool_names=self.tool_names)
             logger.debug(f"Detected {len(detected_tool_calls)} tool calls in content")
         else:
             detected_tool_calls = list(self._coerce_tool_calls(detected_tool_calls))

@@ -15,7 +15,7 @@ results and the thinking opener match what the model was trained on; see
 For a source checkout, install the Apple provider stack with
 `pip install -e ".[apple]"`. Released packages use `pip install -U "abstractcore[apple]"`;
 see the [changelog](../CHANGELOG.md) for release availability.
-The native runtime requires MLX ≥0.32.2, mlx-lm ≥0.31.3 and mlx-vlm ≥0.7.1,<0.8.0.
+The native runtime requires MLX ≥0.32.2, mlx-lm ≥0.31.3 and mlx-vlm ≥0.7.12,<0.8.0.
 Download target and head weights explicitly before loading; AbstractCore's model
 cache is offline-first. See [model downloads](api.md#model-downloads-download_model-optional).
 

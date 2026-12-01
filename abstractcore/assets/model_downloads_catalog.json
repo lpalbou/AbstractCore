@@ -6094,17 +6094,27 @@
           "provider": "huggingface",
           "artifact": "LiquidAI/LFM3-1.7B-GGUF:Q4_K_M",
           "quant": "q4_k_m",
-          "download_bytes": null,
-          "size_source": "unknown",
-          "verified": false
+          "download_bytes": 1099627808,
+          "size_source": "catalog",
+          "verified": true,
+          "upstream": {
+            "method": "hf_api",
+            "checked": "2026-11-30",
+            "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2"
+          }
         },
         {
           "provider": "mlx",
           "artifact": "LiquidAI/LFM3-1.7B-MLX-4bit",
           "quant": "4bit",
-          "download_bytes": null,
-          "size_source": "unknown",
-          "verified": false
+          "download_bytes": 973083386,
+          "size_source": "catalog",
+          "verified": true,
+          "upstream": {
+            "method": "hf_api",
+            "checked": "2026-11-30",
+            "revision": "91f34088d6946482cbcae11b85d4657093618c34"
+          }
         },
         {
           "provider": "lmstudio",
@@ -6115,7 +6125,13 @@
           "verified": false
         }
       ],
-      "notes": "Primary model cards and local engine inventory audited 2026-10-30; installed variants retain their exact identifiers."
+      "notes": "Sizes and revisions from the Hugging Face API on 2026-11-30 (weight files only); both artifacts ran end to end through AbstractCore on 2026-11-30 (MLX via mlx-vlm >= 0.7.12, GGUF via llama-cpp-python >= 0.3.38). The LM Studio row is the catalog name; its size is not recorded.",
+      "kv_geometry": {
+        "n_layers": 6,
+        "n_kv_heads": 4,
+        "head_dim": 128,
+        "source": "config.json of LiquidAI/LFM3-1.7B-MLX-4bit@91f34088: 6 of 24 layers are full_attention (layer_types); 5 sliding_attention layers keep a 256-token window and 13 conv layers a fixed state. Measured on MLX 2026-11-30: 12,288 bytes per cached token"
+      }
     },
     {
       "id": "bonsai-27b",

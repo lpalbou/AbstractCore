@@ -6,6 +6,7 @@ across all models, whether they have native tool APIs or require prompting.
 """
 
 import json
+import re
 import warnings
 from typing import List, Dict, Any, Optional, Union, Callable
 
@@ -53,6 +54,25 @@ def merge_tools_into_system(
     if system_prompt:
         return f"{system_prompt}\n\n{tool_prompt}"
     return tool_prompt
+
+
+
+# A template renders tool definitions when `tools` is used as a VARIABLE inside
+# a Jinja statement or expression -- not when the word appears in its text, a
+# comment or a string literal.
+_JINJA_TAG = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.S)
+_JINJA_STRING = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", re.S)
+_TOOLS_NAME = re.compile(r"\btools\b")
+
+
+def chat_template_renders_tools(source: str) -> bool:
+    """True when a Jinja chat template renders the `tools` it is given (MLX and GGUF
+    lanes then hand it `tools=` instead of AbstractCore's prompted tool block)."""
+    source = _JINJA_COMMENT.sub("", source or "")
+    return any(
+        _TOOLS_NAME.search(_JINJA_STRING.sub("", tag.group(0))) for tag in _JINJA_TAG.finditer(source)
+    )
 
 
 class UniversalToolHandler:
@@ -257,7 +277,8 @@ class UniversalToolHandler:
     def parse_response(
         self,
         response: Union[str, Dict[str, Any]],
-        mode: str = "prompted"
+        mode: str = "prompted",
+        tool_names: Optional[Any] = None,
     ) -> ToolCallResponse:
         """
         Parse model response for tool calls.
@@ -265,6 +286,10 @@ class UniversalToolHandler:
         Args:
             response: Model response (string for prompted, dict for native)
             mode: Response mode ("native" or "prompted")
+            tool_names: Names of the tools offered on this request (prompted
+                responses): a call written as a JSON object counts only when it
+                names one of them (see `parser.parse_tool_calls`). ``None``: not
+                known by the caller.
 
         Returns:
             ToolCallResponse with content and tool calls
@@ -272,11 +297,11 @@ class UniversalToolHandler:
         if mode == "native" and isinstance(response, dict):
             return self._parse_native_response(response)
         elif mode == "prompted" and isinstance(response, str):
-            return self._parse_prompted_response(response)
+            return self._parse_prompted_response(response, tool_names=tool_names)
         else:
             # Fallback - try to handle whatever we get
             if isinstance(response, str):
-                return self._parse_prompted_response(response)
+                return self._parse_prompted_response(response, tool_names=tool_names)
             else:
                 return self._parse_native_response(response)
 
@@ -499,10 +524,10 @@ class UniversalToolHandler:
                 raw_response=response
             )
 
-    def _parse_prompted_response(self, response: str) -> ToolCallResponse:
+    def _parse_prompted_response(self, response: str, tool_names: Optional[Any] = None) -> ToolCallResponse:
         """Parse prompted response format."""
         # Use architecture-specific parsing
-        tool_calls = parse_tool_calls(response, self.model_name)
+        tool_calls = parse_tool_calls(response, self.model_name, tool_names=tool_names)
 
         # Extract content (everything that's not a tool call) using shared cleaning function
         from .parser import clean_tool_syntax

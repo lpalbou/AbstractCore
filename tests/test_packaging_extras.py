@@ -33,7 +33,7 @@ def test_every_abstractvoice_pin_carries_the_engine_runtime_floor() -> None:
 def test_mlx_vlm_ships_with_mlx_lm_in_apple() -> None:
     # A gateway with mlx-lm but no mlx-vlm accepts images and silently drops them.
     apple = EXTRAS["apple"]
-    for dep in ("mlx>=0.32.2,<1.0.0", "mlx-lm>=0.31.3,<1.0.0", "mlx-vlm>=0.7.1,<0.8.0", "outlines>=0.1.0"):
+    for dep in ("mlx>=0.32.2,<1.0.0", "mlx-lm>=0.31.3,<1.0.0", "mlx-vlm>=0.7.12,<0.8.0", "outlines>=0.1.0"):
         assert dep in apple
     assert "vllm>=0.6.0,<1.0.0; sys_platform == 'linux'" in EXTRAS["gpu"]  # Linux only upstream (backlog 0988)
 

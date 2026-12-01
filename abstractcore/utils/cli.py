@@ -2487,7 +2487,14 @@ class SimpleCLI:
         # different formats regardless of their architecture
         try:
             from ..tools.parser import _parse_any_format
-            detected_calls = _parse_any_format(content)
+            offered = set()
+            for tool in getattr(self.session, "tools", None) or []:
+                definition = getattr(tool, "_tool_definition", tool)
+                name = getattr(definition, "name", None) or getattr(tool, "__name__", None)
+                if isinstance(name, str) and name:
+                    offered.add(name)
+            # A JSON object is a call only when it names one of the session's tools.
+            detected_calls = _parse_any_format(content, tool_names=offered)
 
             if not detected_calls:
                 return content, []

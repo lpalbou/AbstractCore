@@ -265,6 +265,10 @@ class RetryManager:
             "InvalidRequestError",
             "ModelNotFoundError",
             "UnsupportedFeatureError",
+            # An attachment that cannot be read stays unreadable on attempt 2.
+            "MediaProcessingError",
+            "UnsupportedMediaTypeError",
+            "FileSizeExceededError",
             "ConfigurationError",
             # A lane that cannot speculate will not start speculating on
             # attempt 2; retrying only multiplies the latency the caller was

@@ -83,6 +83,7 @@ from ..exceptions import (
     ModelNotDownloadedError,
     ModelNotFoundError,
     ProviderError,
+    UnsupportedFeatureError,
     format_model_error,
 )
 from .generation_cancel import CANCEL_KWARG, as_cancel_event, cancelled_error, raise_if_cancelled
@@ -1604,14 +1605,15 @@ class HuggingFaceProvider(BaseProvider):
             if isinstance(shape_messages, list) and shape_messages:
                 # Same criteria as _gguf_control_plane_can_stream, applied to the raw
                 # caller messages (whose roles/content _gguf_build_chat_messages copies
-                # verbatim): exotic roles (tool/function) or content-parts payloads
+                # verbatim): roles the renderer cannot render or content-parts payloads
                 # fall back to create_chat_completion.
+                roles = self._gguf_control_plane_roles()
                 for msg in shape_messages:
                     if not isinstance(msg, dict):
                         lane_blocked = True
                         break
                     role = str(msg.get("role") or "").strip().lower()
-                    if role not in {"system", "user", "assistant"}:
+                    if role not in roles:
                         lane_blocked = True
                         break
                     content = msg.get("content")
@@ -1897,7 +1899,7 @@ class HuggingFaceProvider(BaseProvider):
             from .hf_residency import gguf_file_geometry
 
             geom = gguf_file_geometry(model_path) or {}
-            kv = int(kv_cache_bytes(geom, int(n_ctx), pad_v=True) or 0) if geom else 0
+            kv = int(kv_cache_bytes(geom, int(n_ctx), **self._gguf_kv_estimate_kwargs()) or 0) if geom else 0
             n_head = int(geom.get("head_count") or 0)
             need = kv + 512 * n_head * 4 * int(n_ctx)
             buffer = self._gguf_memory_buffer()
@@ -2029,6 +2031,28 @@ class HuggingFaceProvider(BaseProvider):
         if "llama-3" in model_lower or "llama3" in model_lower:
             return "llama-3"
         return ""
+
+    # llama.cpp context parameters an architecture declares in its format
+    # (`architecture_formats.json` -> `llama_cpp_context`), each a measured choice.
+    _GGUF_CONTEXT_OPTION_KEYS = ("flash_attn", "swa_full")
+
+    def _gguf_context_options(self) -> Dict[str, Any]:
+        """`Llama(...)` context options declared for this architecture, e.g. LFM3
+        `{"flash_attn": true, "swa_full": false}` (measured at n_ctx 32K: sliding-window
+        cache 320 MiB -> 7.5 MiB, compute buffer 1,178 MiB -> 299 MiB). Undeclared: {}
+        (llama-cpp-python's defaults)."""
+        cfg = getattr(self, "architecture_config", None)
+        declared = cfg.get("llama_cpp_context") if isinstance(cfg, dict) else None
+        if not isinstance(declared, dict):
+            return {}
+        return {k: bool(declared[k]) for k in self._GGUF_CONTEXT_OPTION_KEYS if isinstance(declared.get(k), bool)}
+
+    def _gguf_kv_estimate_kwargs(self) -> Dict[str, Any]:
+        """`kv_cache_bytes` options matching the context this provider builds: V rows are
+        padded only without flash attention; a sliding layer is full-size unless `swa_full`
+        is declared False."""
+        opts = self._gguf_context_options()
+        return {"pad_v": not opts.get("flash_attn", False), "swa_full": opts.get("swa_full", True)}
 
     def _gguf_architecture_message_format(self) -> str:
         cfg = getattr(self, "architecture_config", None)
@@ -2407,6 +2431,7 @@ class HuggingFaceProvider(BaseProvider):
             prompt_text, prompt_tokens = self._gguf_render_prompt_tokens(
                 messages=chat_messages,
                 add_generation_prompt=bool(add_generation_prompt),
+                tools=self._gguf_template_tools(tools),
             )
             serialized = json.dumps(
                 {
@@ -2495,6 +2520,7 @@ class HuggingFaceProvider(BaseProvider):
                 return self._gguf_render_prompt_text(
                     messages=chat_messages,
                     add_generation_prompt=bool(add_generation_prompt),
+                    tools=self._gguf_template_tools(tools),
                 )
             except Exception:
                 return None
@@ -2891,6 +2917,40 @@ class HuggingFaceProvider(BaseProvider):
                 return None
         return cloned
 
+    def _gguf_template_tools_declared(self) -> bool:
+        """The family declares that its GGUF template's own tool block and `tool` turns are served
+        (`architecture_formats.json` -> `gguf_template_tools: true`)."""
+        handler = getattr(self, "tool_handler", None)
+        return (getattr(handler, "architecture_format", None) or {}).get("gguf_template_tools") is True
+
+    def _gguf_template_tools(self, tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+        """The request's tools as the model's OWN embedded chat template takes them (`tools=`),
+        when this lane renders through that template and the template renders tools (both
+        GGUF lanes then send exactly the model's own tool block: LFM3 `<tools>` JSON lines).
+        None otherwise: the prompted tool block is merged into the system turn instead.
+        Same rule as the MLX lane (`chat_template_renders_tools`)."""
+        if not tools:
+            return None
+        llm = getattr(self, "llm", None)
+        if not str(getattr(llm, "chat_format", "") or "").startswith("chat_template"):
+            return None
+        metadata = getattr(llm, "metadata", {})
+        template = str(metadata.get("tokenizer.chat_template") or "") if isinstance(metadata, dict) else ""
+        handler = getattr(self, "tool_handler", None)
+        if not template or handler is None or not getattr(handler, "supports_prompted", False):
+            return None
+        # Opt-in per family (`gguf_template_tools` in architecture_formats.json, verified on
+        # real weights: LFM3). Every other GGUF keeps the prompted block, as on 2.41.0: the
+        # parsers read a family's calls in its declared syntax, which is not always the one its
+        # template teaches (Llama 3.1: bare JSON, not detected streamed; Mistral `[TOOL_CALLS]`).
+        if not self._gguf_template_tools_declared():
+            return None
+        from ..tools.handler import chat_template_renders_tools
+
+        if not chat_template_renders_tools(template):
+            return None
+        return handler.format_tools_for_chat_template(tools) or None
+
     def _gguf_build_chat_messages(
         self,
         *,
@@ -2918,7 +2978,9 @@ class HuggingFaceProvider(BaseProvider):
         # per-lane parity test in tests/providers/test_prompt_cache_thinking_prefix.py.
         base_system = (system_prompt.strip() or None) if isinstance(system_prompt, str) else None
         merged_system = (
-            merge_tools_into_system(self.tool_handler, base_system, tools) if tools else base_system
+            merge_tools_into_system(self.tool_handler, base_system, tools)
+            if tools and self._gguf_template_tools(tools) is None
+            else base_system
         )
         if isinstance(merged_system, str) and merged_system:
             chat_messages.append({"role": "system", "content": merged_system})
@@ -3145,6 +3207,7 @@ class HuggingFaceProvider(BaseProvider):
         add_generation_prompt: bool,
         enable_thinking: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         metadata = getattr(getattr(self, "llm", None), "metadata", {})
         template = str(metadata.get("tokenizer.chat_template") or "") if isinstance(metadata, dict) else ""
@@ -3161,12 +3224,19 @@ class HuggingFaceProvider(BaseProvider):
             eos = self._gguf_model_token_text(int(self.llm.token_eos()))
         except Exception:
             eos = ""
-        formatter = Jinja2ChatFormatter(
-            template,
-            eos_token=eos or "<turn|>",
-            bos_token=bos or "",
-            add_generation_prompt=bool(add_generation_prompt),
-        )
+        # Compiling the template is the expensive part (about 24 ms for LFM3's 12 KB template,
+        # measured on llama-cpp-python 0.3.38) and every controlled request renders two or more
+        # times (the prompt, its generation boundary): compile once per template and tokens.
+        key = (template, eos or "<turn|>", bos or "", bool(add_generation_prompt))
+        formatters = self.__dict__.setdefault("_gguf_template_formatters", {})
+        formatter = formatters.get(key)
+        if formatter is None:
+            formatter = formatters[key] = Jinja2ChatFormatter(
+                template,
+                eos_token=eos or "<turn|>",
+                bos_token=bos or "",
+                add_generation_prompt=bool(add_generation_prompt),
+            )
         render_kwargs: Dict[str, Any] = {}
         if isinstance(enable_thinking, bool):
             render_kwargs["enable_thinking"] = enable_thinking
@@ -3179,8 +3249,10 @@ class HuggingFaceProvider(BaseProvider):
             if effort_kwarg:
                 render_kwargs[effort_kwarg] = reasoning_effort
         response = formatter(
-            messages=[copy.deepcopy(m) for m in messages if isinstance(m, dict)],
-            tools=None,
+            messages=self._gguf_normalize_tool_call_arguments_for_template(
+                [copy.deepcopy(m) for m in messages if isinstance(m, dict)]
+            ),
+            tools=tools or None,
             tool_choice=None,
             **render_kwargs,
         )
@@ -3217,8 +3289,12 @@ class HuggingFaceProvider(BaseProvider):
         add_generation_prompt: bool,
         enable_thinking: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """The exact prompt STRING this lane sends for these chat messages.
+
+        `tools`: the `_gguf_template_tools` list, rendered only by the model's own
+        template (the other renderers get the tools merged into the system turn).
 
         Split out of `_gguf_render_prompt_tokens` so the bloc planner and the
         live generate path share ONE renderer and ONE tokenizer (below). The
@@ -3239,6 +3315,7 @@ class HuggingFaceProvider(BaseProvider):
                 add_generation_prompt=bool(add_generation_prompt),
                 enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort,
+                tools=tools,
             )
         return self._gguf_render_chatml_prompt(
             messages=messages,
@@ -3282,12 +3359,14 @@ class HuggingFaceProvider(BaseProvider):
         add_generation_prompt: bool,
         enable_thinking: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> tuple[str, tuple[int, ...]]:
         prompt_text = self._gguf_render_prompt_text(
             messages=messages,
             add_generation_prompt=bool(add_generation_prompt),
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            tools=tools,
         )
         return prompt_text, self._gguf_tokenize_rendered_prompt(prompt_text)
 
@@ -3479,6 +3558,7 @@ class HuggingFaceProvider(BaseProvider):
         prompt_tokens: tuple[int, ...],
         enable_thinking: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[int]:
         """Token POSITION where this call's generation-prompt scaffolding begins.
 
@@ -3516,6 +3596,7 @@ class HuggingFaceProvider(BaseProvider):
                 add_generation_prompt=False,
                 enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort,
+                tools=tools,
             )
         except Exception:
             return None
@@ -3776,7 +3857,7 @@ class HuggingFaceProvider(BaseProvider):
 
             avail = ((get_memory_snapshot() or {}).get("ram") or {}).get("available_bytes")
             weights_b = _gguf_total_weight_bytes(model_path)
-            kv = kv_cache_bytes(gguf_file_geometry(model_path), int(n_ctx), pad_v=True)
+            kv = kv_cache_bytes(gguf_file_geometry(model_path), int(n_ctx), **self._gguf_kv_estimate_kwargs())
             if not (isinstance(avail, int) and weights_b and kv):
                 return
             need = int(weights_b) + int(kv) + (1 << 30)
@@ -3811,7 +3892,7 @@ class HuggingFaceProvider(BaseProvider):
             if getattr(self, "_gguf_weights_already_resident", False):
                 weights_b = 0  # borrowed: only this context's KV is allocated
             reserve = max(self._GGUF_RESERVE_FLOOR_BYTES, int(total_b * self._GGUF_RESERVE_FRACTION))
-            need = int(weights_b) + int(kv_cache_bytes(geom, int(min_ctx), pad_v=True) or 0) + reserve
+            need = int(weights_b) + int(kv_cache_bytes(geom, int(min_ctx), **self._gguf_kv_estimate_kwargs()) or 0) + reserve
         except Exception:
             return None
         from . import process_residency
@@ -3941,8 +4022,8 @@ class HuggingFaceProvider(BaseProvider):
             if getattr(self, "_gguf_weights_already_resident", False):
                 weights_b = 0  # borrowed: only this context's KV is allocated
             buffer = self._gguf_memory_buffer()
-            one = kv_cache_breakdown(geom, 1, pad_v=True) or {}
-            two = kv_cache_breakdown(geom, 2, pad_v=True) or {}
+            one = kv_cache_breakdown(geom, 1, **self._gguf_kv_estimate_kwargs()) or {}
+            two = kv_cache_breakdown(geom, 2, **self._gguf_kv_estimate_kwargs()) or {}
             kv_per_token = int((two.get("kv_bytes") or 0) - (one.get("kv_bytes") or 0))
             if kv_per_token <= 0:
                 return None
@@ -6245,6 +6326,7 @@ class HuggingFaceProvider(BaseProvider):
             messages=chat_messages,
             add_generation_prompt=state.add_generation_prompt,
             enable_thinking=gguf_enable_thinking,
+            tools=self._gguf_template_tools(state.tools),
         )
 
         with getattr(self, "_gguf_prompt_cache_lock", _MPS_GENERATION_LOCK):
@@ -8067,6 +8149,14 @@ class HuggingFaceProvider(BaseProvider):
                 gguf_arch = read_gguf_architecture(Path(model_path))
             except Exception:
                 gguf_arch = None
+            # An architecture the INSTALLED llama.cpp does not name cannot load: say which
+            # llama-cpp-python release can (lfm3: 0.3.38), before any context is tried.
+            if gguf_arch:
+                from ..utils.model_cache import gguf_unloadable_reason
+
+                unloadable = gguf_unloadable_reason(gguf_arch)
+                if unloadable:
+                    raise RuntimeError(f"GGUF model {self.model}: {unloadable}")
 
             model_lower = self.model.lower()
 
@@ -8221,6 +8311,7 @@ class HuggingFaceProvider(BaseProvider):
                     "n_batch": 512,
                     "use_mmap": use_mmap,
                     "use_mlock": False,
+                    **self._gguf_context_options(),
                 }
 
                 try:
@@ -8895,22 +8986,16 @@ class HuggingFaceProvider(BaseProvider):
                 if isinstance(multimodal_message, str):
                     prompt = multimodal_message
                 else:
-                    # If we get a structured message, extract the content
-                    if isinstance(multimodal_message, dict) and "content" in multimodal_message:
-                        if isinstance(multimodal_message["content"], list):
-                            # Find text content in the structured message
-                            text_content = ""
-                            for item in multimodal_message["content"]:
-                                if item.get("type") == "text":
-                                    text_content = item.get("text", "")
-                                    break
-                            prompt = text_content or prompt
-                        else:
-                            prompt = str(multimodal_message["content"])
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
+                    # A structured (image-bearing) message cannot ride this text lane:
+                    # keeping only its text would answer about pictures never seen.
+                    raise self._media_not_delivered(
+                        media, route="transformers text-generation lane (no image input)",
+                        cause="the model's loader on this lane takes text only",
+                    )
+            except UnsupportedFeatureError:
+                raise
             except Exception as e:
-                self.logger.warning(f"Failed to process media content: {e}")
+                raise self._media_not_delivered(media, route="transformers text-generation lane", cause=e) from e
 
         # Generation parameters using unified system
         generation_kwargs = self._prepare_generation_kwargs(**kwargs)
@@ -9758,62 +9843,48 @@ class HuggingFaceProvider(BaseProvider):
                 finish_reason="error"
             )
 
-        # Handle media content for the user message - use proper vision format for GGUF models
+        # Media for the user message. This lane loads no vision projector (mmproj) and
+        # no audio encoder, so pixels and sound have no transport here: the old code
+        # built `{"type": "image"}` parts for a sighted model, which the template
+        # rendered as image markers with nothing behind them (the model was told a
+        # picture was there and never saw it), and caught any error to send the text
+        # alone. Documents still go in as text (LocalMediaHandler); an image the
+        # handler cannot turn into text, or audio/video, raises.
         media_enrichment = None
         if media:
+            from ..media.types import MediaType
+
             try:
                 from ..architectures.detection import supports_vision
 
-                # Check if this model supports vision natively
-                if supports_vision(self.model):
-                    # Use HuggingFace multimodal format for vision-capable GGUF models
-                    user_message_content = []
+                carried = [
+                    m for m in media
+                    if getattr(m, "media_type", None) in (MediaType.AUDIO, MediaType.VIDEO)
+                    or (getattr(m, "media_type", None) == MediaType.IMAGE and supports_vision(self.model))
+                ]
+                if carried:
+                    raise self._media_not_delivered(
+                        carried, route="GGUF through llama-cpp-python",
+                        cause=(
+                            "this provider loads no vision projector (mmproj) or audio encoder for GGUF models; "
+                            "send images through the MLX, LM Studio or Ollama provider, and audio with "
+                            "audio_policy='speech_to_text'"
+                        ),
+                    )
+                from ..media.handlers import LocalMediaHandler
 
-                    # Add text content
-                    user_message_content.append({"type": "text", "text": prompt})
-
-                    # Add media content
-                    for media_item in media:
-                        if hasattr(media_item, 'file_path') and media_item.file_path:
-                            # Use file:// URL format as specified in HuggingFace docs
-                            file_path = str(media_item.file_path)
-                            if not file_path.startswith('file://'):
-                                file_path = f"file://{file_path}"
-                            user_message_content.append({
-                                "type": "image",
-                                "image": file_path
-                            })
-                        elif hasattr(media_item, 'content') and media_item.content:
-                            # For base64 or other content, we might need to save to temp file
-                            import tempfile
-                            import base64
-                            with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as tmp_file:
-                                if isinstance(media_item.content, str) and media_item.content.startswith('data:'):
-                                    # Handle base64 data URLs
-                                    header, data = media_item.content.split(',', 1)
-                                    decoded_data = base64.b64decode(data)
-                                    tmp_file.write(decoded_data)
-                                else:
-                                    tmp_file.write(media_item.content)
-                                tmp_file.flush()
-                                user_message_content.append({
-                                    "type": "image",
-                                    "image": f"file://{tmp_file.name}"
-                                })
-                else:
-                    # Fallback to text-based media handling for non-vision models
-                    from ..media.handlers import LocalMediaHandler
-                    media_handler = LocalMediaHandler("huggingface", self.model_capabilities, model_name=self.model)
-                    multimodal_message = media_handler.create_multimodal_message(prompt, media)
-                    media_enrichment = getattr(media_handler, "media_enrichment", None)
-                    user_message_content = multimodal_message if isinstance(multimodal_message, str) else prompt
-
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                user_message_content = prompt
+                media_handler = LocalMediaHandler("huggingface", self.model_capabilities, model_name=self.model)
+                multimodal_message = media_handler.create_multimodal_message(prompt, media)
+                media_enrichment = getattr(media_handler, "media_enrichment", None)
+                if not isinstance(multimodal_message, str):
+                    raise self._media_not_delivered(
+                        media, route="GGUF through llama-cpp-python", cause="the attachment did not become text",
+                    )
+                user_message_content = multimodal_message
+            except UnsupportedFeatureError:
+                raise
             except Exception as e:
-                self.logger.warning(f"Failed to process media content: {e}")
-                user_message_content = prompt
+                raise self._media_not_delivered(media, route="GGUF through llama-cpp-python", cause=e) from e
         else:
             user_message_content = prompt
 
@@ -9862,6 +9933,17 @@ class HuggingFaceProvider(BaseProvider):
             "top_p": unified_kwargs.get("top_p", 0.9),
             "stream": stream
         }
+        # The same sampler settings the control-plane lane applies: the caller's, else the
+        # provider's top_k, else the model card's (registry `inference_parameters`: LFM3
+        # top_k 50, repeat_penalty 1.1). Undeclared ones keep llama-cpp-python's defaults.
+        for _name, _provider_attr in (("top_k", True), ("repeat_penalty", False), ("min_p", False)):
+            _value = kwargs.get(_name)
+            if _value is None and _provider_attr:
+                _value = getattr(self, _name, None)
+            if _value is None:
+                _value = self._metadata_generation_default(_name, None)
+            if _value is not None:
+                generation_kwargs[_name] = _value
         host_cancel = None
         if cancel_event is not None:
             # Fallback lane (create_chat_completion): per-sampled-token check
@@ -9891,14 +9973,20 @@ class HuggingFaceProvider(BaseProvider):
         # llama-cpp-python supports native structured outputs using the response_format parameter
         # This provides server-side guaranteed schema compliance
         if response_model and PYDANTIC_AVAILABLE:
-            json_schema = response_model.model_json_schema()
+            # llama-cpp-python builds a grammar only for `{"type": "json_object"}`, from its
+            # `schema` (`llama_chat_format._grammar_for_response_format`); the OpenAI
+            # `json_schema` shape it ignores, so that request was an unconstrained generation
+            # the structured handler then re-ran on the prompted lane (2 generations each).
             generation_kwargs["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": response_model.__name__,
-                    "schema": json_schema
-                }
+                "type": "json_object",
+                "schema": response_model.model_json_schema(),
             }
+
+        # The model's own embedded template renders the tool block itself (LFM3
+        # `<tools>` JSON): hand it the tools, exactly as the control-plane lane does.
+        template_tools = self._gguf_template_tools(tools)
+        if template_tools:
+            generation_kwargs["tools"] = template_tools
 
         # Handle tools - both native and prompted support
         has_native_tools = False
@@ -9960,6 +10048,7 @@ class HuggingFaceProvider(BaseProvider):
                         else None
                     ),
                     cancel_event=cancel_event,
+                    tools=self._gguf_template_tools(tools),
                 )
 
             marker = self._thinking_disable_prefill(gguf_enable_thinking)
@@ -10112,6 +10201,19 @@ class HuggingFaceProvider(BaseProvider):
         # ChatML and chatml-function-calling.
         return ["<|im_end|>"]
 
+    def gguf_constrained_output_lands_in_thinking(self) -> bool:
+        """True when the create_chat_completion lane's generation prompt opens a thinking block
+        (LFM3's template: `enable_thinking | default(true)` -> `<think>`), so a grammar-constrained
+        answer would be written inside it (the structured handler then uses the prompted lane).
+        Rendered once per provider with a one-turn probe conversation; a template that cannot be
+        re-rendered is reported by `_gguf_fallback_prompt_text` and answers False (as 2.41.0)."""
+        cached = getattr(self, "_gguf_constrained_lands_in_thinking", None)
+        if cached is None:
+            prompt, error = self._gguf_fallback_prompt_text([{"role": "user", "content": "x"}])
+            cached = error is None and self._thinking_opened_chunk(prompt) is not None
+            self._gguf_constrained_lands_in_thinking = cached
+        return bool(cached)
+
     def _thinking_opened_chunk(self, prompt_text: Any) -> Optional[GenerateResponse]:
         """The leading stream chunk saying the rendered prompt opened the thinking block.
 
@@ -10210,14 +10312,27 @@ class HuggingFaceProvider(BaseProvider):
             response.metadata = meta
         return response
 
+    def _gguf_control_plane_roles(self) -> set:
+        """Message roles the control-plane renderer renders faithfully: the model's own
+        embedded template renders `tool` turns (and assistant `tool_calls`) itself; the
+        hand-built ChatML / Llama-3 renderers know system, user and assistant only."""
+        roles = {"system", "user", "assistant"}
+        if (
+            self._gguf_prompt_cache_control_plane_chat_format() == "llama-cpp-chat-template"
+            and self._gguf_template_tools_declared()
+        ):
+            roles.add("tool")  # opt-in per family, like the template's tool block (2.41.0 otherwise)
+        return roles
+
     def _gguf_control_plane_can_stream(self, chat_messages: List[Dict[str, Any]]) -> bool:
         """Return True when control-plane streaming can safely handle the message payloads."""
         # Control-plane renderer/tokenizer only supports text content (strings / JSON-serializable).
+        roles = self._gguf_control_plane_roles()
         for msg in chat_messages or []:
             if not isinstance(msg, dict):
                 return False
             role = str(msg.get("role") or "").strip().lower()
-            if role not in {"system", "user", "assistant"}:
+            if role not in roles:
                 return False
             content = msg.get("content")
             if content is None:
@@ -10252,6 +10367,7 @@ class HuggingFaceProvider(BaseProvider):
         cache_state: Optional[_GGUFPromptCacheValue] = None,
         cache_key: Optional[str] = None,
         cancel_event: Any = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[GenerateResponse]:
         """Generate GGUF text by prefilling cached KV state and sampling from it.
 
@@ -10270,7 +10386,6 @@ class HuggingFaceProvider(BaseProvider):
             return
 
         stop_strs = [s for s in (self._gguf_control_plane_stop_strings() or []) if isinstance(s, str) and s]
-        flush_threshold = 160
 
         # Render inside the generator body must DEGRADE, not raise: a template
         # that refuses a conversation shape (e.g. the Ornith template's
@@ -10284,6 +10399,7 @@ class HuggingFaceProvider(BaseProvider):
                 add_generation_prompt=True,
                 enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort,
+                tools=tools,
             )
         except Exception as e:
             yield GenerateResponse(
@@ -10346,6 +10462,7 @@ class HuggingFaceProvider(BaseProvider):
                 prompt_tokens=prompt_tokens,
                 enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort,
+                tools=tools,
             )
         # Same STRUCTURE as the MLX and transformers lanes (parity, 2026-08-07):
         # mode/key identify the cache, outcome/cached_tokens/fed_tokens describe
@@ -10471,7 +10588,12 @@ class HuggingFaceProvider(BaseProvider):
                 if token_bytes:
                     pending += decoder.decode(token_bytes)
 
-                if len(pending) > flush_threshold:
+                # Each decoded piece goes out at once. (A 160-character buffer here held the
+                # first text back for ~40 tokens, 0.3 s at 120 tok/s, and an answer shorter
+                # than that arrived in one piece at the end. Nothing needs it: stops are
+                # matched on token ids above, and tool-call and thinking markup is held back
+                # downstream only while it may still be the start of a tag.)
+                if pending:
                     yield GenerateResponse(content=pending, model=self.model)
                     pending = ""
                 if context_exhausted:
@@ -10589,6 +10711,7 @@ class HuggingFaceProvider(BaseProvider):
         cache_state: Optional[_GGUFPromptCacheValue] = None,
         cache_key: Optional[str] = None,
         cancel_event: Any = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Union[GenerateResponse, Iterator[GenerateResponse]]:
         if stream:
             return self._gguf_control_plane_stream_generate(
@@ -10613,6 +10736,7 @@ class HuggingFaceProvider(BaseProvider):
                 cache_state=cache_state,
                 cache_key=cache_key,
                 cancel_event=cancel_event,
+                tools=tools,
             )
 
         collected = ""
@@ -10640,6 +10764,7 @@ class HuggingFaceProvider(BaseProvider):
             cache_state=cache_state,
             cache_key=cache_key,
             cancel_event=cancel_event,
+            tools=tools,
         ):
             if isinstance(chunk.metadata, dict) and chunk.metadata.get("_thinking_opened_by_prompt"):
                 # The prompt opened the thinking block: split the whole reply

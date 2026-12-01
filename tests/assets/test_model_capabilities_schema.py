@@ -216,6 +216,9 @@ def _validate_model_entry_v0(*, model_key: str, cfg: Mapping[str, Any]) -> None:
     # Add new research-only keys either under an existing bucket (e.g. `benchmarks`)
     # or by explicitly extending this allowlist + docs.
     optional_keys = {
+        # With thinking off the model writes a closing thinking tag it was never given (LFM3);
+        # the stream removes that one tag (`BaseProvider._strips_stray_close_tag`).
+        "thinking_off_leaks_close_tag",
         "active_parameters",
         "adaptive_resolution",
         "adaptive_windowing",
