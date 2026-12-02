@@ -122,6 +122,13 @@
   infers it from class names or messages. A request naming a backend this install does not register is now 400
   (was 501).
 
+- **Static model declarations** (`capabilities/registry.py`). A plugin declares the models of each backend at
+  registration (`registry.declare_models(capability, backend_id, models, *, remote=None)`); `declared_models()`
+  uses that declaration without building or asking the backend, so routing a request by its model builds only the
+  selected backend and makes no network attempt, even with a remote service's API key in the environment.
+  Backends without a declaration are still asked through discovery. A stored route whose provider or model is not
+  a string is refused by name (`BackendSelectorError`, `named_by="stored_route"`) instead of being dropped.
+
 ### Removed
 
 - **Music behaviour from the environment** (`server/audio_endpoints.py`). `ABSTRACTMUSIC_BACKEND`,

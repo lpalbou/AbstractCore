@@ -49,12 +49,39 @@ _BACKEND_CLASSES = {
 }
 
 
+# What AbstractMusic declares at registration (`CapabilityRegistry.declare_models`), as its next
+# release will: the generic Diffusers backend declares no model (it runs any checkpoint).
+STATIC_DECLARATIONS = {
+    ACESTEP: (
+        ["ACE-Step/acestep-v15-xl-turbo-diffusers", "ACE-Step/acestep-v15-xl-base-diffusers", "ACE-Step/acestep-v15-xl-sft-diffusers"],
+        None,
+    ),
+    MINIMAX: (["AbstractFramework/minimax-music3-8bit", "AbstractFramework/minimax-music3-4bit", "MiniMaxAI/MiniMax-Music3"], None),
+    "abstractmusic:stable-audio-3": (
+        ["stabilityai/stable-audio-3-small-music", "stabilityai/stable-audio-3-small-sfx", "stabilityai/stable-audio-3-medium"],
+        None,
+    ),
+    "abstractmusic:stable-audio": (["stabilityai/stable-audio-open-small"], None),
+    "abstractmusic:elevenlabs-music": (["elevenlabs/music_v1"], True),
+    "abstractmusic:acemusic": (["acemusic/ace-step-api"], True),
+    # Declared EMPTY, not left undeclared: an undeclared backend is asked through discovery.
+    "abstractmusic:diffusers": ([], None),
+}
+
+
+def _register_and_declare(registry):
+    plugin.register(registry)
+    if callable(getattr(registry, "declare_models", None)):
+        for backend_id, (models, remote) in STATIC_DECLARATIONS.items():
+            registry.declare_models("music", backend_id, models, remote=remote)
+
+
 class _EntryPoint:
     name = "abstractmusic"
     value = "abstractmusic.integrations.abstractcore_plugin:register"
 
     def load(self):
-        return plugin.register
+        return _register_and_declare
 
 
 class _EntryPoints:
@@ -394,3 +421,27 @@ def test_the_media_only_host_runs_music_with_the_planner_on_and_reports_what_ran
     assert item.backend_id == MINIMAX
     assert item.metadata["backend"] == MINIMAX  # the backend's own report reached the caller
     assert "settings_sources" in item.metadata
+
+
+# --- static declarations: routing by model builds nothing else and touches no network -----------
+
+
+def test_routing_by_model_builds_only_the_selected_backend_even_with_remote_credentials(ran, monkeypatch):
+    """With remote credentials in the environment, AbstractMusic's discovery would probe the
+    remote services; a statically declared backend is never asked, so nothing is probed."""
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "fake-key")
+    monkeypatch.setenv("ACEMUSIC_API_KEY", "fake-key")
+    built = []
+    original = plugin._AbstractMusicCapabilityBase.__init__
+
+    def recording_init(self, owner, *, registry=None):
+        built.append(self.backend_id)
+        original(self, owner, registry=registry)
+
+    monkeypatch.setattr(plugin._AbstractMusicCapabilityBase, "__init__", recording_init)
+    reg = CapabilityRegistry(_Owner())
+    assert reg.select_backend_id("music", model=MINIMAX_8BIT) == MINIMAX
+    assert built == []  # no backend built to answer declarations
+    reg.music.generate("a calm song", model=MINIMAX_8BIT, duration_s=10)
+    assert built == [MINIMAX]
+    _ran_on(ran, MINIMAX)

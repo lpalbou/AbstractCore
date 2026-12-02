@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..capabilities.backend_selectors import BackendSelectorError
+
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -284,9 +286,27 @@ def normalize_generate_request(
     )
 
 
-def _normalize_default_row(value: Any) -> Optional[dict[str, Any]]:
+def _refuse_malformed_route_selector(value: Any, route_key: str) -> None:
+    """A stored route whose provider or model is not a string is refused by name, never
+    dropped (dropping it would let the default backend serve a route that named another)."""
+    if not isinstance(value, Mapping):
+        return
+    for field_name in ("provider", "model"):
+        selector = value.get(field_name)
+        if selector is not None and not isinstance(selector, str):
+            from ..capabilities.backend_selectors import NAMED_BY_STORED_ROUTE, BackendSelectorError
+
+            raise BackendSelectorError(
+                capability=route_key, selector=repr(selector), named_by=NAMED_BY_STORED_ROUTE,
+                named_by_source=f"{route_key} route",
+                message=f"The configured {route_key} route's {field_name} must be a string; got {type(selector).__name__} {selector!r}.",
+            )
+
+
+def _normalize_default_row(value: Any, route_key: str = "capability") -> Optional[dict[str, Any]]:
     if not value:
         return None
+    _refuse_malformed_route_selector(value, route_key)
     try:
         cleaned = clean_capability_route_default(value)
     except Exception:
@@ -353,7 +373,7 @@ def resolve_capability_default_route(
         if _is_explicit_not_configured(row):
             scoped_not_configured = True
             continue
-        scoped = _normalize_default_row(row)
+        scoped = _normalize_default_row(row, key)
         if scoped is not None:
             scoped.setdefault("key", key)
             scoped.setdefault("source", "scoped")
@@ -377,7 +397,7 @@ def resolve_capability_default_route(
                 row = None
             if _is_explicit_not_configured(row):
                 return {"key": args[0] if len(args) == 1 else normalized_key, "source": "not_configured"}
-            normalized = _normalize_default_row(row)
+            normalized = _normalize_default_row(row, normalized_key)
             if normalized is not None:
                 normalized.setdefault("key", args[0] if len(args) == 1 else normalized_key)
                 normalized.setdefault("source", "resolver")
@@ -392,10 +412,12 @@ def resolve_capability_default_route(
             else get_config_manager()
         )
         row = manager.get_capability_default(kind, modality, task)
-        normalized = _normalize_default_row(row)
+        normalized = _normalize_default_row(row, normalized_key)
         if normalized is not None:
             normalized.setdefault("key", normalized_key)
             return normalized
+    except BackendSelectorError:
+        raise
     except Exception:
         return None
 

@@ -1254,7 +1254,7 @@ def _music_declaration(pid: str, *, fresh: bool = False) -> Optional[Dict[str, A
     try:
         if fresh:
             declarations = _cached_listing(
-                "capabilities:music-declarations", lambda: capability_view().declared_models("music", refresh=True)
+                "capabilities:music-declarations", lambda: capability_view().declared_models("music", refresh=True, with_discovery=True)
             )
         else:
             declarations = capability_view().declared_models("music")

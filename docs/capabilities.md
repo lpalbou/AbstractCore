@@ -91,6 +91,18 @@ removed while the server runs applies at once. `/{provider}/v1/scene3d/generatio
 follows the music route's rule: an unknown prefix is refused (400), and a prefix and a
 body `provider` that disagree are refused.
 
+**Declaring models: for plugin authors.** A plugin states which models each of its
+backends runs at registration, right after registering the backend:
+`registry.declare_models("music", "abstractmusic:minimax-music3", ["AbstractFramework/minimax-music3-8bit", ...], remote=False)`
+(`remote=True` for a remote service). Include models whose weights are not downloaded
+yet: such a model still selects its backend, which then reports the missing weights.
+A backend that runs any checkpoint it is given declares an empty list, so a model alone
+never selects it. Declaring for a backend that is not registered raises `ValueError`. A
+declared backend is never built or asked to answer `declared_models()`: routing a request
+by its model builds only the selected backend and opens no connection. A backend that
+declares nothing is asked through its discovery records (`provider_details`, else
+`list_models`), as older plugins are.
+
 **Refusals: a contract for plugin authors and hosts.** An exception that refuses the
 request as asked (the caller must change it; a host answers 4xx and never retries it)
 carries the attribute `request_refused = True`, and may carry `named_by` (`"request"`,

@@ -254,6 +254,12 @@ class CapabilityRegistry:
             }
         # capability -> declared_models() answer (declarations do not change during a process).
         self._declarations: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # capability -> backend_id -> {"models": [...], "remote": bool|None}: what a plugin
+        # declared at registration (`declare_models`); such a backend is never built to ask.
+        self._static_declarations: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # (capability, backend_id) -> the entry point that registered it (None: registered directly).
+        self._registered_by: Dict[Tuple[str, str], Optional[str]] = {}
+        self._registering_plugin: Optional[str] = None
         self._declarations_lock = threading.Lock()
 
         self._plugins_loaded = False
@@ -445,6 +451,7 @@ class CapabilityRegistry:
                 self._plugin_errors.append({"name": name, "value": value, "error": str(e)})
                 continue
 
+            self._registering_plugin = str(value or name or "")
             try:
                 if callable(obj):
                     obj(self)
@@ -456,6 +463,8 @@ class CapabilityRegistry:
                         raise TypeError("Plugin entry point must be callable or expose .register(registry)")
             except Exception as e:
                 self._plugin_errors.append({"name": name, "value": value, "error": str(e)})
+            finally:
+                self._registering_plugin = None
 
     def register_backend(
         self,
@@ -486,6 +495,36 @@ class CapabilityRegistry:
             config_hint=str(config_hint).strip() if isinstance(config_hint, str) and config_hint.strip() else None,
         )
         self._registrations.setdefault(cap, {})[bid] = _BackendRegistration(info=info, factory=factory)
+        self._registered_by[(cap, bid)] = self._registering_plugin
+
+    def declare_models(self, capability: str, backend_id: str, models: Any, *, remote: Optional[bool] = None) -> None:
+        """Declare, at registration, the models a registered backend runs (a plugin calls
+        it from `register(registry)` right after `register_*_backend`).
+
+        `models` is an iterable of model ids (weights not downloaded yet included: such a
+        model still selects its backend, which then reports the missing weights); `remote`
+        says whether the backend is a remote service. A backend declared here is never
+        built or asked to answer `declared_models`, so routing a request by its model
+        builds only the selected backend and makes no network attempt. A backend that
+        runs any checkpoint it is given declares nothing (a model alone never selects it).
+        Declaring for a backend that is not registered raises.
+        """
+        cap = str(capability or "").strip()
+        bid = str(backend_id or "").strip()
+        if bid not in (self._registrations.get(cap) or {}):
+            raise ValueError(f"declare_models: {cap!r} backend {bid!r} is not registered; register it first.")
+        if isinstance(models, (str, bytes)) or not hasattr(models, "__iter__"):
+            raise ValueError(f"declare_models({cap!r}, {bid!r}): models must be an iterable of model ids, got {models!r}.")
+        ids = []
+        for model in models:
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError(f"declare_models({cap!r}, {bid!r}): every model id must be a non-blank string, got {model!r}.")
+            ids.append(model.strip())
+        if remote is not None and not isinstance(remote, bool):
+            raise ValueError(f"declare_models({cap!r}, {bid!r}): remote must be True, False or None, got {remote!r}.")
+        self._static_declarations.setdefault(cap, {})[bid] = {"models": list(dict.fromkeys(ids)), "remote": remote}
+        with self._declarations_lock:
+            self._declarations.pop(cap, None)
 
     def register_capability_tools(self, capability: str, tools: Any) -> None:
         """Let a capability plugin contribute its agent TOOLS through core.
@@ -975,7 +1014,9 @@ class CapabilityRegistry:
                 },
             ) from e
 
-    def declared_models(self, capability: str, *, refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+    def declared_models(
+        self, capability: str, *, refresh: bool = False, with_discovery: bool = False
+    ) -> Dict[str, Dict[str, Any]]:
         """What each registered backend of `capability` declares it runs.
 
         `{backend_id: {"models": [...], "cached_models": [...] | None,
@@ -997,6 +1038,12 @@ class CapabilityRegistry:
         service whose credential is set in the process environment.
         Cached per registry when every backend answered; `refresh=True` reads
         again (for `cached_models`, which change as weights are downloaded).
+
+        A backend whose plugin declared its models at registration (`declare_models`)
+        is answered from that declaration and never built or asked; only backends
+        without one go through discovery. `with_discovery=True` (the weights probe)
+        also asks the statically declared ones, for the plugin's `cached_models`
+        judgement; their declared models stay the static ones.
         """
         self._ensure_plugins_loaded()
         cap = str(capability or "").strip()
@@ -1007,12 +1054,17 @@ class CapabilityRegistry:
                 return {bid: dict(entry, models=list(entry["models"])) for bid, entry in cached.items()}
         regs = self._registrations.get(cap) or {}
         order = sorted(regs, key=lambda bid: (-int(regs[bid].info.priority), bid))
+        static = {bid: decl for bid, decl in (self._static_declarations.get(cap) or {}).items() if bid in regs}
         out: Dict[str, Dict[str, Any]] = {}
-        for bid in order:
-            if bid in out:
-                continue  # an earlier answer already declared this backend's models
+        for bid, decl in static.items():
             out[bid] = _declaration_entry()
-            out[bid]["declared_by"] = bid
+            out[bid].update(models=list(decl["models"]), remote=decl["remote"], declared_by=bid)
+        asked = set()
+        for bid in order:
+            if bid in asked or (bid in out and not (with_discovery and bid in static)):
+                continue  # declared statically, or an earlier answer already declared it
+            out.setdefault(bid, _declaration_entry())
+            out[bid]["declared_by"] = out[bid]["declared_by"] or bid
             try:
                 records = _declaration_records(regs[bid].factory(_DeclarationOwner()), bid)
             except Exception as e:
@@ -1021,15 +1073,17 @@ class CapabilityRegistry:
             for record_bid, entry in records:
                 if record_bid not in regs:
                     continue  # never a declaration for a backend this registry cannot run
+                asked.add(record_bid)
                 if record_bid not in out:
                     out[record_bid] = _declaration_entry()
                     out[record_bid]["declared_by"] = bid
                 target = out[record_bid]
-                target["models"] = list(dict.fromkeys([*target["models"], *entry["models"]]))
+                if record_bid not in static:  # a static declaration is the backend's models
+                    target["models"] = list(dict.fromkeys([*target["models"], *entry["models"]]))
                 for key in ("cached_models", "remote", "usable", "status", "reason"):
-                    if entry.get(key) is not None:
+                    if entry.get(key) is not None and not (key == "remote" and record_bid in static and static[record_bid]["remote"] is not None):
                         target[key] = entry[key]
-        if not any(entry.get("error") for entry in out.values()):
+        if not with_discovery and not any(entry.get("error") for entry in out.values()):
             with self._declarations_lock:
                 self._declarations[cap] = {bid: dict(entry, models=list(entry["models"])) for bid, entry in out.items()}
         return out
@@ -1435,14 +1489,23 @@ class CapabilityRegistry:
         if cap not in self._DISCOVERY_ACROSS_BACKENDS:
             return instances
         declarations = self.declared_models(cap)
-        group_of = {bid: (declarations.get(bid) or {}).get("declared_by") or bid for bid in regs}
+        static = self._static_declarations.get(cap) or {}
+
+        def group_key(bid: str) -> Any:
+            # A plugin that declares statically is asked once for all its backends.
+            plugin = self._registered_by.get((cap, bid))
+            if bid in static and plugin:
+                return ("plugin", plugin)
+            return (declarations.get(bid) or {}).get("declared_by") or bid
+
+        group_of = {bid: group_key(bid) for bid in regs}
         covered = {group_of.get(first_id, first_id)}
         for bid in sorted(regs, key=lambda b: (-int(regs[b].info.priority), b)):
             group = group_of.get(bid, bid)
             if group in covered:
                 continue
             covered.add(group)
-            instances.append(self._get_instance_for_backend_id(cap, group if group in regs else bid))
+            instances.append(self._get_instance_for_backend_id(cap, group if isinstance(group, str) and group in regs else bid))
         return instances
 
     def available_providers(self, capability: str, *, task: Optional[str] = None) -> List[Dict[str, Any]]:

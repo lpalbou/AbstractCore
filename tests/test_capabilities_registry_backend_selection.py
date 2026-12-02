@@ -1083,3 +1083,42 @@ def test_server_maps_the_refusal_contract_not_class_names(routed_server):
     assert client.post("/v1/audio/music", json={"prompt": "x", "provider": "typo"}).status_code == 400
     config["music_backend"] = "typo"
     assert client.post("/v1/audio/music", json={"prompt": "x"}).status_code == 409
+
+
+# --- static model declarations (declare_models) -------------------------------------------------
+
+
+@pytest.mark.basic
+def test_a_static_declaration_is_used_without_building_the_backend(monkeypatch):
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    reg = CapabilityRegistry(object())
+    reg._ensure_plugins_loaded()
+    reg.declare_models("music", MM, [MM_MODEL, "MiniMaxAI/MiniMax-Music3"])
+    reg.declare_models("music", HIGH, ["org/high-model"], remote=False)
+    reg.declare_models("music", UNLISTED_MUSIC, [])
+    declared = reg.declared_models("music")
+    assert declared[MM]["models"] == [MM_MODEL, "MiniMaxAI/MiniMax-Music3"]
+    assert log.get("owners") is None  # no backend built to ask
+    reg.music.generate("x", model="MiniMaxAI/MiniMax-Music3")
+    assert [b for b, _cfg in log["owners"]] == [MM] and log["called"] == [(MM, "generate")]
+
+
+@pytest.mark.basic
+def test_declare_models_refuses_an_unregistered_backend_and_malformed_models(monkeypatch):
+    _install(monkeypatch, _ROUTED, _DECLS)
+    reg = CapabilityRegistry(object())
+    reg._ensure_plugins_loaded()
+    for args in (("music", "pkg:nope", ["m"]), ("music", MM, "org/one-string"), ("music", MM, ["  "]), ("music", MM, [3])):
+        with pytest.raises(ValueError):
+            reg.declare_models(*args)
+
+
+@pytest.mark.basic
+def test_a_non_string_provider_in_a_stored_route_is_refused_by_name(monkeypatch):
+    from abstractcore.capabilities.backend_selectors import BackendSelectorError
+
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    with pytest.raises(BackendSelectorError) as e:
+        _ran(_host(monkeypatch, {"output.music": {"provider": 123}}))
+    assert (e.value.request_refused, e.value.named_by, e.value.named_by_source) == (True, "stored_route", "output.music route")
+    assert log.get("called") is None

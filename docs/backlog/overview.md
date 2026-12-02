@@ -10,10 +10,12 @@ Use this file as the entry point for planning status, recommended next work, and
 ## Counts
 
 - Planned: 33
-- Proposed: 28
+- Proposed: 29
 - Completed: 53
 - Deprecated: 6
 - Recurrent: 0
+
+2026-12-03: added proposed [1371](proposed/1371_a_registered_backend_states_what_an_explicit_download_fetches.md): a registered backend states per declared model what an explicit download fetches (`repo_id`, optional `allow_patterns`, `revision`), so `abstractcore models download` can fetch MiniMax-Music3's partial repository without a hard-coded name; today it refuses.
 
 2026-11-08: added planned `0884` (release 2.35.0 carrying the unreachable-endpoint, MCP handshake, speculation-default
 and tool-description patch series that is on main unreleased; the runtime and gateway floors wait for it) and proposed
