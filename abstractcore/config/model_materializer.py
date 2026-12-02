@@ -1122,11 +1122,16 @@ def _probe_supertonic(artifact: str) -> ModelPresence:
 #   piper               AbstractVoice's PIPER_MODELS + its voice folder  ~/.piper/models
 #   f5-tts, chroma      AbstractVoice's cloning engines' own predicate   ~/.cache/abstractvoice/...
 #   stable-audio(-3),
-#   acestep             the id IS the repo (abstractmusic requires one)  HF cache
+#   acestep, diffusers,
+#   minimax-music3      the id IS the repo (abstractmusic requires one;  HF cache
+#                       MiniMax-Music3 is MiniMaxAI/MiniMax-Music3, ~28.6 GB);
+#                       every local backend abstractmusic REGISTERS, read
+#                       from the registry, not from a list kept here
 #   sdcpp               AbstractVision's GGUF presets, or a local file   HF cache / file
 #   mlx-gen, mflux      AbstractVision's presets for a non-repo alias    HF cache
 #   triposr, trellis2,
-#   step1x, hunyuan3d   core's scene3d selectors; the id IS the repo     HF cache
+#   step1x, hunyuan3d   the registered abstract3d backends and their     HF cache
+#                       aliases; the id IS the repo
 #
 # Hugging Face storage is then judged by `_probe_huggingface` -- the SAME
 # reader every other HF-backed route uses (interrupted downloads, links to
@@ -1160,21 +1165,60 @@ def _engine_provider_id(pid: str) -> str:
     return _ENGINE_PROVIDER_ALIASES.get(pid, pid)
 
 
-def _music_backend(pid: str) -> Optional[str]:
-    """The abstractmusic backend name `pid` selects (core's music selectors), or None."""
+class _ProbeCapabilityOwner:
+    """Owner of the registry a probe reads backend ids from: no backend is
+    ever instantiated through it (registrations are listed, not built)."""
 
+    config: Dict[str, Any] = {}
+
+
+def _read_registered_backend_ids() -> Dict[str, List[str]]:
+    from ..capabilities.registry import CapabilityRegistry
+
+    out: Dict[str, List[str]] = {}
+    for info in CapabilityRegistry(_ProbeCapabilityOwner()).list_backend_infos():
+        out.setdefault(info.capability, []).append(info.backend_id)
+    return out
+
+
+def _registered_backend_ids(capability: str) -> List[str]:
+    """The backend ids the capability plugins installed here register for
+    `capability` -- the same entry points every capability registry loads, read
+    once per sweep (`_cached_listing`)."""
+
+    return list(_cached_listing("capabilities:registered-backend-ids", _read_registered_backend_ids).get(capability) or [])
+
+
+def _music_backend(pid: str) -> Optional[str]:
+    """The abstractmusic backend name `pid` selects, or None when it selects none.
+
+    Resolved against the music backends that are REGISTERED, the rule every
+    music selector follows (`capabilities.backend_selectors`): a backend
+    AbstractMusic registers (`minimax-music3` since abstractmusic 0.1.18) is
+    probed the moment it is registered, and a name no registered backend has
+    is not treated as one."""
+
+    from ..capabilities.backend_selectors import BackendSelectorError
     from ..capabilities.music_selectors import resolve_music_backend_id
 
-    backend = resolve_music_backend_id(pid)
+    try:
+        backend = resolve_music_backend_id(pid, registered_ids=_registered_backend_ids("music"))
+    except BackendSelectorError:
+        return None
     return backend.split(":", 1)[-1] if backend else None
 
 
 def _scene3d_backend(pid: str) -> Optional[str]:
-    """The abstract3d backend id `pid` selects (core's scene3d selectors), or None."""
+    """The abstract3d backend id `pid` selects (registered ids, their short names,
+    and abstract3d's aliases whose target is registered), or None."""
 
+    from ..capabilities.backend_selectors import BackendSelectorError
     from ..capabilities.scene3d_selectors import resolve_scene3d_backend_id
 
-    return resolve_scene3d_backend_id(pid)
+    try:
+        return resolve_scene3d_backend_id(pid, registered_ids=_registered_backend_ids("scene3d"))
+    except BackendSelectorError:
+        return None
 
 
 def _looks_like_path(ref: str) -> bool:

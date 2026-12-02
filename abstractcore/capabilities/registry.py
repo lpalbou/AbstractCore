@@ -6,6 +6,7 @@ import inspect
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, TypeVar
 
+from .backend_selectors import BackendSelectorError, normalize_backend_selector, resolve_backend_selector
 from .errors import CapabilityUnavailableError
 from .host import DefaultCapabilityHostContext
 from .types import (
@@ -62,15 +63,31 @@ class CapabilityRegistry:
 
     Plugins register capability backends via `register_*_backend(...)`.
     The registry resolves a default backend per capability deterministically:
-    - explicit preference (config) beats order,
-    - otherwise highest priority wins (tie-breaker: backend_id).
+    - a stated preference (config) selects the registered backend it names
+      (full id, or a short name such as `minimax-music3`; see
+      `backend_selectors`), and a preference that names no registered backend
+      is an error (`CapabilityUnavailableError`), never another backend;
+    - with no preference, the highest priority wins (tie-breaker: backend_id).
     """
 
-    def __init__(self, owner: Any, *, preferred_backends: Optional[Dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        owner: Any,
+        *,
+        preferred_backends: Optional[Dict[str, str]] = None,
+        preferred_backend_sources: Optional[Dict[str, str]] = None,
+    ) -> None:
         self._owner = owner
         self._preferred_backends: Dict[str, str] = {}
         if isinstance(preferred_backends, dict):
             self._preferred_backends = {str(k): str(v) for k, v in preferred_backends.items() if str(k) and str(v)}
+        # capability -> where its preference came from ("music_backend", "the AbstractCore config ..."),
+        # named in the error when the preference selects no registered backend.
+        self._preference_sources: Dict[str, str] = {}
+        if isinstance(preferred_backend_sources, dict):
+            self._preference_sources = {
+                str(k): str(v) for k, v in preferred_backend_sources.items() if str(k) and str(v)
+            }
 
         self._plugins_loaded = False
         # Serializes the one-time entry-point load (adversary P1-1, seat:
@@ -125,12 +142,23 @@ class CapabilityRegistry:
             self._host_context = DefaultCapabilityHostContext(self._owner)
         return self._host_context
 
-    def set_preferred_backend(self, capability: str, backend_id: str) -> None:
+    def set_preferred_backend(self, capability: str, backend_id: str, *, source: Optional[str] = None) -> None:
+        """Select `backend_id` (a registered id or short name) for `capability`.
+
+        Resolved when the capability is next used: a preference that names no
+        registered backend raises there (`_select_backend_id`), it never falls
+        back to another backend. `source` names where the preference came from
+        in that error.
+        """
         cap = str(capability or "").strip()
         bid = str(backend_id or "").strip()
         if not cap or not bid:
             return
         self._preferred_backends[cap] = bid
+        if isinstance(source, str) and source.strip():
+            self._preference_sources[cap] = source.strip()
+        else:
+            self._preference_sources.pop(cap, None)
 
     def _ensure_plugins_loaded(self) -> None:
         # Fast path without the lock (bool read; after the first load every
@@ -655,6 +683,61 @@ class CapabilityRegistry:
             )
         return None
 
+    @staticmethod
+    def _selector_aliases(capability: str) -> Optional[Mapping[str, str]]:
+        """Capability-specific aliases a selector may use (target must be registered)."""
+        if str(capability or "").strip() == "scene3d":
+            from .scene3d_selectors import SCENE3D_BACKEND_ALIASES
+
+            return SCENE3D_BACKEND_ALIASES
+        return None
+
+    def _selector_install_hint(self, capability: str, selector: Any) -> Optional[str]:
+        """The install hint for a selector that selects nothing: only when nothing is
+        registered for the capability, or the selector names a backend the
+        capability's plugin provides in its current release (an old or broken
+        install). A typo gets no install advice."""
+        cap = str(capability or "").strip()
+        if not (self._registrations.get(cap) or {}):
+            return self._default_install_hint(cap)
+        text = normalize_backend_selector(selector) or ""
+        known = False
+        if cap == "music":
+            from .music_selectors import is_known_music_backend
+
+            known = is_known_music_backend(text)
+        elif cap == "scene3d":
+            from .scene3d_selectors import SCENE3D_BACKEND_ALIASES, SCENE3D_BACKEND_IDS
+
+            known = text in SCENE3D_BACKEND_IDS or text in SCENE3D_BACKEND_ALIASES
+        return self._default_install_hint(cap) if known else None
+
+    def resolve_backend_id(self, capability: str, selector: Any) -> str:
+        """The registered backend id `selector` names for `capability`.
+
+        A full registered id, a short name (`minimax-music3` for
+        `abstractmusic:minimax-music3`) when exactly one registered id ends with
+        it, or a capability alias whose target is registered. Anything else
+        raises `CapabilityUnavailableError` listing the registered backends:
+        a selector is never replaced by another backend.
+        """
+        self._ensure_plugins_loaded()
+        cap = str(capability or "").strip()
+        regs = self._registrations.get(cap) or {}
+        try:
+            return resolve_backend_selector(cap, selector, list(regs.keys()), aliases=self._selector_aliases(cap))
+        except BackendSelectorError as e:
+            raise CapabilityUnavailableError(
+                capability=cap or "unknown",
+                reason=f"Unknown {cap} backend selector: {str(selector)!r}. {e}",
+                install_hint=self._selector_install_hint(cap, selector),
+                details={
+                    "provider": str(selector),
+                    "registered_backends": list(e.registered),
+                    "candidates": list(e.candidates),
+                },
+            ) from e
+
     def _select_backend_id(self, capability: str) -> str:
         regs = self._registrations.get(capability) or {}
         if not regs:
@@ -664,9 +747,35 @@ class CapabilityRegistry:
                 install_hint=self._default_install_hint(capability),
             )
 
+        # A STATED preference selects the backend it names or fails: it never
+        # falls back to the highest-priority backend (owner rule 2026-12-02: "if
+        # i ask to generate a music with minimax, i want it to be generate by it
+        # or fail"). Up to 2.41.0 a preference that named no registered backend
+        # (a short name such as `minimax-music3`, a typo, an uninstalled plugin)
+        # was ignored and the highest-priority backend -- possibly a remote
+        # service -- served instead, with no error.
         preferred = self._preferred_backends.get(capability)
-        if isinstance(preferred, str) and preferred in regs:
-            return preferred
+        if isinstance(preferred, str) and preferred.strip():
+            try:
+                return resolve_backend_selector(
+                    capability, preferred, list(regs.keys()), aliases=self._selector_aliases(capability)
+                )
+            except BackendSelectorError as e:
+                source = self._preference_sources.get(capability) or "the registry's preferred backends"
+                raise CapabilityUnavailableError(
+                    capability=capability,
+                    reason=(
+                        f"The preferred {capability} backend {preferred!r} (set by {source}) does not select a "
+                        f"registered backend, and no other backend is used in its place. {e}"
+                    ),
+                    install_hint=self._selector_install_hint(capability, preferred),
+                    details={
+                        "preferred_backend": preferred,
+                        "preference_source": source,
+                        "registered_backends": list(e.registered),
+                        "candidates": list(e.candidates),
+                    },
+                ) from e
 
         # Deterministic default: highest priority, tie-break on backend_id.
         sorted_ids = sorted(regs.keys())
@@ -880,16 +989,22 @@ class CapabilityRegistry:
             )
             available = bool(regs)
             selected = None
+            selection_error = None
             if available:
                 try:
                     selected = self._select_backend_id(cap)
-                except Exception:
+                except Exception as e:
+                    # A preference that selects no registered backend: say so
+                    # here too, rather than a bare null.
                     selected = None
+                    selection_error = str(e)
             out["capabilities"][cap] = {
                 "available": available,
                 "selected_backend": selected,
                 "backends": backends,
             }
+            if selection_error:
+                out["capabilities"][cap]["selection_error"] = selection_error
             if not available:
                 out["capabilities"][cap]["install_hint"] = self._default_install_hint(cap)
 
@@ -1925,9 +2040,10 @@ class _MusicFacade:
             )
 
         # Request-scoped backend selection. Music exposes one selector space:
-        # `provider` is the backend name (or full plugin backend id).
-        from .music_selectors import resolve_music_backend_id
-
+        # `provider` is the backend name (or full plugin backend id), resolved
+        # against the REGISTERED backends (`resolve_backend_id`): a registered
+        # backend is selectable whether or not a static table lists it, and a
+        # name that selects none is an error, never another backend.
         provider_selector = kwargs.get("provider")
 
         requested_backend_id: Optional[str] = None
@@ -1945,15 +2061,7 @@ class _MusicFacade:
 
         raw_provider = str(provider_selector).strip() if isinstance(provider_selector, str) else ""
         if raw_provider:
-            resolved = resolve_music_backend_id(raw_provider)
-            if not resolved or not self._registry._is_backend_registered("music", resolved):
-                raise CapabilityUnavailableError(
-                    capability="music",
-                    reason=f"Unknown music backend selector: {raw_provider!r}.",
-                    install_hint=self._registry._default_install_hint("music"),
-                    details={"provider": raw_provider},
-                )
-            requested_backend_id = resolved
+            requested_backend_id = self._registry.resolve_backend_id("music", raw_provider)
             consumed_provider_selector = True
 
         if requested_backend_id is not None:
@@ -2124,8 +2232,9 @@ class _Scene3dFacade:
                 details={"backend_id": self.backend_id, "task": normalized_task},
             )
 
-        from .scene3d_selectors import resolve_scene3d_backend_id
-
+        # `provider` resolves against the REGISTERED scene3d backends (full id,
+        # short name, or an alias whose target is registered); one that selects
+        # none is an error, never another backend.
         provider_selector = kwargs.get("provider")
         requested_backend_id: Optional[str] = None
         consumed_provider_selector = False
@@ -2142,15 +2251,7 @@ class _Scene3dFacade:
 
         raw_provider = str(provider_selector).strip() if isinstance(provider_selector, str) else ""
         if raw_provider:
-            resolved = resolve_scene3d_backend_id(raw_provider, allow_unknown=True)
-            if not resolved or not self._registry._is_backend_registered("scene3d", resolved):
-                raise CapabilityUnavailableError(
-                    capability="scene3d",
-                    reason=f"Unknown scene3d backend selector: {raw_provider!r}.",
-                    install_hint=self._registry._default_install_hint("scene3d"),
-                    details={"provider": raw_provider},
-                )
-            requested_backend_id = resolved
+            requested_backend_id = self._registry.resolve_backend_id("scene3d", raw_provider)
             consumed_provider_selector = True
 
         if requested_backend_id is not None:

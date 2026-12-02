@@ -38,6 +38,20 @@ plugins, so `llm.capabilities.status()` reports their availability and selected
 backend id, and a missing plugin fails with an actionable install hint rather
 than a silent stub.
 
+A backend you name is the backend that runs, or the call fails. This holds for a
+preference (`create_llm(..., music_backend=...)`,
+`capabilities_preferred_backends={...}`, `registry.set_preferred_backend(...)`,
+`abstractcore config --set-stt-backend-id`) and for a per-call `provider=`
+(`llm.music.generate(..., provider=...)`, `llm.scene3d.generate(..., provider=...)`,
+`/v1/audio/music`). A name selects a registered backend by its full id
+(`abstractmusic:minimax-music3`) or by its short name (`minimax-music3`) when exactly
+one registered id ends with it; abstract3d's aliases (`trellis2`, `step1x`,
+`hunyuan3d`) select their target when it is registered. Anything else raises
+`CapabilityUnavailableError` listing the registered backends (the server answers 400,
+or 501 for a backend the plugin provides that this install does not register), and
+`llm.capabilities.status()` reports it as `selection_error`. With no preference, the
+highest-priority registered backend serves.
+
 `abstractvoice` 0.11.0+ can install its base AbstractCore plugin path on
 Python 3.9 without OmniVoice, torch, or torchaudio. Python 3.10+ is
 recommended. Local voice engines and clone backends come with

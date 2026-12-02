@@ -8026,7 +8026,7 @@ def _discovery_caller_key_target(cap: Optional[str], provider: Optional[str], co
     - music: the named backend, else the configured one; the request's registry is pinned
       to that backend so no other music vendor is consulted.
     """
-    from .audio_endpoints import _music_backend_selector, _voice_engine_spends_server_keys
+    from .audio_endpoints import _music_key_slot_backend, _voice_engine_spends_server_keys
     from .credentials import MUSIC_BACKEND_KEY_CONFIG
 
     if cap == "vision":
@@ -8040,7 +8040,9 @@ def _discovery_caller_key_target(cap: Optional[str], provider: Optional[str], co
     if cap == "music":
         named = str(provider or "").strip()
         # A named provider is the only destination: an unknown name never falls back to the configured one.
-        backend = _music_backend_selector(named) if named else _music_backend_selector(config.get("music_backend"))
+        # Only the remote backends take a key (`_music_key_slot_backend`); the request's registry then
+        # resolves the pinned `music_backend` strictly (an unregistered one is refused, never replaced).
+        backend = _music_key_slot_backend(named) if named else _music_key_slot_backend(config.get("music_backend"))
         slot = MUSIC_BACKEND_KEY_CONFIG.get(backend) if backend else None
         return {slot: True, "music_backend": backend} if slot else {}
     return {}

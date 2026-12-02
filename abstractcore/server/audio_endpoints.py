@@ -21,7 +21,7 @@ import os
 import threading
 import urllib.parse
 import base64
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Path as FastAPIPath, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -909,28 +909,70 @@ def _optional_int(value: Any, *, field: str) -> Optional[int]:
         raise HTTPException(status_code=422, detail=f"Invalid {field}: expected an integer.") from e
 
 
-from ..capabilities.music_selectors import MUSIC_BACKEND_NAMES
-from ..capabilities.music_selectors import resolve_music_backend_id as _music_backend_selector
+from ..capabilities.backend_selectors import BackendSelectorError, normalize_backend_selector
+from ..capabilities.music_selectors import is_known_music_backend, resolve_music_backend_id
+
+
+def _registered_music_backend_ids() -> List[str]:
+    """The music backend ids registered in this server process (the shared
+    capability host's registry: the registry that serves the request).
+    Lists registrations only; no backend is instantiated."""
+    registry = _get_capability_core().capabilities
+    return [info.backend_id for info in registry.list_backend_infos("music")]
 
 
 def _requested_music_backend(data: Dict[str, Any], *, path_provider: Optional[str] = None) -> Optional[str]:
-    """The music backend id the request selects (body `provider`, else the
-    route prefix), None when it selects none. An unknown selector is refused
-    (400): it must never fall back to another backend, least of all with the
-    caller's key."""
-    for selector in (data.get("provider"), path_provider):
+    """The registered music backend id the request selects (body `provider`,
+    else the route prefix), None when it selects none.
+
+    Resolved against the backends that are REGISTERED (a full id, or a short
+    name such as `minimax-music3`), never a static list. A selector that selects
+    none is refused and the refusal lists the registered backends: 501 when it
+    names a backend AbstractMusic provides that this install does not register,
+    400 otherwise. It must never fall back to another backend, least of all with
+    the caller's key. A body `provider` and a route prefix that select two
+    different backends are refused (400): neither silently overrides the other."""
+    resolved: Dict[str, str] = {}
+    for where, selector in (("body provider", data.get("provider")), ("route prefix", path_provider)):
         if selector in (None, ""):
             continue
-        backend = _music_backend_selector(selector)
-        if backend is None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Unknown music backend selector {str(selector)!r}. "
-                    f"Known selectors: {', '.join(sorted(MUSIC_BACKEND_NAMES))}."
-                ),
-            )
-        return backend
+        registered = _registered_music_backend_ids()
+        try:
+            resolved[where] = resolve_music_backend_id(selector, registered_ids=registered)
+        except BackendSelectorError as e:
+            known = is_known_music_backend(selector) and not e.candidates
+            if known:
+                detail = (
+                    f"music: Requested backend {str(selector)!r} is not registered in this install "
+                    f"(AbstractMusic provides it; upgrade with: pip install -U abstractcore). {e}"
+                )
+            else:
+                detail = f"Unknown music backend selector {str(selector)!r}. {e}"
+            raise HTTPException(status_code=501 if known else 400, detail=detail) from e
+    if len(set(resolved.values())) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The request names two music backends: "
+                + " and ".join(f"{where} {backend!r}" for where, backend in resolved.items())
+                + ". Name one."
+            ),
+        )
+    return next(iter(resolved.values()), None)
+
+
+def _music_key_slot_backend(value: Any) -> Optional[str]:
+    """The REMOTE music backend (`MUSIC_BACKEND_KEY_CONFIG`) `value` spells, or None.
+
+    Credential routing only: it decides which owner-key slot a caller's key may
+    fill, never which backend runs (the registry resolves that strictly, so a
+    name it does not hold fails there)."""
+    text = normalize_backend_selector(value)
+    if not text:
+        return None
+    for backend_id in MUSIC_BACKEND_KEY_CONFIG:
+        if text == backend_id or text == backend_id.rsplit(":", 1)[-1]:
+            return backend_id
     return None
 
 
@@ -940,7 +982,14 @@ def _music_caller_key_config(backend: Optional[str]) -> tuple:
     backend's, else every remote backend's (whichever the registry picks sees
     only the caller's key)."""
     if backend is None:
-        backend = _music_backend_selector(_capability_config().get("music_backend"))
+        configured = _capability_config().get("music_backend")
+        if isinstance(configured, str) and configured.strip():
+            try:
+                backend = resolve_music_backend_id(configured, registered_ids=_registered_music_backend_ids())
+            except BackendSelectorError:
+                # The registry refuses this preference when the request runs
+                # (no backend is used in its place): no key slot is filled.
+                return ()
     if backend is None:
         return tuple(MUSIC_SERVER_KEYS.values())
     key = MUSIC_BACKEND_KEY_CONFIG.get(backend)
@@ -2885,11 +2934,6 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
             "format": fmt,
         }
     )
-    # The selected backend (body `provider` or route prefix) is pinned for the
-    # call: the registry runs exactly it or refuses, never another backend.
-    selected_backend = _requested_music_backend(data, path_provider=path_provider)  # 400 on an unknown selector
-    if selected_backend is not None:
-        output_spec["provider"] = selected_backend
     if data.get("duration_s") is not None:
         output_spec["duration_s"] = _optional_float(data.get("duration_s"), field="duration_s")
     if data.get("seconds") is not None:
@@ -2911,6 +2955,13 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
 
     caller_key = _provider_api_key_from_request(request)
     guard_music_credentials(request=request, explicit_provider_key=bool(caller_key), config=_capability_config())
+    # The selected backend (body `provider` or route prefix) is pinned for the
+    # call: the registry runs exactly it or refuses, never another backend.
+    # Resolved after the credential guard, so a refused request learns nothing
+    # about the registered backends.
+    selected_backend = _requested_music_backend(data, path_provider=path_provider)  # 400/501 when it selects none
+    if selected_backend is not None:
+        output_spec["provider"] = selected_backend
     core = _music_capability_core_for_request(data, path_provider=path_provider, caller_key=caller_key)
     try:
         result = core.generate(text=str(prompt), output=output_spec)

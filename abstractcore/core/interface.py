@@ -137,8 +137,12 @@ class AbstractCoreInterface(ABC):
                 explicit_prefs = None
 
             merged_prefs: Dict[str, str] = {}
+            # Where each preference came from, named in the registry's error when
+            # it selects no registered backend (it never falls back to another).
+            pref_sources: Dict[str, str] = {}
 
-            # Global config defaults (config-manager) — lowest precedence.
+            # Global config (config-manager) — lowest precedence. Set only by the
+            # user (`abstractcore config --set-stt-backend-id`); unset by default.
             try:
                 from ..config.manager import get_config_manager
 
@@ -147,19 +151,19 @@ class AbstractCoreInterface(ABC):
                 stt_backend_id = None
             if isinstance(stt_backend_id, str) and stt_backend_id.strip():
                 merged_prefs["audio"] = stt_backend_id.strip()
+                pref_sources["audio"] = "the AbstractCore config (audio.stt_backend_id)"
 
             # Convenience per-instance config (e.g. create_llm(..., music_backend="diffusers")).
-            # Music config accepts exact backend names or full plugin backend ids.
+            # A full plugin backend id or a short backend name: passed as written,
+            # and the registry resolves it against the REGISTERED music backends
+            # (`minimax-music3` -> `abstractmusic:minimax-music3`) or raises.
             try:
                 mb = self.config.get("music_backend")
             except Exception:
                 mb = None
             if isinstance(mb, str) and mb.strip():
-                from ..capabilities.music_selectors import resolve_music_backend_id
-
-                resolved = resolve_music_backend_id(mb, allow_unknown=True)
-                if resolved:
-                    merged_prefs["music"] = resolved
+                merged_prefs["music"] = mb.strip()
+                pref_sources["music"] = "music_backend"
 
             # Per-instance explicit preferences — highest precedence.
             if isinstance(explicit_prefs, dict):
@@ -168,12 +172,17 @@ class AbstractCoreInterface(ABC):
                     vs = str(v or "").strip()
                     if ks and vs:
                         merged_prefs[ks] = vs
+                        pref_sources[ks] = f"capabilities_preferred_backends[{ks!r}]"
 
             self._seed_host_voice_credentials()
 
             from ..capabilities.registry import CapabilityRegistry
 
-            self._capability_registry = CapabilityRegistry(self, preferred_backends=merged_prefs or None)
+            self._capability_registry = CapabilityRegistry(
+                self,
+                preferred_backends=merged_prefs or None,
+                preferred_backend_sources=pref_sources or None,
+            )
         return self._capability_registry
 
     def _seed_host_voice_credentials(self) -> None:
