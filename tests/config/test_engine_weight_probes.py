@@ -59,6 +59,9 @@ def offline(monkeypatch, tmp_path):
     cache.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    # The same cache for the engines that judge their own weights (a music plugin reads
+    # the Hugging Face cache huggingface_hub would load from, i.e. this variable).
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     monkeypatch.setattr(mm, "_hf_cache_dirs", lambda: [cache])
 
     def no_net(*_a, **_k):
@@ -223,6 +226,26 @@ def test_remote_music_services_are_remote(offline, provider):
     presence = mm.probe(provider, "elevenlabs/music_v1")
     assert presence.status == mm.PRESENCE_NOT_APPLICABLE
     assert presence.summary_text() == "Served remotely."
+
+
+def test_minimax_music3_weights_are_judged_by_abstractmusic_and_never_downloaded_by_core(offline, monkeypatch):
+    """MiniMax-Music3 downloads only part of its repository by design: a snapshot with
+    some weights is not a usable one, and only the plugin can tell. AbstractCore asks
+    it (`cached_models`) and never starts the download (28.6 GB) itself."""
+
+    pytest.importorskip("abstractmusic.integrations.abstractcore_plugin")
+    repo = "MiniMaxAI/MiniMax-Music3"
+    _hf_repo(offline["cache"], repo, files=("model.safetensors",))
+
+    presence = mm.probe("minimax-music3", repo)
+    assert presence.status == mm.PRESENCE_ABSENT, presence
+    assert presence.evidence == "music plugin discovery (cached_models)"
+    assert "incomplete download" in presence.detail  # the plugin's own reason
+    assert presence.downloadable is False and "abstractmusic" in (presence.instruction or "")
+
+    outcome = mm.download("minimax-music3", repo, dry_run=True)
+    assert outcome.ok is False and outcome.status == "failed" and outcome.command == []
+    assert "does not download" in outcome.message
 
 
 def test_a_local_checkpoint_path_is_answered_from_disk(offline, tmp_path):

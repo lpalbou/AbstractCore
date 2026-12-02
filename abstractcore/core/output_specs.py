@@ -192,6 +192,8 @@ OUTPUT_TASK_MODALITIES = {
 }
 
 OUTPUT_PLUGIN_EXCLUDE_KEYS = {
+    # Which fields a stored route supplied (generate_contract.ROUTE_SUPPLIED_KEY).
+    "_route_supplied",
     "id",
     "modality",
     "type",

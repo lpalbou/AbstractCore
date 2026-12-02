@@ -52,6 +52,11 @@ def _plugin(calls):
                 calls.append({"prompt": prompt, "task": "<t2m without task>", **kwargs})
                 return b"RIFF-fake-wav"
 
+            def provider_details(self, task=None):
+                # A request that names this model and no backend is routed here.
+                return [{"provider_id": "stable-audio-3", "backend_id": self.backend_id,
+                         "metadata": {"models": [SFX_MODEL]}}]
+
         registry.register_music_backend(
             backend_id="abstractmusic:stable-audio-3", factory=lambda owner: _Music(owner), priority=0
         )

@@ -3,7 +3,7 @@ Core interface for LLM providers.
 """
 
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional, Union, Iterator, TYPE_CHECKING
+from typing import Mapping, List, Dict, Any, Optional, Union, Iterator, TYPE_CHECKING
 from .types import GenerateResponse, Message
 
 if TYPE_CHECKING:
@@ -164,15 +164,38 @@ class AbstractCoreInterface(ABC):
             if isinstance(mb, str) and mb.strip():
                 merged_prefs["music"] = mb.strip()
                 pref_sources["music"] = "music_backend"
+            elif mb is not None and not isinstance(mb, str):
+                # Ignoring it would let the default backend serve a host that named another.
+                raise ValueError(f"music_backend must be a backend id or short name (a string), got {type(mb).__name__} {mb!r}.")
 
-            # Per-instance explicit preferences — highest precedence.
-            if isinstance(explicit_prefs, dict):
-                for k, v in explicit_prefs.items():
-                    ks = str(k or "").strip()
-                    vs = str(v or "").strip()
-                    if ks and vs:
-                        merged_prefs[ks] = vs
-                        pref_sources[ks] = f"capabilities_preferred_backends[{ks!r}]"
+            # A configured music model with no stated backend selects the ONE
+            # registered backend that declares it (`select_backend_id`); a model
+            # no backend declares, or several do, is an error, never the
+            # highest-priority backend. A stated backend preference wins, and
+            # the backend itself then refuses a model it does not run.
+            try:
+                mm = self.config.get("music_model_id")
+            except Exception:
+                mm = None
+            preferred_models: Dict[str, str] = {}
+            if isinstance(mm, str) and mm.strip():
+                preferred_models["music"] = mm.strip()
+            elif mm is not None and not isinstance(mm, str):
+                raise ValueError(f"music_model_id must be a model id (a string), got {type(mm).__name__} {mm!r}.")
+
+            # Per-instance explicit preferences — highest precedence. Passed as written: the
+            # registry refuses an unknown capability key ("Music") and a non-string value by
+            # name; None or "" means "no preference" for that capability.
+            if explicit_prefs is not None and not isinstance(explicit_prefs, Mapping):
+                raise ValueError(
+                    "capabilities_preferred_backends must be a mapping {capability: backend}, "
+                    f"got {type(explicit_prefs).__name__}."
+                )
+            for k, v in dict(explicit_prefs or {}).items():
+                if v is None or (isinstance(v, str) and not v.strip()):
+                    continue
+                merged_prefs[k] = v
+                pref_sources[k] = f"capabilities_preferred_backends[{k!r}]"
 
             self._seed_host_voice_credentials()
 
@@ -182,8 +205,37 @@ class AbstractCoreInterface(ABC):
                 self,
                 preferred_backends=merged_prefs or None,
                 preferred_backend_sources=pref_sources or None,
+                preferred_models=preferred_models or None,
+                preferred_model_sources={"music": "music_model_id"} if preferred_models else None,
             )
+            self._canonicalize_music_preference()
         return self._capability_registry
+
+    def _canonicalize_music_preference(self) -> None:
+        """Hand the music plugin the registered id AbstractCore resolved the host's music
+        preference to (`minimax-music3` -> `abstractmusic:minimax-music3`), in the
+        registry and in this instance's own config keys (`music_backend`,
+        `capabilities_preferred_backends['music']`).
+
+        AbstractMusic <= 0.2.1 reads those keys itself and refuses any call routed to
+        another backend (a request's `provider`, a request's model) when the value is
+        not already a full registered id, with a message saying AbstractCore "fell back",
+        which is then false. A preference that selects nothing is left as written: the
+        registry refuses it by name.
+        """
+        registry = self._capability_registry
+        resolved = registry.preferred_backend_id("music") if registry is not None else None
+        if not resolved:
+            return
+        registry._preferred_backends["music"] = resolved
+        config = getattr(self, "config", None)
+        if not isinstance(config, dict):
+            return
+        if isinstance(config.get("music_backend"), str) and config["music_backend"].strip():
+            config["music_backend"] = resolved
+        prefs = config.get("capabilities_preferred_backends")
+        if isinstance(prefs, Mapping) and isinstance(prefs.get("music"), str) and prefs["music"].strip():
+            config["capabilities_preferred_backends"] = {**dict(prefs), "music": resolved}
 
     def _seed_host_voice_credentials(self) -> None:
         """Hand the OpenAI key saved in AbstractCore's config to the voice plugin.

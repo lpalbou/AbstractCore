@@ -33,6 +33,11 @@ class TextGenerationUnavailable(InvalidRequestError):
 class CapabilityHostProvider(BaseProvider):
     """Runs media-only outputs through the capability plugins; refuses text generation."""
 
+    # No text model: capability plugins are offered no host text service
+    # (`capabilities.host.host_offers_text_generation`), so a plugin that would plan
+    # with one (AbstractMusic's planner) uses its own deterministic path.
+    host_text_generation_available = False
+
     def __init__(self, model: str = CAPABILITY_HOST_MODEL, **config: Any) -> None:
         super().__init__(model=model, **config)
         self.provider = CAPABILITY_HOST_PROVIDER

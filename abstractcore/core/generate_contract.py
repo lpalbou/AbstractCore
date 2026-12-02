@@ -116,6 +116,12 @@ def _media_type(item: Any, *, fallback: Optional[str] = None) -> Optional[str]:
     return fallback
 
 
+#: Output modalities whose capability tells a stored route's backend/model apart from the
+#: request's (`apply_to_output_spec` marks the route-supplied fields under this key).
+ROUTE_LEVEL_MODALITIES = frozenset({"music", "scene3d"})
+ROUTE_SUPPLIED_KEY = "_route_supplied"
+
+
 @dataclass
 class GenerateRequest:
     """Normalized semantic request for ``generate(...)``."""
@@ -158,6 +164,7 @@ class ResolvedGenerateRouteEntry:
 
     def apply_to_output_spec(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         routed = dict(spec)
+        supplied: list[str] = []
         for key, value in (
             ("provider", self.provider),
             ("model", self.model),
@@ -165,6 +172,12 @@ class ResolvedGenerateRouteEntry:
         ):
             if key not in routed and isinstance(value, str) and value.strip():
                 routed[key] = value.strip()
+                supplied.append(key)
+        if supplied and str(routed.get("modality") or "").strip().lower() in ROUTE_LEVEL_MODALITIES:
+            # Which identity fields came from the stored route, not the request: the
+            # capability then applies them only to what the request and the host leave
+            # unnamed (`CapabilityRegistry.select_backend_id`). Never sent to a plugin.
+            routed[ROUTE_SUPPLIED_KEY] = supplied
         for key, value in self.options.items():
             if isinstance(key, str) and key.strip() and key not in routed and value is not None:
                 routed[key.strip()] = value

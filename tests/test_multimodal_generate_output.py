@@ -204,6 +204,11 @@ def _make_plugin_ep():
                 self.owner.plugin_calls.append(("t2m", prompt, lyrics, format, kwargs))
                 return b"music-bytes"
 
+            def provider_details(self, task=None):
+                # The model a request names selects the backend that declares it.
+                return [{"provider_id": "fake", "backend_id": self.backend_id,
+                         "metadata": {"models": ["ACE-Step/acestep-v15-xl-turbo-diffusers"]}}]
+
         class _Scene3d:
             backend_id = "fake-scene3d"
 
@@ -932,14 +937,17 @@ def test_output_music_backend_model_mismatch_fails_with_clear_error(monkeypatch)
 
 
 @pytest.mark.basic
-def test_output_music_rejects_legacy_backend_fields(fake_plugins):
+def test_output_music_backend_is_a_synonym_of_provider_and_music_backend_is_refused(monkeypatch):
+    """`backend` selects like `provider` on every music path (library, facade, server);
+    `music_backend` is the host's configuration key and stays refused as a request field."""
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_multi_music_plugin_ep()]))
     llm = _FakeProvider()
 
-    with pytest.raises(ValueError, match="provider.*backend selector"):
-        llm.generate(
-            text="ambient pads",
-            output={"modality": "music", "backend": "stable-audio", "format": "wav"},
-        )
+    resp = llm.generate(text="ambient pads", output={"modality": "music", "backend": "stable-audio", "format": "wav"})
+    assert resp.outputs["music"][0].backend_id == "abstractmusic:stable-audio"
+
+    with pytest.raises(ValueError, match="music_backend"):
+        llm.generate(text="ambient pads", output={"modality": "music", "music_backend": "stable-audio"})
 
 
 @pytest.mark.basic

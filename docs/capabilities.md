@@ -49,8 +49,42 @@ one registered id ends with it; abstract3d's aliases (`trellis2`, `step1x`,
 `hunyuan3d`) select their target when it is registered. Anything else raises
 `CapabilityUnavailableError` listing the registered backends (the server answers 400,
 or 501 for a backend the plugin provides that this install does not register), and
-`llm.capabilities.status()` reports it as `selection_error`. With no preference, the
-highest-priority registered backend serves.
+`llm.capabilities.status()` reports it as `selection_error`. For music, `backend` is a
+synonym of `provider` everywhere (`llm.music.generate(...)`, `output={"modality": "music",
+...}`, the `/v1/audio/music` body; two that name different backends are refused), and
+`music_backend` is refused as a request field (it is the host's configuration key).
+
+What a music request names wins over what the host stores. Order: the request's
+`provider` / `backend`; else the request's `model`, which selects the one registered
+backend that declares it whatever the host's preference (the preference only picks
+among several declaring backends, or receives a checkpoint no backend declares); else
+the host's backend preference (`music_backend`, a stored `output.music` route); else
+the host's `music_model_id`, which selects its declaring backend
+(`create_llm(..., music_model_id="AbstractFramework/minimax-music3-8bit")` selects
+`abstractmusic:minimax-music3`); else the highest-priority registered backend. What a
+backend declares is read from its plugin's discovery records (`provider_details`, else
+`list_models`), which list models whose weights are not downloaded yet, so such a model
+reaches its own backend and fails there with that backend's missing-weights error. A
+model no registered backend declares (with no preference to receive it), or that
+several declare, raises `CapabilityUnavailableError` naming the model and the declared
+models or the candidates. A request that names a backend and a model another backend
+declares is refused. `llm.capabilities.declared_models("music")` returns the
+declarations and `llm.capabilities.select_backend_id("music", backend=..., model=...)`
+the backend a call would use.
+
+What ran reaches the caller. A music result reports the backend that ran (never the
+default one) and keeps the backend's own report of the run in `GeneratedItem.metadata`
+(AbstractMusic: `model_id`, `model_id_source`, `backend`, `runtime`, `settings_sources`),
+whether it returned bytes or stored an artifact itself. `/v1/audio/music` still answers
+the audio bytes, with the headers `X-AbstractCore-Music-Backend`,
+`X-AbstractCore-Music-Model` and `X-AbstractCore-Music-Metadata` (the backend's report
+as compact ASCII JSON, left out above 8 KiB). With no `format` named, none is sent: the
+backend's own default applies (ElevenLabs Music writes MP3 only) and the reported MIME
+type is the result's. Music discovery (`available_providers`, `list_models`,
+`provider_details`) lists every registered music backend, a second plugin's included.
+The media-only capability host (`create_capability_host`) offers plugins no host text
+service, so AbstractMusic plans with its own deterministic planner there instead of
+failing on a text model the host does not have.
 
 `abstractvoice` 0.11.0+ can install its base AbstractCore plugin path on
 Python 3.9 without OmniVoice, torch, or torchaudio. Python 3.10+ is

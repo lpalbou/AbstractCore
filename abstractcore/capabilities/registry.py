@@ -6,7 +6,14 @@ import inspect
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, TypeVar
 
-from .backend_selectors import BackendSelectorError, normalize_backend_selector, resolve_backend_selector
+from .backend_selectors import (
+    BackendSelectorError,
+    ModelSelectorError,
+    backends_declaring_model,
+    normalize_backend_selector,
+    resolve_backend_selector,
+    resolve_model_backend,
+)
 from .errors import CapabilityUnavailableError
 from .host import DefaultCapabilityHostContext
 from .types import (
@@ -58,16 +65,125 @@ class _BackendRegistration:
     factory: Callable[[Any], Any]
 
 
+class _DeclarationOwner:
+    """The owner a backend is built with to read what it DECLARES (`declared_models`).
+
+    No host configuration: the answer is the plugin's own catalog, never the
+    host's configured checkpoint (AbstractMusic lists a configured
+    `music_model_id` under its generic Diffusers backend too, which would make
+    every configured model look declared by two backends). Such an instance is
+    never cached and never runs anything.
+    """
+
+    def __init__(self) -> None:
+        self.config: Dict[str, Any] = {}
+
+
+def _declaration_entry() -> Dict[str, Any]:
+    return {
+        "models": [],
+        "cached_models": None,
+        "remote": None,
+        "usable": None,
+        "status": None,
+        "reason": None,
+        "error": None,
+        "declared_by": None,
+    }
+
+
+def _declaration_records(backend: Any, backend_id: str) -> List[Tuple[str, Dict[str, Any]]]:
+    """`[(backend_id, entry)]` from one backend's discovery answer.
+
+    `provider_details()` first: it lists every model a provider knows, cached
+    or not (`metadata.models`), with the plugin's own judgement of which are
+    usable here (`metadata.cached_models`). `list_models()` (usable models
+    only) when a backend has no `provider_details`. A record without a
+    `backend_id` is the answering backend's.
+    """
+
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    method = getattr(backend, "provider_details", None)
+    if callable(method):
+        for item in _list_from_payload(_call_capability_discovery_method(method)):
+            if not isinstance(item, Mapping):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+            entry = _declaration_entry()
+            entry["models"] = _str_list(meta.get("models")) + _str_list(item.get("models"))
+            cached = meta.get("cached_models")
+            entry["cached_models"] = _str_list(cached) if isinstance(cached, (list, tuple, set)) else None
+            entry["remote"] = item.get("remote") if isinstance(item.get("remote"), bool) else None
+            entry["usable"] = item.get("usable") if isinstance(item.get("usable"), bool) else None
+            entry["status"] = item.get("status") if isinstance(item.get("status"), str) else None
+            reason = meta.get("reason") or meta.get("detail")
+            entry["reason"] = reason if isinstance(reason, str) and reason.strip() else None
+            out.append((str(item.get("backend_id") or backend_id).strip(), entry))
+        return out
+    method = getattr(backend, "list_models", None) or getattr(backend, "list_provider_models", None)
+    if callable(method):
+        for item in _list_from_payload(_call_capability_discovery_method(method)):
+            if isinstance(item, str):
+                item = {"model_id": item}
+            if not isinstance(item, Mapping):
+                continue
+            model_id = str(item.get("model_id") or item.get("model") or item.get("id") or "").strip()
+            if not model_id:
+                continue
+            entry = _declaration_entry()
+            entry["models"] = [model_id]
+            entry["remote"] = item.get("remote") if isinstance(item.get("remote"), bool) else None
+            out.append((str(item.get("backend_id") or backend_id).strip(), entry))
+    return out
+
+
+#: The capability families a preference may name before any plugin is loaded.
+CAPABILITY_FAMILIES = ("voice", "audio", "vision", "music", "scene3d", "camera")
+
+
+def _checked_preferences(value: Any, argument: str) -> Dict[str, str]:
+    """`{capability: selector}` from a constructor argument, refused by name when malformed.
+
+    None (or an empty mapping) is "no preferences"; a value of None or "" is "no
+    preference for that capability" (as in 2.41.0). A capability key that is not one of
+    `CAPABILITY_FAMILIES` (written exactly, e.g. "music", not "Music") and a value that
+    is not a string are errors: ignoring them would let the default backend serve a host
+    that named another.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{argument} must be a mapping {{capability: backend}}, got {type(value).__name__}.")
+    out: Dict[str, str] = {}
+    for key, selector in value.items():
+        if key not in CAPABILITY_FAMILIES:
+            raise ValueError(
+                f"{argument} names an unknown capability {key!r}; capabilities: {', '.join(CAPABILITY_FAMILIES)}."
+            )
+        if selector is None or (isinstance(selector, str) and not selector.strip()):
+            continue
+        if not isinstance(selector, str):
+            raise ValueError(
+                f"{argument}[{key!r}] must be a backend id or short name (a string), got {type(selector).__name__} {selector!r}."
+            )
+        out[key] = selector.strip()
+    return out
+
+
 class CapabilityRegistry:
     """Host/session-scoped capability registry.
 
     Plugins register capability backends via `register_*_backend(...)`.
-    The registry resolves a default backend per capability deterministically:
-    - a stated preference (config) selects the registered backend it names
-      (full id, or a short name such as `minimax-music3`; see
-      `backend_selectors`), and a preference that names no registered backend
-      is an error (`CapabilityUnavailableError`), never another backend;
-    - with no preference, the highest priority wins (tie-breaker: backend_id).
+    The registry resolves the backend of a call deterministically
+    (`select_backend_id`):
+    - a backend named by the call, then a stated preference (config), selects
+      the registered backend it names (full id, or a short name such as
+      `minimax-music3`; see `backend_selectors`); one that names no registered
+      backend is an error (`CapabilityUnavailableError`), never another backend;
+    - with no backend named, a model named by the call, then a preferred model
+      (config, e.g. `music_model_id`), selects the ONE registered backend that
+      declares it (`declared_models`); none or several is an error;
+    - with neither, the highest priority wins (tie-breaker: backend_id).
     """
 
     def __init__(
@@ -76,11 +192,11 @@ class CapabilityRegistry:
         *,
         preferred_backends: Optional[Dict[str, str]] = None,
         preferred_backend_sources: Optional[Dict[str, str]] = None,
+        preferred_models: Optional[Dict[str, str]] = None,
+        preferred_model_sources: Optional[Dict[str, str]] = None,
     ) -> None:
         self._owner = owner
-        self._preferred_backends: Dict[str, str] = {}
-        if isinstance(preferred_backends, dict):
-            self._preferred_backends = {str(k): str(v) for k, v in preferred_backends.items() if str(k) and str(v)}
+        self._preferred_backends: Dict[str, str] = _checked_preferences(preferred_backends, "preferred_backends")
         # capability -> where its preference came from ("music_backend", "the AbstractCore config ..."),
         # named in the error when the preference selects no registered backend.
         self._preference_sources: Dict[str, str] = {}
@@ -88,6 +204,16 @@ class CapabilityRegistry:
             self._preference_sources = {
                 str(k): str(v) for k, v in preferred_backend_sources.items() if str(k) and str(v)
             }
+        # capability -> model id that selects its backend when no backend is stated.
+        self._preferred_models: Dict[str, str] = _checked_preferences(preferred_models, "preferred_models")
+        self._preferred_model_sources: Dict[str, str] = {}
+        if isinstance(preferred_model_sources, dict):
+            self._preferred_model_sources = {
+                str(k): str(v) for k, v in preferred_model_sources.items() if str(k) and str(v)
+            }
+        # capability -> declared_models() answer (declarations do not change during a process).
+        self._declarations: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._declarations_lock = threading.Lock()
 
         self._plugins_loaded = False
         # Serializes the one-time entry-point load (adversary P1-1, seat:
@@ -150,15 +276,45 @@ class CapabilityRegistry:
         back to another backend. `source` names where the preference came from
         in that error.
         """
-        cap = str(capability or "").strip()
-        bid = str(backend_id or "").strip()
-        if not cap or not bid:
+        cap = capability.strip() if isinstance(capability, str) else ""
+        if cap not in CAPABILITY_FAMILIES and cap not in self._registrations:
+            raise ValueError(
+                f"set_preferred_backend names an unknown capability {capability!r}; capabilities: "
+                f"{', '.join(sorted(set(CAPABILITY_FAMILIES) | set(self._registrations)))}."
+            )
+        if backend_id is None or (isinstance(backend_id, str) and not backend_id.strip()):
+            # No preference: the capability goes back to the highest-priority backend.
+            self._preferred_backends.pop(cap, None)
+            self._preference_sources.pop(cap, None)
             return
+        if not isinstance(backend_id, str):
+            raise ValueError(
+                f"set_preferred_backend({cap!r}, ...) needs a backend id or short name (a string), got "
+                f"{type(backend_id).__name__} {backend_id!r}."
+            )
+        bid = backend_id.strip()
         self._preferred_backends[cap] = bid
         if isinstance(source, str) and source.strip():
             self._preference_sources[cap] = source.strip()
         else:
             self._preference_sources.pop(cap, None)
+
+    def set_preferred_model(self, capability: str, model_id: str, *, source: Optional[str] = None) -> None:
+        """Select `capability`'s backend by `model_id` when no backend is stated.
+
+        Resolved when the capability is next used: the ONE registered backend
+        that declares the model, else an error naming the model (and `source`).
+        A stated backend preference wins over it.
+        """
+        cap = str(capability or "").strip()
+        mid = str(model_id or "").strip()
+        if not cap or not mid:
+            return
+        self._preferred_models[cap] = mid
+        if isinstance(source, str) and source.strip():
+            self._preferred_model_sources[cap] = source.strip()
+        else:
+            self._preferred_model_sources.pop(cap, None)
 
     def _ensure_plugins_loaded(self) -> None:
         # Fast path without the lock (bool read; after the first load every
@@ -738,55 +894,313 @@ class CapabilityRegistry:
                 },
             ) from e
 
-    def _select_backend_id(self, capability: str) -> str:
-        regs = self._registrations.get(capability) or {}
-        if not regs:
+    def declared_models(self, capability: str, *, refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+        """What each registered backend of `capability` declares it runs.
+
+        `{backend_id: {"models": [...], "cached_models": [...] | None,
+        "remote": bool | None, "usable": bool | None, "status": str | None,
+        "reason": str | None, "error": str | None, "declared_by": backend_id}}`,
+        one entry per registered backend (`declared_by`: the backend whose
+        discovery answer carried it). `models` covers models whose weights are NOT on this machine
+        (an uncached model still reaches its own backend, which then says its
+        weights are missing); `cached_models` is the plugin's own judgement of
+        which are usable here (None when it gives none); `error` is set when the
+        backend's declarations could not be read.
+
+        Read from the plugin's discovery records (`provider_details`, else
+        `list_models`) of backends built with a configuration-free owner
+        (`_DeclarationOwner`): a backend whose id already appeared in an earlier
+        answer is not asked again (AbstractMusic answers for all its backends
+        at once). No backend is cached or run; AbstractMusic's discovery imports
+        no model runtime, and opens a connection only to probe a remote music
+        service whose credential is set in the process environment.
+        Cached per registry when every backend answered; `refresh=True` reads
+        again (for `cached_models`, which change as weights are downloaded).
+        """
+        self._ensure_plugins_loaded()
+        cap = str(capability or "").strip()
+        if not refresh:
+            with self._declarations_lock:
+                cached = self._declarations.get(cap)
+            if cached is not None:
+                return {bid: dict(entry, models=list(entry["models"])) for bid, entry in cached.items()}
+        regs = self._registrations.get(cap) or {}
+        order = sorted(regs, key=lambda bid: (-int(regs[bid].info.priority), bid))
+        out: Dict[str, Dict[str, Any]] = {}
+        for bid in order:
+            if bid in out:
+                continue  # an earlier answer already declared this backend's models
+            out[bid] = _declaration_entry()
+            out[bid]["declared_by"] = bid
+            try:
+                records = _declaration_records(regs[bid].factory(_DeclarationOwner()), bid)
+            except Exception as e:
+                out[bid]["error"] = f"{type(e).__name__}: {e}"
+                continue
+            for record_bid, entry in records:
+                if record_bid not in regs:
+                    continue  # never a declaration for a backend this registry cannot run
+                if record_bid not in out:
+                    out[record_bid] = _declaration_entry()
+                    out[record_bid]["declared_by"] = bid
+                target = out[record_bid]
+                target["models"] = list(dict.fromkeys([*target["models"], *entry["models"]]))
+                for key in ("cached_models", "remote", "usable", "status", "reason"):
+                    if entry.get(key) is not None:
+                        target[key] = entry[key]
+        if not any(entry.get("error") for entry in out.values()):
+            with self._declarations_lock:
+                self._declarations[cap] = {bid: dict(entry, models=list(entry["models"])) for bid, entry in out.items()}
+        return out
+
+    def resolve_backend_for_model(self, capability: str, model: Any, *, source: Optional[str] = None) -> str:
+        """The ONE registered backend of `capability` that declares `model` (`declared_models`).
+
+        None or several: `CapabilityUnavailableError` naming the model, where it
+        came from (`source`), and the declared models or the candidate backends.
+        Never another backend.
+        """
+        self._ensure_plugins_loaded()
+        cap = str(capability or "").strip()
+        if not (self._registrations.get(cap) or {}):
+            raise CapabilityUnavailableError(
+                capability=cap or "unknown",
+                reason="No backends registered",
+                install_hint=self._default_install_hint(cap),
+                details={"model": str(model)},
+            )
+        declarations = self.declared_models(cap)
+        try:
+            return resolve_model_backend(
+                cap,
+                model,
+                {bid: entry["models"] for bid, entry in declarations.items()},
+                problems={bid: entry["error"] for bid, entry in declarations.items() if entry.get("error")},
+            )
+        except ModelSelectorError as e:
+            where = f" (set by {source})" if source else ""
+            raise CapabilityUnavailableError(
+                capability=cap,
+                reason=f"The {cap} model {str(model)!r}{where} selects no single registered backend. {e}",
+                details={
+                    "model": str(model),
+                    "model_source": source,
+                    "candidates": list(e.candidates),
+                    "declared_models": dict(e.declared),
+                    "registered_backends": sorted(self._registrations.get(cap) or {}),
+                },
+            ) from e
+
+    def _refuse_model_declared_elsewhere(self, capability: str, backend_id: str, model: Any, *, named_by: str) -> None:
+        """A request's `model` sent to a NAMED backend: refused when the model is declared by
+        other registered backends and not by this one (the rule the plugins apply
+        themselves, enforced here too so that no host setting can make a backend run
+        another backend's model). A model no backend declares, or a backend whose
+        declarations could not be read, is the backend's to accept or refuse."""
+        if not (isinstance(model, str) and model.strip()):
+            return
+        declarations = self.declared_models(capability)
+        if (declarations.get(backend_id) or {}).get("error"):
+            return
+        declaring = backends_declaring_model(model, {bid: entry["models"] for bid, entry in declarations.items()})
+        if not declaring or backend_id in declaring:
+            return
+        own = (declarations.get(backend_id) or {}).get("models") or []
+        raise CapabilityUnavailableError(
+            capability=capability,
+            reason=(
+                f"The {capability} backend {backend_id!r} named by {named_by} does not run model {model.strip()!r}, "
+                f"which is declared by {', '.join(declaring)}; no other backend is used in its place. Name that "
+                f"backend, or a model {backend_id} declares"
+                + (f" ({', '.join(own)})." if own else ".")
+            ),
+            details={"backend_id": backend_id, "model": model.strip(), "declared_by": declaring},
+        )
+
+    def preferred_backend_id(self, capability: str) -> Optional[str]:
+        """The registered backend id the host's stated preference for `capability`
+        selects, or None (no preference, or one that selects nothing: acting calls then
+        refuse it by name, `selection_problem` reports it)."""
+        self._ensure_plugins_loaded()
+        cap = str(capability or "").strip()
+        return self._quiet_resolve(cap, self._preferred_backends.get(cap))
+
+    def _quiet_resolve(self, capability: str, selector: Any) -> Optional[str]:
+        """The registered id `selector` names, or None (no error): for tie-breaking only."""
+        if not (isinstance(selector, str) and selector.strip()):
+            return None
+        try:
+            return resolve_backend_selector(
+                capability, selector, list(self._registrations.get(capability) or {}), aliases=self._selector_aliases(capability)
+            )
+        except BackendSelectorError:
+            return None
+
+    def _resolve_route_backend(self, capability: str, route_backend: str) -> str:
+        """The registered backend a stored route names, or `CapabilityUnavailableError`
+        (only called when the route is the level that decides)."""
+        try:
+            return resolve_backend_selector(
+                capability, route_backend, list(self._registrations.get(capability) or {}), aliases=self._selector_aliases(capability)
+            )
+        except BackendSelectorError as e:
             raise CapabilityUnavailableError(
                 capability=capability,
-                reason="No backends registered",
-                install_hint=self._default_install_hint(capability),
+                reason=(
+                    f"The configured output route for {capability} names backend {route_backend!r}, which selects no "
+                    f"registered backend, and no other backend is used in its place. {e} Fix the route "
+                    f"(abstractcore config) or name the backend in the request."
+                ),
+                details={
+                    "route_backend": route_backend,
+                    "registered_backends": list(e.registered),
+                    "candidates": list(e.candidates),
+                },
+            ) from e
+
+    def _backend_for_request_model(self, capability: str, model: str, *, route_backend: Optional[str]) -> str:
+        """`select_backend_id` step 2: the backend a request's model selects."""
+        declarations = self.declared_models(capability)
+        declaring = backends_declaring_model(model, {bid: entry["models"] for bid, entry in declarations.items()})
+        if len(declaring) == 1:
+            return declaring[0]
+        preferred = self._preferred_backends.get(capability)
+        if declaring:
+            # Several declare it: the host's preference, then the stored route, picks among them.
+            for tie_breaker in (preferred, route_backend):
+                bid = self._quiet_resolve(capability, tie_breaker)
+                if bid in declaring:
+                    return bid
+            return self.resolve_backend_for_model(capability, model, source="the request")
+        # A checkpoint no backend declares: the host's preferred backend receives it, else the
+        # stored route's (strictly resolved; the backend accepts or refuses the checkpoint).
+        if isinstance(preferred, str) and preferred.strip():
+            return self._resolve_preference(capability)
+        if isinstance(route_backend, str) and route_backend.strip():
+            return self._resolve_route_backend(capability, route_backend)
+        return self.resolve_backend_for_model(capability, model, source="the request")
+
+    def _resolve_preference(self, capability: str) -> str:
+        """The registered backend the stated preference names, or `CapabilityUnavailableError`."""
+        preferred = self._preferred_backends.get(capability) or ""
+        source = self._preference_sources.get(capability) or "the registry's preferred backends"
+        try:
+            return resolve_backend_selector(
+                capability, preferred, list(self._registrations.get(capability) or {}), aliases=self._selector_aliases(capability)
             )
+        except BackendSelectorError as e:
+            raise CapabilityUnavailableError(
+                capability=capability,
+                reason=(
+                    f"The preferred {capability} backend {preferred!r} (set by {source}) does not select a "
+                    f"registered backend, and no other backend is used in its place. {e}"
+                ),
+                install_hint=self._selector_install_hint(capability, preferred),
+                details={
+                    "preferred_backend": preferred,
+                    "preference_source": source,
+                    "registered_backends": list(e.registered),
+                    "candidates": list(e.candidates),
+                },
+            ) from e
+
+    def select_backend_id(
+        self,
+        capability: str,
+        *,
+        backend: Any = None,
+        model: Any = None,
+        route_backend: Any = None,
+        route_model: Any = None,
+    ) -> str:
+        """The backend id that serves a call of `capability`. Never a fallback.
+
+        What the REQUEST names beats what the HOST was constructed with, which beats a
+        stored/configured route (`route_backend` / `route_model`: an `output.<modality>`
+        route the call inherited) or the default. A lower level never overrides a higher
+        one; a name at the level that decides and selects nothing is refused.
+
+        1. `backend` (the request names one: full id or short name) -> that registered
+           backend; a `model` sent with it that other registered backends declare and this
+           one does not is refused (a checkpoint no backend declares is the backend's);
+        2. `model` (the request names one) -> the ONE backend that declares it; several ->
+           the host's preference among them, else the route's, else an error; none -> the
+           host's preferred backend, else the route's, else an error;
+        3. the host's preference (`music_backend=`, `preferred_backends`,
+           `set_preferred_backend`) -> the backend it names, else an error;
+        4. the host's preferred model (`music_model_id`) -> the ONE backend declaring it;
+        5. `route_backend` -> the backend it names, else an error;
+        6. `route_model` -> the ONE backend declaring it, else an error;
+        7. the highest priority (tie-breaker: backend_id).
+
+        A selector that is not a string (a list, a number) or is blank is refused by type.
+        """
+        self._ensure_plugins_loaded()
+        cap = str(capability or "").strip()
+        regs = self._registrations.get(cap) or {}
+        if not regs:
+            raise CapabilityUnavailableError(
+                capability=cap,
+                reason="No backends registered",
+                install_hint=self._default_install_hint(cap),
+            )
+        for name, value in (("backend", backend), ("model", model), ("route_backend", route_backend), ("route_model", route_model)):
+            if value is not None and not (isinstance(value, str) and value.strip()):
+                raise CapabilityUnavailableError(
+                    capability=cap,
+                    reason=f"The {cap} {name} selector must be a non-blank string; got {type(value).__name__} {value!r}.",
+                    details={name: repr(value)},
+                )
+        if backend is not None:
+            bid = self.resolve_backend_id(cap, backend)
+            self._refuse_model_declared_elsewhere(cap, bid, model, named_by=f"the request ({backend.strip()!r})")
+            return bid
+        if model is not None:
+            return self._backend_for_request_model(cap, model.strip(), route_backend=route_backend)
 
         # A STATED preference selects the backend it names or fails: it never
-        # falls back to the highest-priority backend (owner rule 2026-12-02: "if
-        # i ask to generate a music with minimax, i want it to be generate by it
-        # or fail"). Up to 2.41.0 a preference that named no registered backend
-        # (a short name such as `minimax-music3`, a typo, an uninstalled plugin)
-        # was ignored and the highest-priority backend -- possibly a remote
-        # service -- served instead, with no error.
-        preferred = self._preferred_backends.get(capability)
+        # falls back (owner rule 2026-12-02: "if i ask to generate a music with
+        # minimax, i want it to be generate by it or fail"), and a stored route
+        # never overrides it.
+        preferred = self._preferred_backends.get(cap)
         if isinstance(preferred, str) and preferred.strip():
-            try:
-                return resolve_backend_selector(
-                    capability, preferred, list(regs.keys()), aliases=self._selector_aliases(capability)
-                )
-            except BackendSelectorError as e:
-                source = self._preference_sources.get(capability) or "the registry's preferred backends"
-                raise CapabilityUnavailableError(
-                    capability=capability,
-                    reason=(
-                        f"The preferred {capability} backend {preferred!r} (set by {source}) does not select a "
-                        f"registered backend, and no other backend is used in its place. {e}"
-                    ),
-                    install_hint=self._selector_install_hint(capability, preferred),
-                    details={
-                        "preferred_backend": preferred,
-                        "preference_source": source,
-                        "registered_backends": list(e.registered),
-                        "candidates": list(e.candidates),
-                    },
-                ) from e
+            return self._resolve_preference(cap)
+
+        preferred_model = self._preferred_models.get(cap)
+        if isinstance(preferred_model, str) and preferred_model.strip():
+            return self.resolve_backend_for_model(
+                cap,
+                preferred_model,
+                source=self._preferred_model_sources.get(cap) or "the registry's preferred models",
+            )
+
+        if route_backend is not None:
+            return self._resolve_route_backend(cap, route_backend)
+        if route_model is not None:
+            return self.resolve_backend_for_model(cap, route_model.strip(), source="the configured output route")
 
         # Deterministic default: highest priority, tie-break on backend_id.
-        sorted_ids = sorted(regs.keys())
-        best_id = sorted_ids[0]
-        best_prio = int(regs[best_id].info.priority)
-        for bid in sorted_ids[1:]:
-            prio = int(regs[bid].info.priority)
-            if prio > best_prio:
-                best_id = bid
-                best_prio = prio
-        return best_id
+        return min(regs, key=lambda bid: (-int(regs[bid].info.priority), bid))
+
+    def selection_problem(self, capability: str) -> Optional[Dict[str, Any]]:
+        """Why `capability` has no selected backend (an unresolved host preference or
+        preferred model), as data for discovery payloads; None when one is selected or
+        nothing is registered. Discovery keeps answering with what is registered; only
+        acting calls refuse."""
+        self._ensure_plugins_loaded()
+        cap = str(capability or "").strip()
+        if not (self._registrations.get(cap) or {}):
+            return None
+        try:
+            self.select_backend_id(cap)
+        except CapabilityUnavailableError as e:
+            details = dict(getattr(e, "details", None) or {})
+            return {"capability": cap, "message": str(e), **details}
+        return None
+
+    def _select_backend_id(self, capability: str) -> str:
+        """The backend a call that names neither backend nor model gets (`select_backend_id`)."""
+        return self.select_backend_id(capability)
 
     def _get_instance(self, capability: str) -> Any:
         self._ensure_plugins_loaded()
@@ -895,21 +1309,68 @@ class CapabilityRegistry:
     def list_capabilities(self) -> Dict[str, Any]:
         return dict(self.status().get("capabilities") or {})
 
+    # Capabilities whose discovery answers for EVERY registered backend (a second plugin's
+    # providers and models are listed too), not only for the selected one.
+    _DISCOVERY_ACROSS_BACKENDS = frozenset({"music"})
+
+    def _discovery_backends(self, capability: str) -> List[Any]:
+        """The backend instances whose discovery answers make up `capability`'s listing.
+
+        The selected backend first (it raises as before when the selection fails).
+        For a capability in `_DISCOVERY_ACROSS_BACKENDS`, then one backend for every
+        group of registered backends it does not already answer for: a group is the
+        backends whose declarations one discovery answer carried (`declared_models`,
+        `declared_by`; AbstractMusic answers for all its backends at once), so each
+        plugin is asked once. Nothing is built that discovery would not build anyway.
+        """
+        cap = str(capability or "").strip()
+        regs = self._registrations.get(cap) or {}
+        try:
+            first_id = self.select_backend_id(cap)
+        except CapabilityUnavailableError:
+            if not regs:
+                raise
+            # An unresolved preference stops acting calls, not discovery: list what is
+            # registered (highest priority first) and let `selection_problem` report it.
+            first_id = min(regs, key=lambda bid: (-int(regs[bid].info.priority), bid))
+        instances = [self._get_instance_for_backend_id(cap, first_id)]
+        if cap not in self._DISCOVERY_ACROSS_BACKENDS:
+            return instances
+        declarations = self.declared_models(cap)
+        group_of = {bid: (declarations.get(bid) or {}).get("declared_by") or bid for bid in regs}
+        covered = {group_of.get(first_id, first_id)}
+        for bid in sorted(regs, key=lambda b: (-int(regs[b].info.priority), b)):
+            group = group_of.get(bid, bid)
+            if group in covered:
+                continue
+            covered.add(group)
+            instances.append(self._get_instance_for_backend_id(cap, group if group in regs else bid))
+        return instances
+
     def available_providers(self, capability: str, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
         cap = str(capability or "").strip()
-        backend = self._get_instance(cap)
-        method = getattr(backend, "available_providers", None)
-        if not callable(method):
-            method = getattr(backend, "list_available_providers", None)
-        if not callable(method):
-            raise CapabilityUnavailableError(
-                capability=cap,
-                reason=f"The selected {cap} capability backend does not expose available_providers(task=...).",
-                install_hint=self._default_install_hint(cap),
-                details={"backend_id": getattr(backend, "backend_id", None)},
-            )
-        raw = _call_capability_discovery_method(method, task=task, kind=task)
-        return [item.to_dict() for item in _normalize_provider_records(raw, capability=cap, task=task, backend_id=getattr(backend, "backend_id", None))]
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for index, backend in enumerate(self._discovery_backends(cap)):
+            method = getattr(backend, "available_providers", None)
+            if not callable(method):
+                method = getattr(backend, "list_available_providers", None)
+            if not callable(method):
+                if index:
+                    continue  # optional by duck typing for every backend but the selected one
+                raise CapabilityUnavailableError(
+                    capability=cap,
+                    reason=f"The selected {cap} capability backend does not expose available_providers(task=...).",
+                    install_hint=self._default_install_hint(cap),
+                    details={"backend_id": getattr(backend, "backend_id", None)},
+                )
+            raw = _call_capability_discovery_method(method, task=task, kind=task)
+            for item in _normalize_provider_records(raw, capability=cap, task=task, backend_id=getattr(backend, "backend_id", None)):
+                key = (item.backend_id, item.provider_id)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(item.to_dict())
+        return out
 
     def list_models(
         self,
@@ -920,33 +1381,39 @@ class CapabilityRegistry:
         provider_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         cap = str(capability or "").strip()
-        backend = self._get_instance(cap)
-        method = getattr(backend, "list_models", None)
-        if not callable(method):
-            method = getattr(backend, "list_provider_models", None)
-        if not callable(method):
-            raise CapabilityUnavailableError(
-                capability=cap,
-                reason=f"The selected {cap} capability backend does not expose list_models(task=..., provider=...).",
-                install_hint=self._default_install_hint(cap),
-                details={"backend_id": getattr(backend, "backend_id", None)},
-            )
         provider_s = provider_id or provider
-        raw = _call_capability_discovery_method(method, task=task, kind=task, provider=provider_s, provider_id=provider_s)
-        return [
-            item.to_dict()
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for index, backend in enumerate(self._discovery_backends(cap)):
+            method = getattr(backend, "list_models", None)
+            if not callable(method):
+                method = getattr(backend, "list_provider_models", None)
+            if not callable(method):
+                if index:
+                    continue  # optional by duck typing for every backend but the selected one
+                raise CapabilityUnavailableError(
+                    capability=cap,
+                    reason=f"The selected {cap} capability backend does not expose list_models(task=..., provider=...).",
+                    install_hint=self._default_install_hint(cap),
+                    details={"backend_id": getattr(backend, "backend_id", None)},
+                )
+            raw = _call_capability_discovery_method(method, task=task, kind=task, provider=provider_s, provider_id=provider_s)
             for item in _normalize_model_records(
                 raw,
                 capability=cap,
                 task=task,
                 provider_id=provider_s,
                 backend_id=getattr(backend, "backend_id", None),
-            )
-        ]
+            ):
+                key = (item.backend_id, item.model_id)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(item.to_dict())
+        return out
 
     def list_operations(self, capability: str, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
         cap = str(capability or "").strip()
-        backend = self._get_instance(cap)
+        backend = self._discovery_backends(cap)[0]
         method = getattr(backend, "list_operations", None)
         if not callable(method):
             method = getattr(backend, "get_capabilities", None)
@@ -1967,8 +2434,17 @@ class _MusicFacade:
         `metadata.cached_models`); core passes its records through untouched
         rather than normalizing fields away.
         """
-        backend = self._registry.get_music()
-        return self._provider_details_from_backend(backend, task=task)
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for index, backend in enumerate(self._registry._discovery_backends("music")):
+            if index and not callable(getattr(backend, "provider_details", None)):
+                continue  # optional by duck typing for every backend but the selected one
+            for record in self._provider_details_from_backend(backend, task=task):
+                key = (record.get("backend_id") or getattr(backend, "backend_id", None), record.get("provider_id"))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(record)
+        return out
 
     def _provider_details_from_backend(self, backend: Any, *, task: Optional[str]) -> List[Dict[str, Any]]:
         method = getattr(backend, "provider_details", None)
@@ -2012,13 +2488,98 @@ class _MusicFacade:
         # providers" are different facts. One backend fetch serves both the
         # presence check and the call, so a concurrent preferred-backend switch
         # cannot turn this optional key into a raise.
-        backend = self._registry.get_music()
+        backend = self._registry._discovery_backends("music")[0]
         if callable(getattr(backend, "provider_details", None)):
-            out["provider_details"] = self._provider_details_from_backend(backend, task=task)
+            out["provider_details"] = self.provider_details(task=task)
+        problem = self._registry.selection_problem("music")
+        if problem:
+            out["selection_error"] = problem
         return out
 
+    def _route(self, kwargs: Mapping[str, Any]) -> Tuple[Any, str, Optional[str], Dict[str, Any]]:
+        """`(backend, backend_id, named_backend_id, call_kwargs)` for one music call.
+
+        Order (`CapabilityRegistry.select_backend_id`): the call's `provider` /
+        `backend` (synonyms: a registered id or short name; two that disagree are
+        refused); else the call's `model` (`model` / `model_id` / `music_model_id`),
+        which selects the backend that declares it; else the host's preference; else
+        the host's `music_model_id`; else the stored route the call inherited
+        (`_route_provider` / `_route_model`, set by `generate(output=...)`); else the
+        highest priority. A selector that is not a non-blank string is refused.
+        """
+        raw_music_backend = kwargs.get("music_backend")
+        if raw_music_backend not in (None, ""):
+            raise CapabilityUnavailableError(
+                capability="music",
+                reason=(
+                    "`music_backend` is the host's configuration key, not a request selector: name the "
+                    "request's backend with `provider` (or its synonym `backend`)."
+                ),
+                details={"music_backend": raw_music_backend},
+            )
+        named: Dict[str, str] = {}
+        for key in ("provider", "backend"):
+            value = kwargs.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise CapabilityUnavailableError(
+                    capability="music",
+                    reason=f"Music `{key}` must be a backend id or short name (a non-blank string); got {type(value).__name__} {value!r}.",
+                    details={key: repr(value)},
+                )
+            named[key] = self._registry.resolve_backend_id("music", value)
+        if len(set(named.values())) > 1:
+            raise CapabilityUnavailableError(
+                capability="music",
+                reason=(
+                    "The request names two music backends: "
+                    + " and ".join(f"{key}={kwargs.get(key)!r} ({bid})" for key, bid in named.items())
+                    + ". Name one."
+                ),
+                details={"provider": kwargs.get("provider"), "backend": kwargs.get("backend")},
+            )
+        named_backend_id = next(iter(named.values()), None)
+        model = None
+        for key in ("model", "model_id", "music_model_id"):
+            value = kwargs.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise CapabilityUnavailableError(
+                    capability="music",
+                    reason=f"Music `{key}` must be a model id (a non-blank string); got {type(value).__name__} {value!r}.",
+                    details={key: repr(value)},
+                )
+            model = model or value.strip()
+        # What a stored `output.music` route supplied (not the request): it applies only
+        # to what the request and the host leave unnamed (`select_backend_id`).
+        route_backend = kwargs.get("_route_provider")
+        route_model = kwargs.get("_route_model")
+        backend_id = self._registry.select_backend_id(
+            "music", backend=named_backend_id, model=model, route_backend=route_backend, route_model=route_model
+        )
+        backend = self._registry._get_instance_for_backend_id("music", backend_id)
+
+        # Routing-only selectors never reach the backend call.
+        call_kwargs = {
+            k: v for k, v in kwargs.items() if k not in ("provider", "backend", "music_backend", "_route_provider", "_route_model")
+        }
+        if model is None and isinstance(route_model, str) and route_model.strip():
+            # The route's model goes along only to the backend it belongs to: the route's own
+            # backend (or any, for a route naming no backend), and never one another
+            # registered backend declares it for.
+            route_bid = self._registry._quiet_resolve("music", route_backend) if route_backend else None
+            declarations = self._registry.declared_models("music")
+            declaring = backends_declaring_model(route_model, {b: e["models"] for b, e in declarations.items()})
+            if (route_bid in (None, backend_id)) and (not declaring or backend_id in declaring):
+                call_kwargs["model"] = route_model.strip()
+        return backend, backend_id, named_backend_id, call_kwargs
+
     def t2m(self, prompt: str, **kwargs: Any) -> Any:
-        return self._registry.get_music().t2m(prompt, **kwargs)
+        """The plugin's `t2m`, on the backend the call selects (`_route`)."""
+        backend, _backend_id, _named, call_kwargs = self._route(kwargs)
+        return backend.t2m(prompt, **call_kwargs)
 
     def generate(self, prompt: str, *, task: Optional[str] = None, **kwargs: Any) -> Any:
         """Generate music/audio through the selected music capability backend.
@@ -2039,54 +2600,17 @@ class _MusicFacade:
                 details={"backend_id": self.backend_id, "task": normalized_task},
             )
 
-        # Request-scoped backend selection. Music exposes one selector space:
-        # `provider` is the backend name (or full plugin backend id), resolved
-        # against the REGISTERED backends (`resolve_backend_id`): a registered
-        # backend is selectable whether or not a static table lists it, and a
-        # name that selects none is an error, never another backend.
-        provider_selector = kwargs.get("provider")
-
-        requested_backend_id: Optional[str] = None
-        consumed_provider_selector = False
-
-        raw_backend = kwargs.get("backend")
-        raw_music_backend = kwargs.get("music_backend")
-        if raw_backend not in (None, "") or raw_music_backend not in (None, ""):
-            raise CapabilityUnavailableError(
-                capability="music",
-                reason="Music request routing uses `provider` as the backend selector; `backend` and `music_backend` are not supported.",
-                install_hint=self._registry._default_install_hint("music"),
-                details={"provider": provider_selector, "backend": raw_backend, "music_backend": raw_music_backend},
-            )
-
-        raw_provider = str(provider_selector).strip() if isinstance(provider_selector, str) else ""
-        if raw_provider:
-            requested_backend_id = self._registry.resolve_backend_id("music", raw_provider)
-            consumed_provider_selector = True
-
-        if requested_backend_id is not None:
-            backend = self._registry._get_instance_for_backend_id("music", requested_backend_id)
-        else:
-            backend = self._registry.get_music()
-
-        # Do not forward routing-only selectors into the backend call.
-        call_kwargs = dict(kwargs)
-        call_kwargs.pop("backend", None)
-        call_kwargs.pop("music_backend", None)
-        if consumed_provider_selector:
-            call_kwargs.pop("provider", None)
+        # Request-scoped backend selection (`_route`): `provider` / `backend`
+        # name the backend (a registered id or short name), else the host's
+        # preference, else the one backend that declares the request's model
+        # (then the host's `music_model_id`), else the highest priority. A
+        # selector or a model that selects nothing is an error, never another
+        # backend.
+        backend, target_backend_id, requested_backend_id, call_kwargs = self._route(kwargs)
 
         # Fail early on known backend/model mismatches to avoid confusing
-        # backend-specific runtime errors.
+        # backend-specific runtime errors (the backend refuses them too).
         model_id = call_kwargs.get("model") or call_kwargs.get("model_id") or call_kwargs.get("music_model_id")
-        target_backend_id = requested_backend_id
-        if target_backend_id is None:
-            try:
-                bid = getattr(backend, "backend_id", None)
-            except Exception:
-                bid = None
-            if isinstance(bid, str) and bid.strip():
-                target_backend_id = bid.strip()
 
         if isinstance(model_id, str) and model_id.strip() and isinstance(target_backend_id, str) and target_backend_id:
             model_s = model_id.strip().lower()
@@ -2117,15 +2641,34 @@ class _MusicFacade:
         else:
             out = backend.t2m(prompt, **call_kwargs)
 
-        # Ensure truthful backend reporting without requiring every plugin to
-        # remember to include it.
-        if requested_backend_id is not None:
-            if isinstance(out, dict):
-                out = dict(out)
-                out.setdefault("backend_id", requested_backend_id)
-            else:
-                out = {"data": out, "backend_id": requested_backend_id}
+        if requested_backend_id is None and not (isinstance(model_id, str) and model_id.strip()):
+            # Nothing named: the default backend ran, and the result is the backend's own,
+            # unchanged (bytes keep their `.metadata`; an artifact ref keeps its own).
+            return out
+        return _report_music_result(out, target_backend_id)
+
+
+def _report_music_result(out: Any, backend_id: str) -> Any:
+    """A music backend's result, reporting the backend that RAN (`backend_id`) and keeping
+    what the backend says about the run.
+
+    A dict (an artifact ref the plugin stored, or a payload) gets `backend_id` when it has
+    none. Bytes become `{"data", "backend_id", "metadata", "mime_type"}`: a plugin's bytes
+    may carry `.metadata` (AbstractMusic: `model_id`, `model_id_source`, `backend`,
+    `runtime`, `settings_sources`) and `.mime_type`, which a bare wrapper used to drop.
+    """
+    if isinstance(out, dict):
+        out = dict(out)
+        out.setdefault("backend_id", backend_id)
         return out
+    wrapped: Dict[str, Any] = {"data": out, "backend_id": backend_id}
+    metadata = getattr(out, "metadata", None)
+    if isinstance(metadata, Mapping):
+        wrapped["metadata"] = dict(metadata)
+    mime_type = getattr(out, "mime_type", None)
+    if isinstance(mime_type, str) and mime_type.strip():
+        wrapped["mime_type"] = mime_type.strip()
+    return wrapped
 
 
 class _Scene3dFacade:
@@ -2234,11 +2777,10 @@ class _Scene3dFacade:
 
         # `provider` resolves against the REGISTERED scene3d backends (full id,
         # short name, or an alias whose target is registered); one that selects
-        # none is an error, never another backend.
+        # none is an error, never another backend. Order (`select_backend_id`):
+        # the call's `provider`, else the host's preference, else the stored route
+        # the call inherited (`_route_provider`), else the highest priority.
         provider_selector = kwargs.get("provider")
-        requested_backend_id: Optional[str] = None
-        consumed_provider_selector = False
-
         raw_backend = kwargs.get("backend")
         raw_scene3d_backend = kwargs.get("scene3d_backend")
         if raw_backend not in (None, "") or raw_scene3d_backend not in (None, ""):
@@ -2248,22 +2790,28 @@ class _Scene3dFacade:
                 install_hint=self._registry._default_install_hint("scene3d"),
                 details={"provider": provider_selector, "backend": raw_backend, "scene3d_backend": raw_scene3d_backend},
             )
+        if provider_selector is not None and not (isinstance(provider_selector, str) and provider_selector.strip()):
+            raise CapabilityUnavailableError(
+                capability="scene3d",
+                reason=f"Scene3D `provider` must be a backend id or short name (a non-blank string); got {type(provider_selector).__name__} {provider_selector!r}.",
+                details={"provider": repr(provider_selector)},
+            )
+        route_provider = kwargs.get("_route_provider")
+        route_model = kwargs.get("_route_model")
+        backend_id = self._registry.select_backend_id("scene3d", backend=provider_selector, route_backend=route_provider)
+        requested_backend_id: Optional[str] = backend_id if provider_selector is not None else None
+        backend = self._registry._get_instance_for_backend_id("scene3d", backend_id)
 
-        raw_provider = str(provider_selector).strip() if isinstance(provider_selector, str) else ""
-        if raw_provider:
-            requested_backend_id = self._registry.resolve_backend_id("scene3d", raw_provider)
-            consumed_provider_selector = True
-
-        if requested_backend_id is not None:
-            backend = self._registry._get_instance_for_backend_id("scene3d", requested_backend_id)
-        else:
-            backend = self._registry.get_scene3d()
-
-        call_kwargs = dict(kwargs)
-        call_kwargs.pop("backend", None)
-        call_kwargs.pop("scene3d_backend", None)
-        if consumed_provider_selector:
-            call_kwargs.pop("provider", None)
+        call_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ("provider", "backend", "scene3d_backend", "_route_provider", "_route_model")
+        }
+        if "model" not in call_kwargs and isinstance(route_model, str) and route_model.strip():
+            # The route's model goes along only to the route's own backend.
+            route_bid = self._registry._quiet_resolve("scene3d", route_provider) if route_provider else None
+            if route_bid in (None, backend_id):
+                call_kwargs["model"] = route_model.strip()
 
         method = getattr(backend, "generate", None)
         if callable(method):

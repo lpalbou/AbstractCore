@@ -736,6 +736,35 @@ def _release_cancelled_frames(error: BaseException) -> None:
             pass
         err = err.__cause__ or err.__context__
 
+_AUDIO_FORMAT_BY_CONTENT_TYPE = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/ogg": "ogg",
+}
+
+
+def _sniff_audio_content_type(data: Optional[bytes]) -> Optional[str]:
+    """The audio type bytes announce themselves (RIFF/WAVE, ID3 or an MPEG frame, fLaC,
+    OggS), for a backend that reports none; None when they announce nothing known."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 4:
+        return None
+    head = bytes(data[:12])
+    if head[:4] == b"RIFF":
+        return "audio/wav"
+    if head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
+    if head[:4] == b"fLaC":
+        return "audio/flac"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    return None
+
+
 class BaseProvider(AbstractCoreInterface, ABC):
     """
     Base provider class with integrated telemetry and events.
@@ -2758,15 +2787,38 @@ class BaseProvider(AbstractCoreInterface, ABC):
     def _artifact_or_data(
         value: Any,
     ) -> tuple[Optional[bytes], Optional[Dict[str, Any]], Dict[str, Any]]:
+        def _carried(obj: Any) -> Dict[str, Any]:
+            # What a result object says about itself: bytes subclasses such as
+            # AbstractMusic's GeneratedAudioBytes carry `.metadata` and `.mime_type`.
+            carried = getattr(obj, "metadata", None)
+            out = dict(carried) if isinstance(carried, dict) else {}
+            for attr in ("mime_type", "content_type"):
+                raw = getattr(obj, attr, None)
+                if isinstance(raw, str) and raw.strip() and attr not in out:
+                    out[attr] = raw.strip()
+            return out
+
         if isinstance(value, (bytes, bytearray)):
-            return bytes(value), None, {}
+            return bytes(value), None, _carried(value)
         if is_artifact_ref(value):
-            return None, dict(value), {}
+            # A ref a plugin stored itself: its `metadata` (what the backend reported)
+            # and the reporting keys set next to it (`backend_id`, ...).
+            ref = dict(value)
+            meta = dict(ref["metadata"]) if isinstance(ref.get("metadata"), dict) else {}
+            for key in ("backend_id", "provider", "model", "model_id", "content_type", "mime_type"):
+                if ref.get(key) is not None:
+                    meta[key] = ref[key]
+            return None, ref, meta
         if isinstance(value, dict):
             for key in ("data", "bytes", "content"):
                 content = value.get(key)
                 if isinstance(content, (bytes, bytearray)):
-                    meta = {k: v for k, v in value.items() if k != key}
+                    meta = _carried(content)
+                    outer = {k: v for k, v in value.items() if k != key}
+                    nested = outer.pop("metadata", None)
+                    if isinstance(nested, dict):
+                        meta.update(nested)
+                    meta.update(outer)
                     return bytes(content), None, meta
             return None, dict(value) if is_artifact_ref(value) else None, dict(value)
         content = getattr(value, "data", None)
@@ -3298,10 +3350,16 @@ class BaseProvider(AbstractCoreInterface, ABC):
                 "count",
                 "n",
                 "seeds",
+                "model",
             },
         )
+        # The request's selector, or the stored route's (applied only to what the
+        # request and the host leave unnamed: `CapabilityRegistry.select_backend_id`).
+        route_supplied = set(spec.get("_route_supplied") or ())
         if spec.get("provider") is not None:
-            kwargs["provider"] = spec.get("provider")
+            kwargs["_route_provider" if "provider" in route_supplied else "provider"] = spec.get("provider")
+        if spec.get("model") is not None:
+            kwargs["_route_model" if "model" in route_supplied else "model"] = spec.get("model")
         if artifact_store is not None:
             kwargs["artifact_store"] = artifact_store
         count = self._output_generation_count(spec)
@@ -3427,10 +3485,16 @@ class BaseProvider(AbstractCoreInterface, ABC):
                 "count",
                 "n",
                 "seeds",
+                "model",
             },
         )
+        # The request's selector, or the stored route's (applied only to what the
+        # request and the host leave unnamed: `CapabilityRegistry.select_backend_id`).
+        route_supplied = set(spec.get("_route_supplied") or ())
         if spec.get("provider") is not None:
-            kwargs["provider"] = spec.get("provider")
+            kwargs["_route_provider" if "provider" in route_supplied else "provider"] = spec.get("provider")
+        if spec.get("model") is not None:
+            kwargs["_route_model" if "model" in route_supplied else "model"] = spec.get("model")
         if artifact_store is not None:
             kwargs["artifact_store"] = artifact_store
         count = self._output_generation_count(spec)
@@ -3621,22 +3685,35 @@ class BaseProvider(AbstractCoreInterface, ABC):
                 "Music generation does not accept audio media in v1; pass lyrics/text fields instead."
             )
 
-        if spec.get("backend") is not None or spec.get("music_backend") is not None:
+        if spec.get("music_backend") is not None:
             raise ValueError(
-                "Music output routing uses `provider` as the backend selector; `backend` and `music_backend` are not supported."
+                "Music output routing uses `provider` (or its synonym `backend`) as the backend selector; "
+                "`music_backend` is the host's configuration key, not a request selector."
             )
 
-        fmt = (
-            str(spec.get("format") or spec.get("response_format") or "wav").strip().lower() or "wav"
-        )
+        # No format named: none is sent, and the backend's own default applies (ElevenLabs
+        # Music writes MP3 only); the result's MIME type is what is reported.
+        fmt = str(spec.get("format") or spec.get("response_format") or "").strip().lower() or None
         kwargs = self._output_plugin_kwargs(
             spec,
-            exclude={"lyrics", "format", "response_format", "provider", "backend", "music_backend"},
+            exclude={"lyrics", "format", "response_format", "provider", "backend", "music_backend", "model"},
         )
-        if spec.get("provider") is not None:
-            kwargs["provider"] = spec.get("provider")
+        # What the REQUEST names goes to the music facade as selectors (`provider` and its
+        # synonym `backend`; two that name different backends are refused there); what a
+        # stored `output.music` route supplied goes as the route level, which applies only
+        # to what the request and the host leave unnamed.
+        route_supplied = set(spec.get("_route_supplied") or ())
+        for selector in ("provider", "backend"):
+            if spec.get(selector) is not None and selector not in route_supplied:
+                kwargs[selector] = spec.get(selector)
+        if spec.get("model") is not None:
+            kwargs["_route_model" if "model" in route_supplied else "model"] = spec.get("model")
+        if "provider" in route_supplied and spec.get("provider") is not None:
+            kwargs["_route_provider"] = spec.get("provider")
         if artifact_store is not None:
             kwargs["artifact_store"] = artifact_store
+        if fmt is not None:
+            kwargs["format"] = fmt
 
         provider_task = (
             str(spec.get("task") or "music_generation").strip().lower().replace("-", "_")
@@ -3666,13 +3743,18 @@ class BaseProvider(AbstractCoreInterface, ABC):
             prompt,
             task=provider_task,
             lyrics=spec.get("lyrics"),
-            format=fmt,
             **kwargs,
         )
         data, artifact_ref, metadata = self._artifact_or_data(raw)
         content_type = str(
-            metadata.get("content_type") or metadata.get("mime_type") or f"audio/{fmt}"
+            metadata.get("content_type")
+            or metadata.get("mime_type")
+            or (f"audio/{'mpeg' if fmt == 'mp3' else fmt}" if fmt else None)
+            or _sniff_audio_content_type(data)
+            or "application/octet-stream"
         )
+        fmt = fmt or _AUDIO_FORMAT_BY_CONTENT_TYPE.get(content_type.split(";", 1)[0].strip().lower())
+        # The backend that RAN (the music facade reports it), never the default one.
         backend_id = (
             metadata.get("backend_id")
             or metadata.get("backend")
@@ -3690,7 +3772,6 @@ class BaseProvider(AbstractCoreInterface, ABC):
             metadata.get("provider")
             or metadata.get("provider_id")
             or backend_id
-            or getattr(self.music, "backend_id", None)
             or self.__class__.__name__
         )
         music_provider = str(music_provider)
@@ -3698,7 +3779,7 @@ class BaseProvider(AbstractCoreInterface, ABC):
             metadata.get("model")
             or metadata.get("model_id")
             or metadata.get("modelId")
-            or spec.get("model")
+            or kwargs.get("model")
         )
         if artifact_ref is None:
             data, stored_ref = self._store_generated_data(
@@ -3826,10 +3907,16 @@ class BaseProvider(AbstractCoreInterface, ABC):
                 "count",
                 "n",
                 "seeds",
+                "model",
             },
         )
+        # The request's selector, or the stored route's (applied only to what the
+        # request and the host leave unnamed: `CapabilityRegistry.select_backend_id`).
+        route_supplied = set(spec.get("_route_supplied") or ())
         if spec.get("provider") is not None:
-            kwargs["provider"] = spec.get("provider")
+            kwargs["_route_provider" if "provider" in route_supplied else "provider"] = spec.get("provider")
+        if spec.get("model") is not None:
+            kwargs["_route_model" if "model" in route_supplied else "model"] = spec.get("model")
         if artifact_store is not None:
             kwargs["artifact_store"] = artifact_store
         if should_i23d:
