@@ -39,11 +39,13 @@
 - **A music model selects the backend that declares it** (`capabilities/registry.py`,
   `capabilities/backend_selectors.py`, `core/interface.py`). Up to 2.41.0 a model named with no backend
   (`llm.music.t2m(prompt, model="AbstractFramework/minimax-music3-8bit")`, `/v1/audio/music` with only `"model"`,
-  or a host's `music_model_id`) went to the highest-priority backend (ACE-Step), which then refused it. Now what
-  the request names wins over what the host stores: the request's `provider`/`backend`, else the request's
-  `model` (which selects its declaring backend whatever the host's preference or stored `output.music` route;
-  the preference only picks among several declaring backends or receives a checkpoint no backend declares),
-  else the host's backend preference, else the host's `music_model_id`, else the highest priority. A model
+  or a host's `music_model_id`) went to the highest-priority backend (ACE-Step), which then refused it. Now one
+  rule picks the backend of every call (`select_backend_id`): what the REQUEST names, then what the HOST was
+  constructed with, then a stored route or the default, a lower level never overriding a higher one: the
+  request's `provider`/`backend`, else the request's `model` (which selects its declaring backend), else the
+  host's backend preference, else the host's `music_model_id`, else the configured `output.music` /
+  `output.scene3d` route (whose provider used to become a per-request provider and replace the host's named
+  backend, even with a remote one), else the highest priority. A model
   selects the one registered backend that declares it, read from the plugin's own discovery records (`provider_details`, else `list_models`; they list
   models that are not downloaded yet, so such a model reaches its backend and fails there with that backend's
   missing-weights error). A model no backend declares, or that several declare, raises
@@ -54,10 +56,9 @@
   `resolve_backend_for_model(...)`, `declared_models(capability)`, `set_preferred_model(...)`, and the
   `preferred_models=` / `preferred_model_sources=` constructor arguments; `music.t2m(...)` now routes like
   `music.generate(...)`.
-  - **Known limit**: AbstractMusic 0.2.1 itself refuses a library call routed away from a host preference
-    written as a SHORT name (`music_backend="acestep"` with `model="AbstractFramework/minimax-music3-8bit"`),
-    in its own guard for older AbstractCore versions; with the full id, and on the server (which hands the
-    plugin the resolved id), the request runs on the model's backend.
+  - A stated preference is kept as the registered id it selects, and written back as that id into the host's
+    own `music_backend` / `capabilities_preferred_backends['music']` keys: AbstractMusic 0.2.1 reads them and
+    refused a call routed away from a short name with a false "fell back" message.
   - **Migration**: a host that sets `music_model_id` to a checkpoint no backend declares (a fine-tune for
     ACE-Step, a Diffusers repo) without a `music_backend` used to run it on the highest-priority backend; it now
     fails and must name the backend (`music_backend="acestep"`, `music_backend="diffusers"`). Declarations are
@@ -71,8 +72,10 @@
   with the plugin's reason instead of installed. Which music backends are remote services is read from their
   records, not from a list in AbstractCore. `abstractcore models download` fetches a music backend only where a
   whole Hugging Face repository is its download (`acestep`, `stable-audio`, `stable-audio-3`); for
-  `minimax-music3` (28.6 GB, partial by design) and any backend AbstractCore has no row for, it refuses and
-  points at AbstractMusic's own `--download`.
+  any other music backend (MiniMax-Music3 downloads part of its repository by design; AbstractCore has no hook to
+  ask a plugin what to fetch), it refuses and
+  points at AbstractMusic's own `--download`. The materializer reads registered backends from one registry per
+  process (`capability_view()`, `invalidate_capability_view()`), not one per probe.
 - **What ran reaches the caller** (`capabilities/registry.py`, `providers/base.py`, `server/audio_endpoints.py`).
   The music facade wrapped a backend's bytes as `{"data", "backend_id"}` and dropped their `.metadata`, and the
   library read no metadata from bytes or from an artifact a plugin stored itself, whose result was then reported
@@ -93,3 +96,41 @@
   `list_models("music")` and `llm.music.provider_details()` asked only the selected backend, so a second plugin's
   music backends were not listed. They now ask one backend per plugin answer group (AbstractMusic answers for its
   seven backends at once) and merge the records.
+- **Selectors are checked by type and place** (`capabilities/registry.py`, `core/interface.py`,
+  `server/audio_endpoints.py`, `server/scene3d_endpoints.py`). A non-string or blank selector (a list, a number,
+  `"  "`), the keywords `backend_id` / `provider_id` / `engine`, a selector in the server's query string and a
+  miscased body field (`Provider`) used to be ignored and the default backend served; they are refused by name
+  (an empty string still means "not named"). `music.t2m(provider=...)` is resolved like `generate`. A preference
+  of None or "" means "no preference"; a non-string preference or an unknown capability key (`"Music"`) raises
+  `ValueError`. Two registered ids equal after normalization, or a bare id equal to another's short name, are an
+  ambiguity error. `/{provider}/v1/scene3d/generations` refuses an unknown prefix and a prefix that disagrees with
+  the body `provider` (400; an unknown name used to be 501).
+- **Discovery answers with a bad preference** (`capabilities/registry.py`, `server/app.py`). A preference or route
+  that selects nothing made `available_providers`, `list_models`, `list_operations` and the server's discovery
+  routes fail for every family; they now list what is registered and report the problem
+  (`registry.selection_problem(capability)`, `selection_error` in the server payloads). Generation still refuses.
+- **The server follows its configuration while it runs** (`server/audio_endpoints.py`). The shared capability host
+  kept the configured route for the life of the process (a removed remote route kept running, a changed one
+  failed with HTTP 500 until a restart); it is rebuilt when the configuration changes.
+
+- **A refusal contract the layers above can read** (`capabilities/backend_selectors.py`, `capabilities/registry.py`,
+  `server/audio_endpoints.py`, `server/scene3d_endpoints.py`). Every selection refusal is a `BackendSelectorError`
+  or `ModelSelectorError` carrying `request_refused = True`, `named_by` (`request`, `host`, `stored_route`) and
+  `named_by_source`; a `CapabilityUnavailableError` that re-raises one carries the same attributes and keeps it
+  as `__cause__`. "Not installed" and "failed to initialize" carry none. The server maps the attribute (also on a
+  plugin's own exceptions) to 400, or 409 when the server's configuration named the refused value, and no longer
+  infers it from class names or messages. A request naming a backend this install does not register is now 400
+  (was 501).
+
+### Removed
+
+- **Music behaviour from the environment** (`server/audio_endpoints.py`). `ABSTRACTMUSIC_BACKEND`,
+  `ABSTRACTMUSIC_MODEL_ID`, `ABSTRACTMUSIC_DEVICE`, `ABSTRACTMUSIC_TORCH_DTYPE`, `ABSTRACTMUSIC_PIPELINE_CLASS`,
+  `ABSTRACTMUSIC_NUM_INFERENCE_STEPS`, `ABSTRACTMUSIC_DURATION_S`, `ABSTRACTMUSIC_GUIDANCE_SCALE`,
+  `ABSTRACTMUSIC_TEXT_PLANNER`, `ABSTRACTMUSIC_REVISION` (and `ABSTRACTCORE_MUSIC_BACKEND`) no longer configure the
+  server: environment variables carry credentials only. A stray one is ignored and listed as
+  `ignored_environment` in the music discovery payloads. Use `abstractcore config` (`output.music`). The
+  `ABSTRACTVOICE_*` equivalents still apply (deprecated, unchanged here).
+- **A table of model families in the music facade** (`capabilities/registry.py`): the hard-coded Stable Audio /
+  Stable Audio 3 mismatch check is replaced by the declaration rule (a named backend and a model another
+  registered backend declares are refused).

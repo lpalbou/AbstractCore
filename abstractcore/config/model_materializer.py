@@ -399,9 +399,6 @@ def supported_providers() -> Dict[str, Dict[str, Any]]:
         "stable-audio-3": {"probe": True, "download": True, "tool": "huggingface_hub"},
         "stable-audio": {"probe": True, "download": True, "tool": "huggingface_hub"},
         "acestep": {"probe": True, "download": True, "tool": "huggingface_hub"},
-        # Probed by AbstractMusic's own judgement (`_probe_music_backend`); fetched only by
-        # AbstractMusic (part of the repository, by design), never by AbstractCore.
-        "minimax-music3": {"probe": True, "download": False, "tool": "abstractmusic"},
         "sdcpp": {"probe": True, "download": True, "tool": "huggingface_hub"},
         "triposr": {"probe": True, "download": True, "tool": "huggingface_hub"},
         "trellis2": {"probe": True, "download": True, "tool": "huggingface_hub"},
@@ -1187,21 +1184,35 @@ class _ProbeCapabilityOwner:
     config: Dict[str, Any] = {}
 
 
-def _read_registered_backend_ids() -> Dict[str, List[str]]:
-    from ..capabilities.registry import CapabilityRegistry
+_CAPABILITY_VIEW: Optional[Any] = None
+_CAPABILITY_VIEW_LOCK = threading.Lock()
 
-    out: Dict[str, List[str]] = {}
-    for info in CapabilityRegistry(_ProbeCapabilityOwner()).list_backend_infos():
-        out.setdefault(info.capability, []).append(info.backend_id)
-    return out
+
+def capability_view() -> Any:
+    """The capability registry the materializer reads registered backends and their
+    declarations from: built (its plugins loaded) once per process, not per probe.
+    `invalidate_capability_view()` drops it (a plugin installed or removed while the
+    process runs)."""
+
+    global _CAPABILITY_VIEW
+    with _CAPABILITY_VIEW_LOCK:
+        if _CAPABILITY_VIEW is None:
+            from ..capabilities.registry import CapabilityRegistry
+
+            _CAPABILITY_VIEW = CapabilityRegistry(_ProbeCapabilityOwner())
+        return _CAPABILITY_VIEW
+
+
+def invalidate_capability_view() -> None:
+    global _CAPABILITY_VIEW
+    with _CAPABILITY_VIEW_LOCK:
+        _CAPABILITY_VIEW = None
 
 
 def _registered_backend_ids(capability: str) -> List[str]:
-    """The backend ids the capability plugins installed here register for
-    `capability` -- the same entry points every capability registry loads, read
-    once per sweep (`_cached_listing`)."""
+    """The backend ids the capability plugins installed here register for `capability`."""
 
-    return list(_cached_listing("capabilities:registered-backend-ids", _read_registered_backend_ids).get(capability) or [])
+    return [info.backend_id for info in capability_view().list_backend_infos(capability)]
 
 
 def _music_backend_id(pid: str) -> Optional[str]:
@@ -1229,23 +1240,24 @@ def _music_backend(pid: str) -> Optional[str]:
     return backend.split(":", 1)[-1] if backend else None
 
 
-def _read_music_declarations() -> Dict[str, Dict[str, Any]]:
-    from ..capabilities.registry import CapabilityRegistry
-
-    return CapabilityRegistry(_ProbeCapabilityOwner()).declared_models("music", refresh=True)
-
-
-def _music_declaration(pid: str) -> Optional[Dict[str, Any]]:
+def _music_declaration(pid: str, *, fresh: bool = False) -> Optional[Dict[str, Any]]:
     """What the plugin says about the registered music backend `pid` selects
-    (`CapabilityRegistry.declared_models`: its models, which of them it judges
-    usable here, whether it is a remote service), read once per sweep; None when
-    `pid` selects no registered music backend or the plugin said nothing."""
+    (`CapabilityRegistry.declared_models`: its models, whether it is a remote
+    service, which models it judges usable here); None when `pid` selects no
+    registered music backend or the plugin said nothing. The declarations are read
+    once per process; `fresh=True` re-reads them once per sweep, for `cached_models`
+    (which change as weights are downloaded)."""
 
     backend = _music_backend_id(pid)
     if not backend:
         return None
     try:
-        declarations = _cached_listing("capabilities:music-declarations", _read_music_declarations)
+        if fresh:
+            declarations = _cached_listing(
+                "capabilities:music-declarations", lambda: capability_view().declared_models("music", refresh=True)
+            )
+        else:
+            declarations = capability_view().declared_models("music")
     except Exception:  # a probe never raises; the generic Hugging Face reader answers instead
         return None
     entry = declarations.get(backend)
@@ -1456,7 +1468,7 @@ def _probe_music_backend(pid: str, artifact: str) -> Optional[ModelPresence]:
     supplies the location and the repair detail where the two agree. None for a model
     the backend does not declare (the Hugging Face reader alone answers)."""
 
-    entry = _music_declaration(pid)
+    entry = _music_declaration(pid, fresh=True)
     if entry is None or entry.get("remote") is True or entry.get("cached_models") is None:
         return None
     from ..capabilities.backend_selectors import backends_declaring_model

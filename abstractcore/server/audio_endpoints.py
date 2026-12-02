@@ -894,7 +894,21 @@ def _provider_exception_status(exc: Exception) -> int:
     return 500
 
 
+def refusal_status(exc: BaseException) -> Optional[int]:
+    """The HTTP status of a refusal of the request as asked (the refusal contract:
+    `request_refused` set by AbstractCore's selector errors and by plugins on their own
+    refusal classes): 409 when the refused value was named by the host or a stored route
+    (the server's configuration conflicts with the request), 400 when the request named
+    it. None for anything else (a server-side failure)."""
+    if getattr(exc, "request_refused", False) is not True:
+        return None
+    return 409 if getattr(exc, "named_by", None) in ("host", "stored_route") else 400
+
+
 def _plugin_exception_status(exc: Exception) -> int:
+    refused = refusal_status(exc)
+    if refused is not None:
+        return refused
     if isinstance(exc, (AuthenticationError, RateLimitError, ModelNotFoundError, InvalidRequestError, ProviderAPIError)):
         return _provider_exception_status(exc)
 
@@ -942,7 +956,7 @@ def _optional_int(value: Any, *, field: str) -> Optional[int]:
 
 
 from ..capabilities.backend_selectors import BackendSelectorError, normalize_backend_selector
-from ..capabilities.music_selectors import is_known_music_backend, resolve_music_backend_id
+from ..capabilities.music_selectors import resolve_music_backend_id
 
 
 def _registered_music_backend_ids() -> List[str]:
@@ -953,45 +967,78 @@ def _registered_music_backend_ids() -> List[str]:
     return [info.backend_id for info in registry.list_backend_infos("music")]
 
 
-def _requested_music_backend(data: Dict[str, Any], *, path_provider: Optional[str] = None) -> Optional[str]:
-    """The registered music backend id the request selects (body `provider`, or its
-    synonym `backend`, else the route prefix), None when it selects none.
+def requested_backend(capability: str, selectors: List[tuple]) -> Optional[str]:
+    """The registered `capability` backend a request names, None when it names none.
 
-    Resolved against the backends that are REGISTERED (a full id, or a short
-    name such as `minimax-music3`), never a static list. A selector that selects
-    none is refused and the refusal lists the registered backends: 501 when it
-    names a backend AbstractMusic provides that this install does not register,
-    400 otherwise. It must never fall back to another backend, least of all with
-    the caller's key. Two of them (body `provider`, body `backend`, route prefix)
-    that select different backends are refused (400): none silently overrides another."""
+    `selectors` is `[(where, value), ...]` (body field, route prefix). Each named one is
+    resolved by the registry (`resolve_backend_id`: a registered id or short name, never
+    a static list); one that selects nothing is refused and the refusal lists the
+    registered backends: 501 when the registry gives an install hint (nothing registered,
+    or a backend the capability's plugin provides that this install does not register),
+    400 otherwise (a typo, an ambiguous name, a blank or non-string value). Two that
+    select different backends are refused (400): none silently overrides another, and
+    nothing ever falls back to another backend."""
     resolved: Dict[str, str] = {}
-    selectors = (("body provider", data.get("provider")), ("body backend", data.get("backend")), ("route prefix", path_provider))
     for where, selector in selectors:
-        if selector in (None, ""):
+        if selector is None or selector == "":
             continue
-        registered = _registered_music_backend_ids()
+        if not isinstance(selector, str) or not selector.strip():
+            raise HTTPException(
+                status_code=400,
+                detail=f"{capability}: the {where} must be a backend id or short name (a non-blank string); got {selector!r}.",
+            )
         try:
-            resolved[where] = resolve_music_backend_id(selector, registered_ids=registered)
-        except BackendSelectorError as e:
-            known = is_known_music_backend(selector) and not e.candidates
-            if known:
-                detail = (
-                    f"music: Requested backend {str(selector)!r} is not registered in this install "
-                    f"(AbstractMusic provides it; upgrade with: pip install -U abstractcore). {e}"
-                )
-            else:
-                detail = f"Unknown music backend selector {str(selector)!r}. {e}"
-            raise HTTPException(status_code=501 if known else 400, detail=detail) from e
+            resolved[where] = _get_capability_core().capabilities.resolve_backend_id(capability, selector)
+        except CapabilityUnavailableError as e:
+            # A refusal of the name is the caller's (400); nothing installed is the server's (501).
+            raise HTTPException(status_code=refusal_status(e) or 501, detail=str(e)) from e
     if len(set(resolved.values())) > 1:
         raise HTTPException(
             status_code=400,
             detail=(
-                "The request names two music backends: "
+                f"The request names two {capability} backends: "
                 + " and ".join(f"{where} {backend!r}" for where, backend in resolved.items())
                 + ". Name one."
             ),
         )
     return next(iter(resolved.values()), None)
+
+
+def _requested_music_backend(data: Dict[str, Any], *, path_provider: Optional[str] = None) -> Optional[str]:
+    """The music backend the request names: body `provider`, its synonym `backend`, the
+    route prefix (`requested_backend`)."""
+    return requested_backend(
+        "music",
+        [("body provider", data.get("provider")), ("body backend", data.get("backend")), ("route prefix", path_provider)],
+    )
+
+
+#: Fields that would name a backend or a model but that no music route reads.
+_UNREAD_SELECTOR_FIELDS = ("backend_id", "provider_id", "engine")
+_SELECTOR_QUERY_PARAMS = ("provider", "backend", "backend_id", "provider_id", "engine", "model", "model_id", "music_backend")
+
+
+def refuse_unread_selectors(request: Request, data: Dict[str, Any]) -> None:
+    """400 for a selector given where the route does not read it: the query string, or a
+    body field that looks like a selector (`backend_id`, `provider_id`, `engine`). It is
+    never ignored: an ignored selector runs another backend than the one named."""
+    in_query = [name for name in _SELECTOR_QUERY_PARAMS if name in request.query_params]
+    if in_query:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The query string is not read for selection ({', '.join(in_query)}): send `provider` "
+                "(or `backend`) and `model` in the JSON body, or use the /{provider}/v1/... route prefix."
+            ),
+        )
+    read = ("provider", "backend", "model")
+    in_body = [name for name in _UNREAD_SELECTOR_FIELDS if data.get(name) not in (None, "")]
+    in_body += [k for k in data if isinstance(k, str) and k.lower() in read and k not in read]  # "Provider"
+    if in_body:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown selector field(s) {', '.join(in_body)}: name the backend with `provider` (or `backend`).",
+        )
 
 
 def _music_key_slot_backend(value: Any) -> Optional[str]:
@@ -1069,17 +1116,6 @@ def _music_capability_core_for_request(
 
     config = _capability_config()
     config.update(overrides)
-    # A stored backend preference spelled as a short name is handed to the request's
-    # core as the registered id it selects, so the plugin sees exactly what AbstractCore
-    # resolved (AbstractMusic <= 0.2.1 refuses a request routed away from a short-name
-    # preference it cannot resolve itself). One that selects nothing is left as written:
-    # the registry refuses it by name.
-    configured = config.get("music_backend")
-    if isinstance(configured, str) and configured.strip() and not backend:
-        try:
-            config["music_backend"] = resolve_music_backend_id(configured, registered_ids=_registered_music_backend_ids())
-        except BackendSelectorError:
-            pass
     return create_capability_generation_core(**config)
 
 
@@ -2948,6 +2984,7 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
     """
 
     data = _model_payload(payload)
+    refuse_unread_selectors(request, data)
     if data.get("music_backend") not in (None, ""):
         raise HTTPException(
             status_code=422,
@@ -3039,7 +3076,7 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
         audio = getattr(music_item, "data", None)
         content_type = getattr(music_item, "content_type", None)
     except CapabilityUnavailableError as e:
-        raise HTTPException(status_code=501, detail=str(e)) from e
+        raise HTTPException(status_code=refusal_status(e) or 501, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=_plugin_exception_status(e), detail=f"Music generation failed: {e}") from e
 

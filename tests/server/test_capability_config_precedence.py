@@ -112,13 +112,16 @@ def test_env_only_survives_when_no_config(clean_env, monkeypatch):
 
 
 def test_env_only_key_flagged_when_config_present(clean_env, monkeypatch, caplog):
-    # config sets the STT route; env sets a music tuning key with no config home.
+    # config sets the STT route; env sets a voice key with no config home (voice keeps its
+    # deprecated env path), and a music key, which is never read from the environment.
+    monkeypatch.setenv("ABSTRACTVOICE_TTS_DELIVERY_MODE", "stream")
     monkeypatch.setenv("ABSTRACTMUSIC_GUIDANCE_SCALE", "7.5")
     _patch_config_routes(monkeypatch, {"input.voice": {"provider": "whisper", "model": "base"}})
     with caplog.at_level(logging.WARNING):
         cfg = ae._capability_config()
     assert cfg["voice_stt_engine"] == "whisper"
-    assert cfg["music_guidance_scale"] == "7.5", "env-only key survives (no silent break)"
+    assert cfg["voice_tts_delivery_mode"] == "stream", "env-only key survives (no silent break)"
+    assert "music_guidance_scale" not in cfg, "music behaviour is never read from the environment"
     assert any("still sourced from env" in r.getMessage() for r in caplog.records)
 
 

@@ -234,7 +234,7 @@ def test_scene3d_generations_bad_format_is_422(client, monkeypatch):
     assert resp.status_code == 422
 
 
-def test_scene3d_generations_unknown_provider_is_501(client, monkeypatch):
+def test_scene3d_generations_unknown_provider_is_400(client, monkeypatch):
     monkeypatch.setattr(
         importlib.metadata, "entry_points", lambda: _EntryPoints([_make_fake_scene3d_plugin_ep()])
     )
@@ -243,7 +243,7 @@ def test_scene3d_generations_unknown_provider_is_501(client, monkeypatch):
     resp = client.post(
         "/v1/scene3d/generations", json={"prompt": "a cube", "provider": "not-a-backend"}
     )
-    assert resp.status_code == 501
+    assert resp.status_code == 400  # a name no registered backend has (the music route's rule)
     assert "not-a-backend" in resp.json()["error"]["message"]
 
 

@@ -481,6 +481,18 @@ def isolate_context_calibration(tmp_path, monkeypatch):
     monkeypatch.setenv("ABSTRACTCORE_CALIBRATION_DIR", str(tmp_path / "test_calibration"))
 
 
+@pytest.fixture(autouse=True)
+def isolate_materializer_capability_view():
+    """The materializer reads registered backends from ONE registry per process
+    (`model_materializer.capability_view`); tests install their own plugins, so each
+    test starts from none and leaves none behind."""
+    from abstractcore.config import model_materializer
+
+    model_materializer.invalidate_capability_view()
+    yield
+    model_materializer.invalidate_capability_view()
+
+
 @pytest.fixture(scope="session")
 def vision_examples_dir():
     """Path to vision examples directory."""

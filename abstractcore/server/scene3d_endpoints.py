@@ -31,7 +31,7 @@ from ..utils.structured_logging import get_logger
 # Shared server-capability helpers (same host object the music route uses;
 # app.py already imports these cross-module — see `_get_capability_core`
 # usage at app.py's residency routes).
-from .audio_endpoints import _get_capability_core, _plugin_exception_status
+from .audio_endpoints import _get_capability_core, _plugin_exception_status, refusal_status, requested_backend
 
 logger = get_logger(__name__)
 
@@ -229,7 +229,10 @@ def _scene3d_generations_impl(
             )
 
     output_spec: Dict[str, Any] = {"modality": "scene3d", "task": task, "format": fmt}
-    provider = str(data.get("provider") or path_provider or "").strip()
+    # The body `provider` and the route prefix resolve against the registered scene3d
+    # backends: an unknown name is refused, and two that disagree are refused (the music
+    # route's rule, `requested_backend`); neither silently overrides the other.
+    provider = requested_backend("scene3d", [("body provider", data.get("provider")), ("route prefix", path_provider)])
     if provider:
         output_spec["provider"] = provider
     model = str(data.get("model") or "").strip()
@@ -260,10 +263,12 @@ def _scene3d_generations_impl(
         backend_id = getattr(scene_item, "backend_id", None)
         model_id = getattr(scene_item, "model", None)
     except CapabilityUnavailableError as e:
-        raise HTTPException(status_code=501, detail=str(e)) from e
+        raise HTTPException(status_code=refusal_status(e) or 501, detail=str(e)) from e
     except HTTPException:
         raise
     except ValueError as e:
+        if refusal_status(e):
+            raise HTTPException(status_code=refusal_status(e), detail=f"Scene3D generation rejected: {e}") from e
         raise HTTPException(status_code=422, detail=f"Scene3D generation rejected: {e}") from e
     except Exception as e:
         # Request-class refusals from the plugin must surface as 4xx, not 500.

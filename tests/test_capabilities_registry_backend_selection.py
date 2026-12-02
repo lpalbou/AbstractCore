@@ -128,6 +128,12 @@ class _DeclaringStub(_Stub):
             )
         return out
 
+    def available_providers(self, task=None):
+        return self.provider_details(task=task)
+
+    def list_models(self, task=None, provider=None, provider_id=None):
+        return [{"model_id": m, "backend_id": r["backend_id"]} for r in self.provider_details() for m in r["metadata"]["models"]]
+
 
 def _plugin(log: Dict[str, List[Any]], backends: Dict[str, List[tuple]], declarations=None):
     """`backends`: {capability: [(backend_id, priority), ...]}; `declarations`:
@@ -151,8 +157,11 @@ def _plugin(log: Dict[str, List[Any]], backends: Dict[str, List[tuple]], declara
 
 
 def _install(monkeypatch, backends: Dict[str, List[tuple]], declarations=None) -> Dict[str, List[Any]]:
+    from abstractcore.config import model_materializer as mm
+
     log: Dict[str, List[Any]] = {}
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_plugin(log, backends, declarations)]))
+    monkeypatch.setattr(mm, "_CAPABILITY_VIEW", None)  # the materializer's view is per process
     return log
 
 
@@ -686,4 +695,391 @@ def test_materializer_never_downloads_a_music_backend_it_has_no_whole_repository
         outcome = mm.download(pid, "MiniMaxAI/MiniMax-Music3")
         assert outcome.ok is False and outcome.status == "failed"
         assert "does not download" in outcome.message and "abstractmusic" in (outcome.instruction or "")
-    assert mm.supported_providers()["minimax-music3"] == {"probe": True, "download": False, "tool": "abstractmusic"}
+    assert "minimax-music3" not in mm.supported_providers()  # no backend is hard-coded
+
+
+# --- adversarial review 2026-12-02: one precedence, every entry point -------------------------
+# request > host construction > stored route / default; a lower level never overrides a
+# higher one; a name at the deciding level that selects nothing is refused.
+
+_ROUTED = {"music": [(MM, 20), (HIGH, 30), (UNLISTED_MUSIC, 0)], "scene3d": [("abstract3d:triposr", 10), ("abstract3d:trellis2-local", 5)]}
+
+
+def _host(monkeypatch, routes=None, **config):
+    from abstractcore.providers.capability_host import create_capability_host
+
+    _no_global_stt_preference(monkeypatch)
+    scoped = {"output.music": {"source": "not_configured"}, "output.sound": {"source": "not_configured"}, "output.scene3d": {"source": "not_configured"}}
+    scoped.update(routes or {})
+    return create_capability_host(_abstractcore_capability_defaults=scoped, **config)
+
+
+def _ran(host, **spec):
+    modality = spec.pop("modality", "music")
+    out = host.generate(text="p", output={"modality": modality, **spec})
+    return out.outputs[modality][0].backend_id
+
+
+@pytest.mark.basic
+def test_a_host_preference_is_never_overridden_by_a_stored_route(monkeypatch):
+    """Review blocker 1: the route's provider used to become a per-request provider and
+    replace the host's named backend (it reached a REMOTE service)."""
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    route = {"output.music": {"provider": "stub-high", "model": "org/high-model"}}
+    for name in ("minimax-music3", MM):
+        assert _ran(_host(monkeypatch, route, music_backend=name)) == MM
+        assert _ran(_host(monkeypatch, route, capabilities_preferred_backends={"music": name})) == MM
+    assert {bid for bid, _op in log["called"]} == {MM}
+
+
+@pytest.mark.basic
+def test_the_route_model_goes_only_to_the_routes_own_backend(monkeypatch):
+    seen = []
+    _install(monkeypatch, _ROUTED, _DECLS)
+    original = _Stub._called
+
+    def recording(self, op, *args, **kwargs):
+        seen.append((self.backend_id, kwargs.get("model")))
+        return original(self, op, *args, **kwargs)
+
+    monkeypatch.setattr(_Stub, "_called", recording)
+    route = {"output.music": {"provider": "stub-high", "model": "org/high-model"}}
+    _ran(_host(monkeypatch, route, music_backend=MM))
+    _ran(_host(monkeypatch, route))
+    assert seen == [(MM, None), (HIGH, "org/high-model")]
+
+
+@pytest.mark.basic
+def test_the_request_beats_the_route_and_a_stale_route_breaks_nothing_it_does_not_decide(monkeypatch):
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    assert _ran(_host(monkeypatch, {"output.music": {"provider": "stub-high"}}), provider="minimax-music3") == MM
+    assert _ran(_host(monkeypatch, {"output.music": {"provider": "typo"}}), provider="minimax-music3") == MM
+    assert _ran(_host(monkeypatch, {"output.music": {"provider": "typo"}}), model=MM_MODEL) == MM
+    assert _ran(_host(monkeypatch, {"output.music": {"provider": "stub-high"}})) == HIGH
+    with pytest.raises(CapabilityUnavailableError, match="configured output route.*'typo'"):
+        _ran(_host(monkeypatch, {"output.music": {"provider": "typo"}}))
+    assert [bid for bid, _ in log["called"]] == [MM, MM, MM, HIGH]
+
+
+@pytest.mark.basic
+def test_scene3d_follows_the_same_precedence(monkeypatch):
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    route = {"output.scene3d": {"provider": "triposr"}}
+    assert _ran(_host(monkeypatch, route, capabilities_preferred_backends={"scene3d": "trellis2"}), modality="scene3d") == "abstract3d:trellis2-local"
+    with pytest.raises(CapabilityUnavailableError, match="'typo'"):
+        _ran(_host(monkeypatch, route, capabilities_preferred_backends={"scene3d": "typo"}), modality="scene3d")
+    assert _ran(_host(monkeypatch, route), modality="scene3d") == "abstract3d:triposr"
+    assert [bid for bid, _ in log["called"]] == ["abstract3d:trellis2-local", "abstract3d:triposr"]
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda reg: reg.music.t2m("x", provider=["minimax-music3"]),
+        lambda reg: reg.music.generate("x", provider=123),
+        lambda reg: reg.music.generate("x", provider="   "),
+        lambda reg: reg.music.generate("x", backend={"id": MM}),
+        lambda reg: reg.music.generate("x", backend_id=MM),
+        lambda reg: reg.music.t2m("x", engine="minimax-music3"),
+        lambda reg: reg.music.generate("x", model=["org/m"]),
+        lambda reg: reg.scene3d.generate("x", provider=["triposr"]),
+        lambda reg: reg.scene3d.generate("x", provider="  "),
+    ],
+)
+def test_every_selector_keyword_is_resolved_or_refused_by_type(monkeypatch, call):
+    """Review item 3/12: a non-string or blank selector, or an unknown selector keyword,
+    used to reach the default backend as a stray keyword."""
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    with pytest.raises(CapabilityUnavailableError):
+        call(CapabilityRegistry(object()))
+    assert log.get("called") is None
+
+
+@pytest.mark.basic
+def test_t2m_resolves_its_provider(monkeypatch):
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    CapabilityRegistry(object()).music.t2m("x", provider="minimax-music3")
+    assert log["called"] == [(MM, "t2m")]
+
+
+@pytest.mark.basic
+def test_preference_inputs_none_means_none_and_malformed_ones_are_refused(monkeypatch):
+    """Review item 8."""
+    _install(monkeypatch, _ROUTED, _DECLS)
+    assert CapabilityRegistry(object(), preferred_backends={"music": None}).music.backend_id == HIGH
+    assert CapabilityRegistry(object(), preferred_backends={"music": ""}).music.backend_id == HIGH
+    for prefs in ({"music": 123}, {"music": ["minimax-music3"]}, {"music": "   "}, {"Music": "minimax-music3"}, {"musik": "x"}):
+        with pytest.raises(ValueError):
+            CapabilityRegistry(object(), preferred_backends=prefs)
+    _no_global_stt_preference(monkeypatch)
+    for config in ({"music_backend": 123}, {"music_backend": "  "}, {"capabilities_preferred_backends": {"Music": "minimax-music3"}}):
+        with pytest.raises(ValueError):
+            _DummyProvider(model="dummy", **config).capabilities
+    reg = CapabilityRegistry(object())
+    with pytest.raises(ValueError):
+        reg.set_preferred_backend("music", 42)
+    reg.set_preferred_backend("music", "minimax-music3")
+    assert reg._preferred_backends["music"] == MM  # kept as the registered id it selects
+    reg.set_preferred_backend("music", None)
+    assert reg.music.backend_id == HIGH
+
+
+@pytest.mark.basic
+def test_discovery_answers_with_a_bad_preference_and_reports_it(monkeypatch):
+    """Review item 7: discovery used to raise for every family; generation still refuses."""
+    _install(monkeypatch, _ROUTED, _DECLS)
+    reg = CapabilityRegistry(object(), preferred_backends={"music": "typo", "scene3d": "typo"}, preferred_backend_sources={"music": "the test"})
+    assert {p["backend_id"] for p in reg.available_providers("music")} >= {MM, HIGH}
+    assert {m["backend_id"] for m in reg.list_models("music")} >= {MM, HIGH}
+    reg.list_operations("music")
+    reg.list_operations("scene3d")
+    problem = reg.selection_problem("music")
+    assert problem["preferred_backend"] == "typo" and problem["preference_source"] == "the test" and MM in problem["registered_backends"]
+    assert reg.music.capability_catalog()["selection_error"]["preferred_backend"] == "typo"
+    with pytest.raises(CapabilityUnavailableError):
+        reg.music.generate("x")
+
+
+# --- name resolution edge cases (surviving mutations M03, M04, M05, M14) ----------------------
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize(
+    "registered, selector",
+    [
+        (["pkga:Dup_Name", "pkgb:dup-name"], "pkga:dup-name"),  # M03: equal after normalization
+        (["Minimax_Music3", MM], "minimax-music3"),  # review 11: a bare id and a short name
+    ],
+)
+def test_ids_equal_after_normalization_are_an_ambiguity(registered, selector):
+    from abstractcore.capabilities.backend_selectors import BackendSelectorError, resolve_backend_selector
+
+    if selector == "pkga:dup-name":
+        registered = ["pkga:Dup_Name", "pkga:dup-name"]
+    with pytest.raises(BackendSelectorError) as e:
+        resolve_backend_selector("music", selector, registered)
+    assert len(e.value.candidates) == 2
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize("selector", ["music3", "audio", "minimax", "stable", "music", "abstractmusic"])
+def test_a_short_name_matches_the_whole_name_part_only(selector):
+    """M04/M05: no suffix, prefix or substring match."""
+    from abstractcore.capabilities.backend_selectors import BackendSelectorError, resolve_backend_selector
+
+    with pytest.raises(BackendSelectorError):
+        resolve_backend_selector("music", selector, [MM, "abstractmusic:stable-audio"])
+
+
+@pytest.mark.basic
+def test_a_scene3d_preference_selects_by_alias_when_its_target_is_registered(monkeypatch):
+    """M14: the preference path uses the capability's aliases too."""
+    _install(monkeypatch, _ROUTED, _DECLS)
+    assert CapabilityRegistry(object(), preferred_backends={"scene3d": "trellis2"}).scene3d.backend_id == "abstract3d:trellis2-local"
+
+
+# --- server -----------------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def routed_server(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import abstractcore.server.audio_endpoints as ae
+    from abstractcore.server.app import app
+
+    for name in ("ABSTRACTCORE_AUTH_TOKEN", "ACEMUSIC_API_KEY", "ELEVENLABS_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(ae, "_CORE", None)
+    config = {}
+    monkeypatch.setattr(ae, "_capability_config", lambda: dict(config))
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    return TestClient(app), ae, log, config
+
+
+@pytest.mark.basic
+def test_server_core_follows_a_route_changed_or_removed_while_it_runs(routed_server):
+    """Review blocker 2: the shared core kept the configured preference for its lifetime."""
+    client, ae, log, config = routed_server
+    config["music_backend"] = "stub-high"
+    assert client.post("/v1/audio/music", json={"prompt": "x"}).status_code == 200
+    config["music_backend"] = "minimax-music3"
+    assert client.post("/v1/audio/music", json={"prompt": "x"}).status_code == 200
+    config.clear()
+    assert client.post("/v1/audio/music", json={"prompt": "x"}).status_code == 200
+    assert [bid for bid, _ in log["called"]] == [HIGH, MM, HIGH]
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/v1/audio/music?provider=minimax-music3", {"prompt": "x"}),
+        ("/v1/audio/music?model=" + MM_MODEL, {"prompt": "x"}),
+        ("/v1/audio/music", {"prompt": "x", "backend_id": MM}),
+        ("/v1/audio/music", {"prompt": "x", "engine": "minimax-music3"}),
+        ("/v1/audio/music", {"prompt": "x", "provider_id": "minimax-music3"}),
+        ("/v1/audio/music", {"prompt": "x", "Provider": "minimax-music3"}),
+        ("/v1/audio/music", {"prompt": "x", "provider": "  "}),
+        ("/v1/audio/music", {"prompt": "x", "provider": "music3"}),
+    ],
+)
+def test_server_refuses_a_selector_it_does_not_read(routed_server, path, body):
+    """Review item 4/12 (M04, M46): never ignored, never the default backend."""
+    client, _ae, log, _config = routed_server
+    resp = client.post(path, json=body)
+    assert resp.status_code == 400, resp.text[:300]
+    assert log.get("called") is None
+
+
+@pytest.mark.basic
+def test_server_answers_400_for_an_ambiguous_known_name(routed_server, monkeypatch):
+    """M38: an ambiguous name is not "a backend this install does not register" (501)."""
+    _client, ae, _log, _config = routed_server
+    _install(monkeypatch, {"music": [(MM, 20), ("other:minimax-music3", 0)]})
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as e:
+        ae._requested_music_backend({"provider": "minimax-music3"})
+    assert e.value.status_code == 400 and "more than one" in str(e.value.detail)
+
+
+@pytest.mark.basic
+def test_server_discovery_answers_and_reports_a_bad_route(routed_server):
+    client, _ae, _log, config = routed_server
+    config["music_backend"] = "typo"
+    for path in ("/v1/audio/music/providers", "/v1/audio/music/models", "/v1/audio/music/provider-details"):
+        resp = client.get(path)
+        assert resp.status_code == 200, resp.text[:300]
+        assert resp.json()["selection_error"]["preferred_backend"] == "typo"
+    # The server's configuration (host level) names the refused backend: 409, not the caller's 400.
+    assert client.post("/v1/audio/music", json={"prompt": "x"}).status_code == 409
+
+
+@pytest.mark.basic
+def test_scene3d_route_refuses_a_path_body_conflict_and_an_unknown_path(monkeypatch):
+    """Review item 5."""
+    from fastapi.testclient import TestClient
+
+    import abstractcore.server.audio_endpoints as ae
+    from abstractcore.server.app import app
+
+    monkeypatch.delenv("ABSTRACTCORE_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(ae, "_CORE", None)
+    monkeypatch.setattr(ae, "_capability_config", lambda: {})
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    client = TestClient(app)
+    assert client.post("/triposr/v1/scene3d/generations", json={"prompt": "a", "provider": "trellis2"}).status_code == 400
+    assert client.post("/typo/v1/scene3d/generations", json={"prompt": "a", "provider": "triposr"}).status_code == 400
+    assert client.post("/typo/v1/scene3d/generations", json={"prompt": "a"}).status_code == 400
+    assert log.get("called") is None
+
+
+@pytest.mark.basic
+def test_caller_key_slots_follow_the_named_remote_only(routed_server):
+    """M43: a configured preference that selects nothing hands the caller's key to no slot;
+    M45: the key-slot helper never matches by prefix."""
+    _client, ae, _log, config = routed_server
+    config["music_backend"] = "typo"
+    assert ae._music_caller_key_config(None) == ()
+    assert ae._music_key_slot_backend("eleven") is None
+    assert ae._music_key_slot_backend("elevenlabs-music") == "abstractmusic:elevenlabs-music"
+
+
+# --- materializer (review note 10, M50/M52) ----------------------------------------------------
+
+
+@pytest.mark.basic
+def test_materializer_builds_its_capability_view_once_and_reads_scene3d_from_it(monkeypatch):
+    from abstractcore.config import model_materializer as mm
+
+    _install(monkeypatch, {"music": [(MM, 20)]})
+    view = mm.capability_view()
+    for _ in range(5):
+        mm._hf_repo_for("ollama", "org/x")
+    assert mm.capability_view() is view
+    assert mm._scene3d_backend("triposr") is None  # in core's alias table, not registered (M50/M52)
+    mm.invalidate_capability_view()
+    _install(monkeypatch, {"scene3d": [("abstract3d:trellis2-local", 5)]})
+    assert mm._scene3d_backend("trellis2") == "abstract3d:trellis2-local"
+
+
+# --- the refusal contract: request_refused / named_by / named_by_source ------------------------
+
+
+def _refusal(exc):
+    return (getattr(exc, "request_refused", None), getattr(exc, "named_by", None), getattr(exc, "named_by_source", None))
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize(
+    "make, expected",
+    [
+        (lambda: CapabilityRegistry(object()).music.generate("x", provider="typo"), (True, "request", "provider")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", provider=["x"]), (True, "request", "provider")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", provider="  "), (True, "request", "provider")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", provider="stub-high", backend="minimax-music3"), (True, "request", "provider/backend")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", model="org/unknown"), (True, "request", "the request")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", provider="stub-high", model=MM_MODEL), (True, "request", "model")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", engine="x"), (True, "request", "engine")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", music_backend="x"), (True, "request", "music_backend")),
+        (lambda: CapabilityRegistry(object()).scene3d.generate("x", provider=3), (True, "request", "provider")),
+        (lambda: CapabilityRegistry(object(), preferred_backends={"music": "typo"}, preferred_backend_sources={"music": "music_backend"}).music.generate("x"), (True, "host", "music_backend")),
+        (lambda: CapabilityRegistry(object(), preferred_backends={"Music": "x"}), (True, "host", "preferred_backends")),
+        (lambda: CapabilityRegistry(object(), preferred_backends={"music": 1}), (True, "host", "preferred_backends['music']")),
+        (lambda: CapabilityRegistry(object(), preferred_backends={"music": "   "}), (True, "host", "preferred_backends['music']")),
+        (lambda: CapabilityRegistry(object(), preferred_models={"music": "org/unknown"}, preferred_model_sources={"music": "music_model_id"}).music.generate("x"), (True, "host", "music_model_id")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", _route_provider="typo"), (True, "stored_route", "output.music route")),
+        (lambda: CapabilityRegistry(object()).music.generate("x", _route_model="org/unknown"), (True, "stored_route", "output.music route")),
+    ],
+)
+def test_every_selection_refusal_carries_the_contract(monkeypatch, make, expected):
+    from abstractcore.capabilities.backend_selectors import BackendSelectorError, ModelSelectorError
+
+    log = _install(monkeypatch, _ROUTED, _DECLS)
+    with pytest.raises(Exception) as e:
+        make()
+    assert _refusal(e.value) == expected
+    # A wrapper keeps the selector error it re-raises as its cause.
+    assert isinstance(e.value, (BackendSelectorError, ModelSelectorError)) or isinstance(
+        e.value.__cause__, (BackendSelectorError, ModelSelectorError)
+    )
+    assert log.get("called") is None
+
+
+@pytest.mark.basic
+def test_not_installed_and_failed_to_initialize_are_not_request_refusals(monkeypatch):
+    _install(monkeypatch, {"voice": [("pkg:only", 0)]})
+    with pytest.raises(CapabilityUnavailableError) as e:
+        CapabilityRegistry(object()).music.generate("x", provider="minimax-music3")
+    assert getattr(e.value, "request_refused", None) is None
+
+    def register(registry):
+        def broken(_owner):
+            raise RuntimeError("missing extra")
+
+        registry.register_backend(capability="music", backend_id="pkg:broken", factory=broken)
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_FakeEntryPoint(name="b", value="b:r", obj=register)]))
+    with pytest.raises(CapabilityUnavailableError) as e:
+        CapabilityRegistry(object()).music.generate("x", provider="broken")
+    assert "failed to initialize" in str(e.value) and getattr(e.value, "request_refused", None) is None
+
+
+@pytest.mark.basic
+def test_server_maps_the_refusal_contract_not_class_names(routed_server):
+    from abstractcore.server.audio_endpoints import refusal_status
+
+    class PluginRefusal(Exception):
+        request_refused = True
+
+    host_named = PluginRefusal("x")
+    host_named.named_by = "host"
+    assert refusal_status(PluginRefusal("x")) == 400
+    assert refusal_status(host_named) == 409
+    assert refusal_status(RuntimeError("x")) is None
+    client, _ae, _log, config = routed_server
+    assert client.post("/v1/audio/music", json={"prompt": "x", "provider": "typo"}).status_code == 400
+    config["music_backend"] = "typo"
+    assert client.post("/v1/audio/music", json={"prompt": "x"}).status_code == 409

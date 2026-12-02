@@ -280,6 +280,17 @@ def _make_multi_music_plugin_ep():
             priority=0,
         )
 
+        class _DeclaringMusic(_Music):
+            def provider_details(self, task=None):
+                return [{"provider_id": "stable-audio-3", "backend_id": "abstractmusic:stable-audio-3",
+                         "metadata": {"models": ["stabilityai/stable-audio-3-small-music"]}}]
+
+        registry.register_music_backend(
+            backend_id="abstractmusic:stable-audio-3",
+            factory=lambda owner: _DeclaringMusic(owner, "abstractmusic:stable-audio-3"),
+            priority=-1,
+        )
+
     return _FakeEntryPoint(register)
 
 
@@ -924,7 +935,9 @@ def test_output_music_backend_model_mismatch_fails_with_clear_error(monkeypatch)
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_multi_music_plugin_ep()]))
 
     llm = _FakeProvider()
-    with pytest.raises(Exception, match="cannot run Stable Audio 3 models"):
+    # The model is declared by another registered backend (its plugin says so), so the
+    # named backend is refused by name: no table of model families in AbstractCore.
+    with pytest.raises(Exception, match="does not run model 'stabilityai/stable-audio-3-small-music'.*abstractmusic:stable-audio-3"):
         llm.generate(
             text="ambient pads",
             output={

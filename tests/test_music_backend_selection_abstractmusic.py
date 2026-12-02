@@ -360,7 +360,7 @@ def test_server_reports_the_backend_and_model_that_ran_in_headers(server):
 
 @pytest.mark.parametrize(
     "body, status",
-    [({"provider": "minimax"}, 400), ({"model": "org/not-a-music-model"}, 501), ({"provider": "acestep", "model": MINIMAX_8BIT}, None)],
+    [({"provider": "minimax"}, 400), ({"model": "org/not-a-music-model"}, 400), ({"provider": "acestep", "model": MINIMAX_8BIT}, 400)],
 )
 def test_server_route_refuses_what_selects_nothing(server, body, status):
     client, log = server

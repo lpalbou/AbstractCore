@@ -164,9 +164,14 @@ class AbstractCoreInterface(ABC):
             if isinstance(mb, str) and mb.strip():
                 merged_prefs["music"] = mb.strip()
                 pref_sources["music"] = "music_backend"
-            elif mb is not None and not isinstance(mb, str):
+            elif mb is not None and mb != "":
                 # Ignoring it would let the default backend serve a host that named another.
-                raise ValueError(f"music_backend must be a backend id or short name (a string), got {type(mb).__name__} {mb!r}.")
+                from ..capabilities.backend_selectors import NAMED_BY_HOST, BackendSelectorError
+
+                raise BackendSelectorError(
+                    capability="music", selector=repr(mb), named_by=NAMED_BY_HOST, named_by_source="music_backend",
+                    message=f"music_backend must be a backend id or short name (a non-blank string), got {type(mb).__name__} {mb!r}.",
+                )
 
             # A configured music model with no stated backend selects the ONE
             # registered backend that declares it (`select_backend_id`); a model
@@ -181,18 +186,29 @@ class AbstractCoreInterface(ABC):
             if isinstance(mm, str) and mm.strip():
                 preferred_models["music"] = mm.strip()
             elif mm is not None and not isinstance(mm, str):
-                raise ValueError(f"music_model_id must be a model id (a string), got {type(mm).__name__} {mm!r}.")
+                from ..capabilities.backend_selectors import NAMED_BY_HOST, ModelSelectorError
+
+                raise ModelSelectorError(
+                    capability="music", model=repr(mm), named_by=NAMED_BY_HOST, named_by_source="music_model_id",
+                    message=f"music_model_id must be a model id (a string), got {type(mm).__name__} {mm!r}.",
+                )
 
             # Per-instance explicit preferences — highest precedence. Passed as written: the
             # registry refuses an unknown capability key ("Music") and a non-string value by
             # name; None or "" means "no preference" for that capability.
             if explicit_prefs is not None and not isinstance(explicit_prefs, Mapping):
-                raise ValueError(
-                    "capabilities_preferred_backends must be a mapping {capability: backend}, "
-                    f"got {type(explicit_prefs).__name__}."
+                from ..capabilities.backend_selectors import NAMED_BY_HOST, BackendSelectorError
+
+                raise BackendSelectorError(
+                    capability="unknown", selector=repr(explicit_prefs), named_by=NAMED_BY_HOST,
+                    named_by_source="capabilities_preferred_backends",
+                    message=(
+                        "capabilities_preferred_backends must be a mapping {capability: backend}, "
+                        f"got {type(explicit_prefs).__name__}."
+                    ),
                 )
             for k, v in dict(explicit_prefs or {}).items():
-                if v is None or (isinstance(v, str) and not v.strip()):
+                if v is None or v == "":
                     continue
                 merged_prefs[k] = v
                 pref_sources[k] = f"capabilities_preferred_backends[{k!r}]"
@@ -212,24 +228,15 @@ class AbstractCoreInterface(ABC):
         return self._capability_registry
 
     def _canonicalize_music_preference(self) -> None:
-        """Hand the music plugin the registered id AbstractCore resolved the host's music
-        preference to (`minimax-music3` -> `abstractmusic:minimax-music3`), in the
-        registry and in this instance's own config keys (`music_backend`,
-        `capabilities_preferred_backends['music']`).
-
-        AbstractMusic <= 0.2.1 reads those keys itself and refuses any call routed to
-        another backend (a request's `provider`, a request's model) when the value is
-        not already a full registered id, with a message saying AbstractCore "fell back",
-        which is then false. A preference that selects nothing is left as written: the
-        registry refuses it by name.
-        """
+        """Write the registered id the registry resolved the host's music preference to
+        (`CapabilityRegistry._canonicalize_preferences`) back into this instance's own
+        config keys (`music_backend`, `capabilities_preferred_backends['music']`), which
+        AbstractMusic <= 0.2.1 reads itself. A preference that selects nothing is left
+        as written: the registry refuses it by name."""
         registry = self._capability_registry
         resolved = registry.preferred_backend_id("music") if registry is not None else None
-        if not resolved:
-            return
-        registry._preferred_backends["music"] = resolved
         config = getattr(self, "config", None)
-        if not isinstance(config, dict):
+        if not resolved or not isinstance(config, dict):
             return
         if isinstance(config.get("music_backend"), str) and config["music_backend"].strip():
             config["music_backend"] = resolved

@@ -19937,23 +19937,60 @@ synonym of `provider` everywhere (`llm.music.generate(...)`, `output={"modality"
 ...}`, the `/v1/audio/music` body; two that name different backends are refused), and
 `music_backend` is refused as a request field (it is the host's configuration key).
 
-What a music request names wins over what the host stores. Order: the request's
-`provider` / `backend`; else the request's `model`, which selects the one registered
-backend that declares it whatever the host's preference (the preference only picks
-among several declaring backends, or receives a checkpoint no backend declares); else
-the host's backend preference (`music_backend`, a stored `output.music` route); else
-the host's `music_model_id`, which selects its declaring backend
-(`create_llm(..., music_model_id="AbstractFramework/minimax-music3-8bit")` selects
-`abstractmusic:minimax-music3`); else the highest-priority registered backend. What a
-backend declares is read from its plugin's discovery records (`provider_details`, else
-`list_models`), which list models whose weights are not downloaded yet, so such a model
-reaches its own backend and fails there with that backend's missing-weights error. A
-model no registered backend declares (with no preference to receive it), or that
-several declare, raises `CapabilityUnavailableError` naming the model and the declared
-models or the candidates. A request that names a backend and a model another backend
-declares is refused. `llm.capabilities.declared_models("music")` returns the
-declarations and `llm.capabilities.select_backend_id("music", backend=..., model=...)`
-the backend a call would use.
+One rule picks the backend of every call (`CapabilityRegistry.select_backend_id`): what
+the REQUEST names, then what the HOST was constructed with, then a stored route or the
+default; a lower level never overrides a higher one. In order: the request's `provider`
+/ `backend`; the request's `model`, which selects the one registered backend that
+declares it (several: the host's preference among them, else the route's); the host's
+backend preference (`music_backend=`, `capabilities_preferred_backends`,
+`set_preferred_backend`); the host's `music_model_id`, which selects its declaring
+backend (`create_llm(..., music_model_id="AbstractFramework/minimax-music3-8bit")`
+selects `abstractmusic:minimax-music3`); the configured `output.<modality>` route
+(music and scene3d: its provider, then its model, which goes along only to the route's
+own backend); the highest-priority registered backend. A name at the level that decides
+and selects nothing is refused by name, so a stale route never breaks a request that
+names its own backend. What a backend declares is read from its plugin's discovery
+records (`provider_details`, else `list_models`), which list models whose weights are
+not downloaded yet: such a model reaches its own backend and fails there with that
+backend's missing-weights error. A model no registered backend declares (and no host or
+route backend to receive it), or that several declare, raises `CapabilityUnavailableError`
+naming the model and the declared models or the candidates; a request that names a
+backend and a model another backend declares is refused. A selector that is not a string,
+or is blank, is refused (an empty string is "not named"); so are `backend_id`,
+`provider_id` and `engine`, and on the server a selector in the query string or a
+miscased field (`Provider`). A preference of None or "" means "no preference"; a
+non-string preference or an unknown capability key (`"Music"`) raises `ValueError`.
+`llm.capabilities.declared_models("music")` returns the declarations,
+`llm.capabilities.select_backend_id("music", backend=..., model=...)` the backend a
+call would use, and `llm.capabilities.selection_problem("music")` why there is none.
+Discovery (`available_providers`, `list_models`, `list_operations`, the server's
+discovery routes) keeps answering with what is registered when a preference selects
+nothing, and reports it (`selection_error` in the server payloads); only generation
+refuses. Music behaviour is never read from the environment: `ABSTRACTMUSIC_BACKEND`,
+`ABSTRACTMUSIC_MODEL_ID` and their siblings are ignored and listed as
+`ignored_environment` in the server's music discovery payloads. The server's shared
+capability host is rebuilt when its configuration changes, so a route changed or
+removed while the server runs applies at once. `/{provider}/v1/scene3d/generations`
+follows the music route's rule: an unknown prefix is refused (400), and a prefix and a
+body `provider` that disagree are refused.
+
+**Refusals: a contract for plugin authors and hosts.** An exception that refuses the
+request as asked (the caller must change it; a host answers 4xx and never retries it)
+carries the attribute `request_refused = True`, and may carry `named_by` (`"request"`,
+`"host"` or `"stored_route"`: who named the refused value) and `named_by_source` (the
+argument or setting, when known: `provider`, `music_backend`,
+`preferred_backends['music']`, `output.music route`). In AbstractCore every selection
+refusal is a `BackendSelectorError` or a `ModelSelectorError`
+(`abstractcore.capabilities.backend_selectors`; both are `ValueError`s): an unknown or
+ambiguous name, a model no backend (or another backend) declares, two backends in
+disagreement, a non-string or blank selector, an unknown capability key. A wrapper that
+re-raises one (a `CapabilityUnavailableError`) carries the same three attributes and
+keeps it as `__cause__`. "No plugin installed" and "backend failed to initialize" are not
+refusals: they carry no `request_refused`. A plugin marks its own refusal classes with
+the same class attribute; AbstractCore reads the attribute, never a plugin's class names.
+The server answers a refusal with 400 when the request named the value, 409 when the
+server's own configuration did (`named_by` `host` or `stored_route`), and the message
+unchanged; anything else from generation is 5xx.
 
 What ran reaches the caller. A music result reports the backend that ran (never the
 default one) and keeps the backend's own report of the run in `GeneratedItem.metadata`

@@ -3686,9 +3686,15 @@ class BaseProvider(AbstractCoreInterface, ABC):
             )
 
         if spec.get("music_backend") is not None:
-            raise ValueError(
-                "Music output routing uses `provider` (or its synonym `backend`) as the backend selector; "
-                "`music_backend` is the host's configuration key, not a request selector."
+            from ..capabilities.backend_selectors import NAMED_BY_REQUEST, BackendSelectorError
+
+            raise BackendSelectorError(
+                capability="music", selector=repr(spec.get("music_backend")), named_by=NAMED_BY_REQUEST,
+                named_by_source="music_backend",
+                message=(
+                    "Music output routing uses `provider` (or its synonym `backend`) as the backend selector; "
+                    "`music_backend` is the host's configuration key, not a request selector."
+                ),
             )
 
         # No format named: none is sent, and the backend's own default applies (ElevenLabs

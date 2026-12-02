@@ -30,25 +30,53 @@ from __future__ import annotations
 from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
 
+#: Who named a refused value (`named_by` of a selection refusal).
+NAMED_BY_REQUEST = "request"
+NAMED_BY_HOST = "host"
+NAMED_BY_STORED_ROUTE = "stored_route"
+
+
 class BackendSelectorError(ValueError):
-    """A selector names no registered backend, or more than one.
+    """A selection refusal: the call names no registered backend, or more than one, or
+    names it in a form that is refused (a non-string or blank selector, two backends in
+    disagreement, an unknown capability key).
+
+    THE REFUSAL CONTRACT (for hosts and plugins): an exception that refuses the request
+    as asked carries `request_refused = True` (the caller must change the request: a
+    4xx, never retried), `named_by` (`"request"`, `"host"` or `"stored_route"`: who named
+    the refused value) and `named_by_source` (the argument or setting, when known:
+    `provider`, `music_backend`, `preferred_backends['music']`, `output.music route`).
+    A wrapper that re-raises it carries the same three attributes and keeps it as
+    `__cause__` (`refusal_attributes`). Plugins mark their own refusal classes with the
+    same attribute; AbstractCore reads the attribute, never a plugin's class names.
 
     `registered` is every registered backend id for the capability (sorted);
-    `candidates` is non-empty only for an ambiguous short name.
+    `candidates` is non-empty only for an ambiguous name. `message` replaces the
+    default sentence for a refusal of the selector's form.
     """
+
+    request_refused = True
 
     def __init__(
         self,
         *,
         capability: str,
         selector: str,
-        registered: Sequence[str],
+        registered: Sequence[str] = (),
         candidates: Sequence[str] = (),
+        message: Optional[str] = None,
+        named_by: Optional[str] = None,
+        named_by_source: Optional[str] = None,
     ) -> None:
         self.capability = str(capability or "").strip() or "unknown"
         self.selector = str(selector)
         self.registered = sorted(str(b) for b in registered)
         self.candidates = sorted(str(b) for b in candidates)
+        self.named_by = named_by
+        self.named_by_source = named_by_source
+        if message:
+            super().__init__(message)
+            return
         if self.candidates:
             message = (
                 f"{self.selector!r} matches more than one registered {self.capability} backend "
@@ -57,6 +85,19 @@ class BackendSelectorError(ValueError):
         else:
             message = f"{self.selector!r} is not a registered {self.capability} backend."
         super().__init__(f"{message} {registered_backends_sentence(self.capability, self.registered)}")
+
+
+def refusal_attributes(error: BaseException) -> dict:
+    """`{"request_refused", "named_by", "named_by_source"}` of a selection refusal, to set on
+    a wrapper that re-raises it; {} for anything that is not a refusal."""
+
+    if getattr(error, "request_refused", False) is not True:
+        return {}
+    return {
+        "request_refused": True,
+        "named_by": getattr(error, "named_by", None),
+        "named_by_source": getattr(error, "named_by_source", None),
+    }
 
 
 def registered_backends_sentence(capability: str, registered: Iterable[str]) -> str:
@@ -84,8 +125,11 @@ def resolve_backend_selector(
     registered_ids: Iterable[str],
     *,
     aliases: Optional[Mapping[str, str]] = None,
+    named_by: Optional[str] = None,
+    named_by_source: Optional[str] = None,
 ) -> str:
-    """The registered backend id `selector` names, or `BackendSelectorError`.
+    """The registered backend id `selector` names, or `BackendSelectorError` (carrying
+    `named_by` / `named_by_source`).
 
     See the module docstring for the rule. `aliases` maps a normalized alias to
     a full backend id; it is consulted only after the exact and short-name
@@ -95,7 +139,7 @@ def resolve_backend_selector(
     registered: List[str] = [str(b) for b in registered_ids if isinstance(b, str) and b.strip()]
     raw = selector.strip() if isinstance(selector, str) else ""
     if not raw:
-        raise BackendSelectorError(capability=capability, selector=str(selector), registered=registered)
+        raise BackendSelectorError(capability=capability, selector=str(selector), registered=registered, named_by=named_by, named_by_source=named_by_source)
 
     # Every registered id the selector can name: the ids equal to it after
     # normalization, and (for a name without ':') the ids whose name part equals
@@ -114,37 +158,49 @@ def resolve_backend_selector(
     if len(candidates) == 1:
         return candidates[0]
     if len(candidates) > 1:
-        raise BackendSelectorError(capability=capability, selector=raw, registered=registered, candidates=candidates)
+        raise BackendSelectorError(capability=capability, selector=raw, registered=registered, candidates=candidates, named_by=named_by, named_by_source=named_by_source)
 
     if aliases:
         target = aliases.get(text)
         if isinstance(target, str) and target in registered:
             return target
 
-    raise BackendSelectorError(capability=capability, selector=raw, registered=registered)
+    raise BackendSelectorError(capability=capability, selector=raw, registered=registered, named_by=named_by, named_by_source=named_by_source)
 
 
 class ModelSelectorError(ValueError):
-    """A model is declared by no registered backend, or by more than one.
+    """A selection refusal about a model: declared by no registered backend, by more than
+    one, or by another backend than the one named (`message`). Same refusal contract as
+    `BackendSelectorError` (`request_refused`, `named_by`, `named_by_source`).
 
     `declared` maps every backend that declared models to those models;
     `candidates` is non-empty only when several backends declare the model.
     """
+
+    request_refused = True
 
     def __init__(
         self,
         *,
         capability: str,
         model: str,
-        declared: Mapping[str, Sequence[str]],
+        declared: Optional[Mapping[str, Sequence[str]]] = None,
         candidates: Sequence[str] = (),
         problems: Optional[Mapping[str, str]] = None,
+        message: Optional[str] = None,
+        named_by: Optional[str] = None,
+        named_by_source: Optional[str] = None,
     ) -> None:
         self.capability = str(capability or "").strip() or "unknown"
         self.model = str(model)
-        self.declared = {str(b): sorted(str(m) for m in models) for b, models in sorted(declared.items())}
+        self.declared = {str(b): sorted(str(m) for m in models) for b, models in sorted((declared or {}).items())}
         self.candidates = sorted(str(b) for b in candidates)
         self.problems = {str(b): str(p) for b, p in sorted((problems or {}).items())}
+        self.named_by = named_by
+        self.named_by_source = named_by_source
+        if message:
+            super().__init__(message)
+            return
         if self.candidates:
             message = (
                 f"Model {self.model!r} is declared by more than one registered {self.capability} backend "
@@ -185,6 +241,8 @@ def resolve_model_backend(
     declared: Mapping[str, Iterable[str]],
     *,
     problems: Optional[Mapping[str, str]] = None,
+    named_by: Optional[str] = None,
+    named_by_source: Optional[str] = None,
 ) -> str:
     """The ONE backend id in `declared` ({backend_id: [model ids]}) that declares `model`.
 
@@ -202,11 +260,15 @@ def resolve_model_backend(
         if len(exact) == 1:
             return exact[0]
         if len(exact) > 1:
-            raise ModelSelectorError(capability=capability, model=text, declared=table, candidates=exact, problems=problems)
-    raise ModelSelectorError(capability=capability, model=str(model), declared=table, problems=problems)
+            raise ModelSelectorError(capability=capability, model=text, declared=table, candidates=exact, problems=problems, named_by=named_by, named_by_source=named_by_source)
+    raise ModelSelectorError(capability=capability, model=str(model), declared=table, problems=problems, named_by=named_by, named_by_source=named_by_source)
 
 
 __all__ = [
+    "NAMED_BY_HOST",
+    "NAMED_BY_REQUEST",
+    "NAMED_BY_STORED_ROUTE",
+    "refusal_attributes",
     "BackendSelectorError",
     "ModelSelectorError",
     "backends_declaring_model",

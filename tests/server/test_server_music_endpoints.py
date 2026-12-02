@@ -428,7 +428,10 @@ def test_a_selected_backend_that_is_not_registered_never_falls_back(client, monk
     )
     _reset_audio_core(monkeypatch)
     resp = client.post("/diffusers/v1/audio/music", json={"prompt": "x"}, headers={"X-AbstractCore-Provider-API-Key": "sk-caller-own"})
-    assert resp.status_code == 501, resp.text[:200]
+    # The request names a backend this install does not register: the request is refused
+    # as asked (`request_refused`, 400), with the install hint in the message.
+    assert resp.status_code == 400, resp.text[:200]
+    assert "pip install -U abstractcore" in resp.text
     assert calls == []
 
 

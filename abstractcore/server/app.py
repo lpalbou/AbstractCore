@@ -8314,6 +8314,24 @@ def list_capability_plugins(http_request: Request):
         return _capability_error_response(e, operation="capabilities")
 
 
+def _selection_report(registry: Any, capability: str) -> Dict[str, Any]:
+    """What a discovery payload adds about selection: the stated preference that selects
+    no registered backend (`selection_error`: name, source, registered backends), and the
+    music environment variables that are set but read by nothing (`ignored_environment`).
+    Discovery keeps answering with what is registered; only generation refuses."""
+    out: Dict[str, Any] = {}
+    problem = registry.selection_problem(capability) if hasattr(registry, "selection_problem") else None
+    if problem:
+        out["selection_error"] = problem
+    if capability == "music":
+        from .audio_endpoints import ignored_music_environment
+
+        ignored = ignored_music_environment()
+        if ignored:
+            out["ignored_environment"] = ignored
+    return out
+
+
 @app.get(
     "/v1/capabilities/{capability}/providers",
     tags=["capabilities"],
@@ -8333,6 +8351,7 @@ def list_capability_providers(
             "capability": capability,
             "task": task,
             "providers": registry.available_providers(capability, task=task),
+            **_selection_report(registry, capability),
         }
     except Exception as e:
         return _capability_error_response(e, operation="capability_providers")
@@ -8359,6 +8378,7 @@ def list_capability_models(
             "task": task,
             "provider": provider,
             "models": registry.list_models(capability, task=task, provider=provider),
+            **_selection_report(registry, capability),
         }
     except Exception as e:
         return _capability_error_response(e, operation="capability_models")
@@ -8381,6 +8401,7 @@ def list_music_providers(
             "capability": "music",
             "task": task,
             "providers": registry.available_providers("music", task=task),
+            **_selection_report(registry, "music"),
         }
     except Exception as e:
         return _capability_error_response(e, operation="music_providers")
@@ -8406,6 +8427,7 @@ def list_music_models(
             "task": task,
             "provider": provider,
             "models": registry.list_models("music", task=task, provider=provider),
+            **_selection_report(registry, "music"),
         }
     except Exception as e:
         return _capability_error_response(e, operation="music_models")
@@ -8433,6 +8455,7 @@ def list_music_provider_details(
             "capability": "music",
             "task": task,
             "provider_details": registry.music.provider_details(task=task),
+            **_selection_report(registry, "music"),
         }
     except Exception as e:
         return _capability_error_response(e, operation="music_provider_details")

@@ -24,7 +24,9 @@ class _EntryPoints:
         return []
 
 
-def test_server_capability_routes_use_music_env_backend(monkeypatch):
+def test_server_capability_routes_ignore_the_music_env_backend(monkeypatch):
+    """Environment variables carry credentials only (owner rule): ABSTRACTMUSIC_BACKEND
+    selected the music backend up to 2.41.0; now it is ignored and the default serves."""
     def register(registry):
         class _Music:
             backend_id = "abstractmusic:diffusers"
@@ -55,4 +57,6 @@ def test_server_capability_routes_use_music_env_backend(monkeypatch):
     response = TestClient(app).get("/v1/capabilities")
 
     assert response.status_code == 200
-    assert response.json()["status"]["capabilities"]["music"]["selected_backend"] == "abstractmusic:diffusers"
+    assert response.json()["status"]["capabilities"]["music"]["selected_backend"] == "abstractmusic:acestep"
+    assert "music_backend" not in audio_endpoints._capability_config()
+    assert audio_endpoints.ignored_music_environment() == ["ABSTRACTMUSIC_BACKEND"]
