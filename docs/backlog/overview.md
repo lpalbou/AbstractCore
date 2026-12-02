@@ -10,14 +10,22 @@ Use this file as the entry point for planning status, recommended next work, and
 ## Counts
 
 - Planned: 33
-- Proposed: 30
-- Completed: 53
+- Proposed: 31
+- Completed: 54
 - Deprecated: 6
 - Recurrent: 0
 
 2026-12-03: added proposed [1372](proposed/1372_server_load_time_music_options_should_be_configuration_not_per_request_cores.md): load-time music options chosen per request build one capability each (a caller key with nothing named rebuilds the local default per request); make them server configuration.
 
 2026-12-03: added proposed [1371](proposed/1371_a_registered_backend_states_what_an_explicit_download_fetches.md): a registered backend states per declared model what an explicit download fetches (`repo_id`, optional `allow_patterns`, `revision`), so `abstractcore models download` can fetch MiniMax-Music3's partial repository without a hard-coded name; today it refuses.
+
+2026-12-02: added proposed `1370` (a music backend registered by a plugin, listed as installed and usable, cannot be
+named by a request because `abstractcore/capabilities/music_selectors.py` keeps a fixed list of six; and a host given its
+short name falls back with no error to the highest-priority backend, which can be a remote provider; found by the
+AbstractMusic session with its MiniMax-Music3 backend). Filed first in the root repository's backlog the same morning and
+moved here on the owner's word that each package keeps its own backlog; the number is global across the framework's
+repositories. Recounted by folder (`find <state> -name '*.md'`, README excluded) when this record landed after 1371/1372:
+planned 33, proposed 31, completed 54 (54 files where 53 were recorded — drift found, corrected here; no file moved).
 
 2026-11-08: added planned `0884` (release 2.35.0 carrying the unreachable-endpoint, MCP handshake, speculation-default
 and tool-description patch series that is on main unreleased; the runtime and gateway floors wait for it) and proposed
@@ -211,6 +219,7 @@ Completed in 2.31.0: [0856 — streaming MCP wire-alias restoration](completed/0
 
 | Item | Promotion criteria |
 | --- | --- |
+| `proposed/1370_music_backends_registered_by_a_plugin_cannot_be_chosen_per_request_and_a_short_name_falls_back_in_silence.md` | Promote when the operator decides how the AbstractMusic session's patch is applied (after pull request #58 or on its own branch), or when a plugin backend must be selectable per request; the patch is wider than the item and not yet adversarially reviewed. |
 | `proposed/0885_tool_parameters_that_name_environment_variables.md` | Promote with the next comms-tools change or when the gateway exposes Twilio/Telegram settings. |
 | `proposed/0879_adr_0011_enforcement_tests_and_status.md` | Promote with the next residency/concurrency change or before a release wave touching `gguf_slots.py`. |
 | `proposed/0837_delegated_sight_session_route_and_first_run_seeding.md` | Core half (option B, session route) shipped with `0825`; option A (tool-result media refs) belongs to runtime and gateway. |
