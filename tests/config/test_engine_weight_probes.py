@@ -101,13 +101,13 @@ HF_ENGINE_CASES = [
     pytest.param("audiodit", "meituan-longcat/LongCat-AudioDiT-1B", "meituan-longcat/LongCat-AudioDiT-1B", id="audiodit"),
     pytest.param("omnivoice", "k2-fsa/OmniVoice", "k2-fsa/OmniVoice", id="omnivoice"),
     pytest.param("qwen3-tts", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", id="qwen3-tts"),
-    pytest.param("stable-audio-3", "stabilityai/stable-audio-3-medium", "stabilityai/stable-audio-3-medium", id="stable-audio-3"),
-    pytest.param("stable-audio", "stabilityai/stable-audio-open-small", "stabilityai/stable-audio-open-small", id="stable-audio"),
-    pytest.param("acestep", "ACE-Step/acestep-v15-xl-turbo-diffusers", "ACE-Step/acestep-v15-xl-turbo-diffusers", id="acestep"),
-    pytest.param("triposr", "stabilityai/TripoSR", "stabilityai/TripoSR", id="triposr"),
-    pytest.param("trellis2", "microsoft/TRELLIS.2-4B", "microsoft/TRELLIS.2-4B", id="trellis2"),
-    pytest.param("abstract3d:step1x-local", "stepfun-ai/Step1X-3D", "stepfun-ai/Step1X-3D", id="step1x"),
-    pytest.param("hunyuan3d", "tencent/Hunyuan3D-2.1", "tencent/Hunyuan3D-2.1", id="hunyuan3d"),
+    pytest.param("stable-audio-3", "stabilityai/stable-audio-3-medium", "stabilityai/stable-audio-3-medium", marks=_needs("abstractmusic"), id="stable-audio-3"),
+    pytest.param("stable-audio", "stabilityai/stable-audio-open-small", "stabilityai/stable-audio-open-small", marks=_needs("abstractmusic"), id="stable-audio"),
+    pytest.param("acestep", "ACE-Step/acestep-v15-xl-turbo-diffusers", "ACE-Step/acestep-v15-xl-turbo-diffusers", marks=_needs("abstractmusic"), id="acestep"),
+    pytest.param("triposr", "stabilityai/TripoSR", "stabilityai/TripoSR", marks=_needs("abstract3d"), id="triposr"),
+    pytest.param("trellis2", "microsoft/TRELLIS.2-4B", "microsoft/TRELLIS.2-4B", marks=_needs("abstract3d"), id="trellis2"),
+    pytest.param("abstract3d:step1x-local", "stepfun-ai/Step1X-3D", "stepfun-ai/Step1X-3D", marks=_needs("abstract3d"), id="step1x"),
+    pytest.param("hunyuan3d", "tencent/Hunyuan3D-2.1", "tencent/Hunyuan3D-2.1", marks=_needs("abstract3d"), id="hunyuan3d"),
     pytest.param("sdcpp", "FLUX.2-dev", "city96/FLUX.2-dev-gguf", marks=_needs("abstractvision"), id="sdcpp-preset"),
     pytest.param("mlx-gen", "klein-4b", "AbstractFramework/flux.2-klein-4b-4bit", marks=_needs("abstractvision"), id="mlx-gen-preset"),
 ]
@@ -223,6 +223,7 @@ def test_cloning_engines_answer_from_their_own_folder(offline, provider, folder,
 
 @pytest.mark.parametrize("provider", ["elevenlabs-music", "acemusic", "abstractmusic:elevenlabs-music"])
 def test_remote_music_services_are_remote(offline, provider):
+    pytest.importorskip("abstractmusic")  # the plugin registers them (it needs Python 3.10+)
     presence = mm.probe(provider, "elevenlabs/music_v1")
     assert presence.status == mm.PRESENCE_NOT_APPLICABLE
     assert presence.summary_text() == "Served remotely."
@@ -285,7 +286,8 @@ def _route_provider_inventory():
     for info in CapabilityRegistry(object()).list_backend_infos():
         if info.capability in ("music", "scene3d"):
             ids.update({info.backend_id, info.backend_id.rsplit(":", 1)[-1]})
-    ids.update(SCENE3D_BACKEND_ALIASES)
+    if importlib.util.find_spec("abstract3d") is not None:
+        ids.update(SCENE3D_BACKEND_ALIASES)  # an alias selects a backend only where abstract3d registers it
     ids.update({"openai", "openai-compatible", "huggingface", "mlx-gen", "mflux", "sdcpp", "diffusers"})  # image / video
     ids.update({"lmstudio", "ollama", "mlx", "mlx-vlm", "huggingface", "vllm", "openrouter", "portkey", "anthropic"})  # text, embedding, rerank
     return sorted(ids)
