@@ -112,13 +112,16 @@ def test_env_only_survives_when_no_config(clean_env, monkeypatch):
 
 
 def test_env_only_key_flagged_when_config_present(clean_env, monkeypatch, caplog):
-    # config sets the STT route; env sets a music tuning key with no config home.
+    # config sets the STT route; env sets a voice key with no config home (voice keeps its
+    # deprecated env path), and a music key, which is never read from the environment.
+    monkeypatch.setenv("ABSTRACTVOICE_TTS_DELIVERY_MODE", "stream")
     monkeypatch.setenv("ABSTRACTMUSIC_GUIDANCE_SCALE", "7.5")
     _patch_config_routes(monkeypatch, {"input.voice": {"provider": "whisper", "model": "base"}})
     with caplog.at_level(logging.WARNING):
         cfg = ae._capability_config()
     assert cfg["voice_stt_engine"] == "whisper"
-    assert cfg["music_guidance_scale"] == "7.5", "env-only key survives (no silent break)"
+    assert cfg["voice_tts_delivery_mode"] == "stream", "env-only key survives (no silent break)"
+    assert "music_guidance_scale" not in cfg, "music behaviour is never read from the environment"
     assert any("still sourced from env" in r.getMessage() for r in caplog.records)
 
 
@@ -131,11 +134,13 @@ def test_route_options_pass_through_as_plugin_kwargs(clean_env, monkeypatch):
     assert cfg["voice_tts_delivery_mode"] == "stream", "route options must reach the plugin kwargs"
 
 
-def test_music_route_maps_backend_and_model(clean_env, monkeypatch):
+def test_music_route_is_not_copied_into_host_keys(clean_env, monkeypatch):
+    """The output.music route is applied once, by the capability registry, as the stored-route
+    level (`CapabilityRegistry.select`); copying it into `music_backend` / `music_model_id`
+    made it a host setting that refused every request naming another backend."""
     _patch_config_routes(monkeypatch, {"output.music": {"provider": "acemusic", "model": "ace-v15"}})
     cfg = ae._capability_config()
-    assert cfg["music_backend"] == "acemusic"
-    assert cfg["music_model_id"] == "ace-v15"
+    assert "music_backend" not in cfg and "music_model_id" not in cfg
 
 
 def test_config_read_failure_degrades_to_env(clean_env, monkeypatch):

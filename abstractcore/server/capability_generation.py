@@ -27,6 +27,11 @@ _VIDEO_REQUEST_OPTIONS = ("cancel_event", *REQUEST_OPTION_FIELDS)
 class ServerCapabilityProvider(BaseProvider):
     """Minimal provider that delegates non-text outputs to capability facades."""
 
+    # No text model (its text "generation" echoes the prompt): capability plugins are offered
+    # no host text service (`capabilities.host.host_offers_text_generation`), so a plugin that
+    # would plan with one (AbstractMusic's planner) uses its own deterministic path.
+    host_text_generation_available = False
+
     def __init__(
         self,
         *,

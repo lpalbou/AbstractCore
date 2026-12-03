@@ -4,7 +4,7 @@ description: Write Python integrations and operate AbstractCore through create_l
 license: MIT
 compatibility: Python 3.9+. Remote inference needs a reachable endpoint and its credentials. MLX needs Apple silicon; local engines require the apple or gpu install setting. Models must be downloaded explicitly.
 metadata:
-  package-version: "2.41.0"
+  package-version: "2.42.0"
 ---
 
 # AbstractCore
@@ -183,6 +183,7 @@ Python, shell text or an arbitrary function name.
 
 ## Rules and sharp edges
 
+- **Capability backends (music, 3D) are named, never guessed**: choose one by the name its plugin registers (`provider="minimax-music3"` or the full id `abstractmusic:minimax-music3`) per request, or as the host's preference (`create_llm(..., music_backend=...)`); a model named alone (`model=...`) selects the backend that declares it. Precedence: the request, then the host, then the configured `output.<modality>` route, then the highest priority. A name that selects nothing raises `CapabilityUnavailableError` listing the registered backends; no other backend runs. An error with `request_refused = True` means the request or the settings must change: do not retry it (`abstractcore.capabilities.backend_selectors.refusal_attributes(error)` reads who named the value). The result's `backend_id` and `model` say what ran.
 - Inference on hosted providers can incur charges; model downloads consume disk/network;
   local inference and generated media can take minutes and hold substantial memory. Inspect
   configuration, model IDs, catalog fit and dry-run plans first. Obtain user authorization for

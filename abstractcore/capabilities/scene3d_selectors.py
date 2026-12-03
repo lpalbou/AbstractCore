@@ -1,21 +1,15 @@
 """Scene3D backend selector helpers.
 
-These helpers are intentionally dependency-light so they can be reused by:
-- local library-mode generation (`llm.generate(..., output={"modality": "scene3d", ...})`)
-- direct Python capability calls (`llm.scene3d.generate(...)`)
+What a selector selects is decided by the backends that are REGISTERED
+(`backend_selectors.resolve_backend_selector`); the table below is the aliases
+abstract3d accepts. An alias selects its target only when that target is registered.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Iterable
 
-
-SCENE3D_BACKEND_IDS = {
-    "abstract3d:triposr",
-    "abstract3d:step1x-local",
-    "abstract3d:hunyuan3d21-local",
-    "abstract3d:trellis2-local",
-}
+from .backend_selectors import resolve_backend_selector
 
 SCENE3D_BACKEND_ALIASES = {
     "triposr": "abstract3d:triposr",
@@ -32,31 +26,14 @@ SCENE3D_BACKEND_ALIASES = {
 }
 
 
-def _selector_text(value: Any) -> Optional[str]:
-    if isinstance(value, str) and value.strip():
-        return value.strip().lower().replace("_", "-")
-    return None
+def resolve_scene3d_backend_id(selector: Any, *, registered_ids: Iterable[str]) -> str:
+    """The registered scene3d backend id `selector` names (full id, short name, or an alias
+    of `SCENE3D_BACKEND_ALIASES` whose target is registered), or `BackendSelectorError`."""
 
-
-def resolve_scene3d_backend_id(*values: Any, allow_unknown: bool = False) -> Optional[str]:
-    """Resolve exact scene3d backend selectors into a concrete plugin backend_id."""
-
-    for value in values:
-        text = _selector_text(value)
-        if not text:
-            continue
-        if text in SCENE3D_BACKEND_IDS:
-            return text
-        alias = SCENE3D_BACKEND_ALIASES.get(text)
-        if alias:
-            return alias
-        if allow_unknown:
-            return text
-    return None
+    return resolve_backend_selector("scene3d", selector, list(registered_ids), aliases=SCENE3D_BACKEND_ALIASES)
 
 
 __all__ = [
     "SCENE3D_BACKEND_ALIASES",
-    "SCENE3D_BACKEND_IDS",
     "resolve_scene3d_backend_id",
 ]

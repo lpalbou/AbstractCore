@@ -204,6 +204,7 @@ def _make_plugin_ep():
                 self.owner.plugin_calls.append(("t2m", prompt, lyrics, format, kwargs))
                 return b"music-bytes"
 
+
         class _Scene3d:
             backend_id = "fake-scene3d"
 
@@ -234,6 +235,8 @@ def _make_plugin_ep():
         registry.register_music_backend(
             backend_id="fake-music", factory=lambda owner: _Music(owner)
         )
+        # The model a request names selects the backend that declares it.
+        registry.declare_models("music", "fake-music", ["ACE-Step/acestep-v15-xl-turbo-diffusers"])
         registry.register_scene3d_backend(
             backend_id="fake-scene3d", factory=lambda owner: _Scene3d(owner)
         )
@@ -274,6 +277,14 @@ def _make_multi_music_plugin_ep():
             factory=lambda owner: _Music(owner, "abstractmusic:stable-audio"),
             priority=0,
         )
+
+        registry.register_music_backend(
+            backend_id="abstractmusic:stable-audio-3",
+            factory=lambda owner: _Music(owner, "abstractmusic:stable-audio-3"),
+            priority=-1,
+        )
+        registry.declare_models("music", "abstractmusic:stable-audio", ["stabilityai/stable-audio-open-small"])
+        registry.declare_models("music", "abstractmusic:stable-audio-3", ["stabilityai/stable-audio-3-small-music"])
 
     return _FakeEntryPoint(register)
 
@@ -919,7 +930,9 @@ def test_output_music_backend_model_mismatch_fails_with_clear_error(monkeypatch)
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_multi_music_plugin_ep()]))
 
     llm = _FakeProvider()
-    with pytest.raises(Exception, match="cannot run Stable Audio 3 models"):
+    # The model is declared by another registered backend (its plugin says so), so the
+    # named backend is refused by name: no table of model families in AbstractCore.
+    with pytest.raises(Exception, match="does not run model 'stabilityai/stable-audio-3-small-music'.*abstractmusic:stable-audio-3"):
         llm.generate(
             text="ambient pads",
             output={
@@ -932,14 +945,19 @@ def test_output_music_backend_model_mismatch_fails_with_clear_error(monkeypatch)
 
 
 @pytest.mark.basic
-def test_output_music_rejects_legacy_backend_fields(fake_plugins):
+def test_output_music_backend_is_a_synonym_of_provider_and_music_backend_is_refused(monkeypatch):
+    """`backend` selects like `provider` on every music path (library, facade, server);
+    `music_backend` is the host's configuration key and stays refused as a request field."""
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_multi_music_plugin_ep()]))
     llm = _FakeProvider()
 
-    with pytest.raises(ValueError, match="provider.*backend selector"):
-        llm.generate(
-            text="ambient pads",
-            output={"modality": "music", "backend": "stable-audio", "format": "wav"},
-        )
+    resp = llm.generate(text="ambient pads", output={"modality": "music", "backend": "stable-audio", "format": "wav"})
+    assert resp.outputs["music"][0].backend_id == "abstractmusic:stable-audio"
+
+    from abstractcore.capabilities.errors import CapabilityUnavailableError
+
+    with pytest.raises(CapabilityUnavailableError, match="music_backend"):
+        llm.generate(text="ambient pads", output={"modality": "music", "music_backend": "stable-audio"})
 
 
 @pytest.mark.basic

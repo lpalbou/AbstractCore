@@ -701,6 +701,14 @@ def probe(provider: Any, model: Any, *, base_url: Optional[str] = None) -> Model
     localhost HTTP GET with a 3s timeout, or one directory listing.
     """
 
+    # One call reads the registered capability backends (and a music plugin's
+    # declarations) once, not once per question it asks; a lone probe keeps no
+    # state after it returns.
+    with presence_sweep():
+        return _probe(provider, model, base_url=base_url)
+
+
+def _probe(provider: Any, model: Any, *, base_url: Optional[str] = None) -> ModelPresence:
     pid = _engine_provider_id(_provider_id(provider))
     artifact = str(model or "").strip()
     if not pid:
@@ -1122,11 +1130,19 @@ def _probe_supertonic(artifact: str) -> ModelPresence:
 #   piper               AbstractVoice's PIPER_MODELS + its voice folder  ~/.piper/models
 #   f5-tts, chroma      AbstractVoice's cloning engines' own predicate   ~/.cache/abstractvoice/...
 #   stable-audio(-3),
-#   acestep             the id IS the repo (abstractmusic requires one)  HF cache
+#   acestep, diffusers,
+#   minimax-music3      the id IS the repo (abstractmusic requires one;  HF cache
+#                       MiniMax-Music3 is MiniMaxAI/MiniMax-Music3, ~28.6 GB);
+#                       every local backend abstractmusic REGISTERS, read
+#                       from the registry, not from a list kept here. For a
+#                       model the backend DECLARES, the plugin's own verdict
+#                       (`cached_models`) decides (`_probe_music_backend`):
+#                       MiniMax-Music3 is downloaded in part by design
 #   sdcpp               AbstractVision's GGUF presets, or a local file   HF cache / file
 #   mlx-gen, mflux      AbstractVision's presets for a non-repo alias    HF cache
 #   triposr, trellis2,
-#   step1x, hunyuan3d   core's scene3d selectors; the id IS the repo     HF cache
+#   step1x, hunyuan3d   the registered abstract3d backends and their     HF cache
+#                       aliases; the id IS the repo
 #
 # Hugging Face storage is then judged by `_probe_huggingface` -- the SAME
 # reader every other HF-backed route uses (interrupted downloads, links to
@@ -1148,8 +1164,8 @@ _ENGINE_PROVIDER_ALIASES: Dict[str, str] = {
     "open-f5": "f5-tts",
 }
 
-# Remote music services (abstractmusic backends that run elsewhere).
-_REMOTE_MUSIC_BACKENDS = frozenset({"acemusic", "elevenlabs-music"})
+# Remote music services: the registered music backends whose own discovery
+# record says `remote` (`_engine_is_relay`), never a list kept here.
 
 # Speech engines whose model id is a Hugging Face repo id (or a local
 # checkpoint directory): abstractvoice.local_models._HF_REPO_TTS_ENGINES.
@@ -1160,21 +1176,108 @@ def _engine_provider_id(pid: str) -> str:
     return _ENGINE_PROVIDER_ALIASES.get(pid, pid)
 
 
-def _music_backend(pid: str) -> Optional[str]:
-    """The abstractmusic backend name `pid` selects (core's music selectors), or None."""
+class _ProbeCapabilityOwner:
+    """Owner of the registry a probe reads backend ids and declarations from: no
+    backend is ever built for it (registrations are listed; `declared_models`
+    builds its own configuration-free instances and runs nothing)."""
 
+    config: Dict[str, Any] = {}
+
+
+_CAPABILITY_VIEW: Optional[Any] = None
+_CAPABILITY_VIEW_LOCK = threading.Lock()
+
+
+def capability_view() -> Any:
+    """The capability registry the materializer reads registered backends and their
+    declarations from: built (its plugins loaded) once per process, not per probe.
+    `invalidate_capability_view()` drops it (a plugin installed or removed while the
+    process runs)."""
+
+    global _CAPABILITY_VIEW
+    with _CAPABILITY_VIEW_LOCK:
+        if _CAPABILITY_VIEW is None:
+            from ..capabilities.registry import CapabilityRegistry
+
+            _CAPABILITY_VIEW = CapabilityRegistry(_ProbeCapabilityOwner())
+        return _CAPABILITY_VIEW
+
+
+def invalidate_capability_view() -> None:
+    global _CAPABILITY_VIEW
+    with _CAPABILITY_VIEW_LOCK:
+        _CAPABILITY_VIEW = None
+
+
+def _registered_backend_ids(capability: str) -> List[str]:
+    """The backend ids the capability plugins installed here register for `capability`."""
+
+    return [info.backend_id for info in capability_view().list_backend_infos(capability)]
+
+
+def _music_backend_id(pid: str) -> Optional[str]:
+    """The registered music backend id `pid` selects (full id or short name), or None.
+
+    Resolved against the music backends that are REGISTERED, the rule every
+    music selector follows (`capabilities.backend_selectors`): a backend
+    AbstractMusic registers (`minimax-music3` since abstractmusic 0.1.18) is
+    probed the moment it is registered, and a name no registered backend has
+    is not treated as one."""
+
+    from ..capabilities.backend_selectors import BackendSelectorError
     from ..capabilities.music_selectors import resolve_music_backend_id
 
-    backend = resolve_music_backend_id(pid)
+    try:
+        return resolve_music_backend_id(pid, registered_ids=_registered_backend_ids("music"))
+    except BackendSelectorError:
+        return None
+
+
+def _music_backend(pid: str) -> Optional[str]:
+    """The music backend name (`minimax-music3`) `pid` selects, or None when it selects none."""
+
+    backend = _music_backend_id(pid)
     return backend.split(":", 1)[-1] if backend else None
 
 
-def _scene3d_backend(pid: str) -> Optional[str]:
-    """The abstract3d backend id `pid` selects (core's scene3d selectors), or None."""
+def _music_declaration(pid: str, *, fresh: bool = False) -> Optional[Dict[str, Any]]:
+    """What the plugin says about the registered music backend `pid` selects: its
+    declaration at registration (`CapabilityRegistry.declared_models`: models, remote),
+    and with `fresh=True` its discovery record's judgement of which models are usable
+    here (`cached_models`, `reason`, from `music.provider_details()`, read once per sweep:
+    they change as weights are downloaded). None when `pid` selects no registered music
+    backend or the plugin declared nothing for it."""
 
+    backend = _music_backend_id(pid)
+    if not backend:
+        return None
+    try:
+        entry = dict(capability_view().declared_models("music").get(backend) or {})
+        if not entry:
+            return None
+        if fresh:
+            records = _cached_listing("capabilities:music-provider-details", lambda: capability_view().music.provider_details())
+            record = next((r for r in records if isinstance(r, dict) and r.get("backend_id") == backend), None) or {}
+            meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+            cached = meta.get("cached_models")
+            entry["cached_models"] = list(cached) if isinstance(cached, (list, tuple)) else None
+            entry["reason"] = meta.get("reason") or meta.get("detail")
+    except Exception:  # a probe never raises; the generic Hugging Face reader answers instead
+        return None
+    return entry
+
+
+def _scene3d_backend(pid: str) -> Optional[str]:
+    """The abstract3d backend id `pid` selects (registered ids, their short names,
+    and abstract3d's aliases whose target is registered), or None."""
+
+    from ..capabilities.backend_selectors import BackendSelectorError
     from ..capabilities.scene3d_selectors import resolve_scene3d_backend_id
 
-    return resolve_scene3d_backend_id(pid)
+    try:
+        return resolve_scene3d_backend_id(pid, registered_ids=_registered_backend_ids("scene3d"))
+    except BackendSelectorError:
+        return None
 
 
 def _looks_like_path(ref: str) -> bool:
@@ -1326,7 +1429,7 @@ def _hf_repo_for(pid: str, ref: str) -> Optional[Tuple[Optional[str], str]]:
     if pid in ("sdcpp", "mlx-gen", "mflux"):
         return _resolve_vision_preset(pid, ref)
     music = _music_backend(pid)
-    if pid in _HF_REPO_VOICE_ENGINES or (music and music not in _REMOTE_MUSIC_BACKENDS) or _scene3d_backend(pid):
+    if pid in _HF_REPO_VOICE_ENGINES or (music and not _engine_is_relay(pid)) or _scene3d_backend(pid):
         repo = ref.strip()
         if "/" not in repo:
             return None, f"{pid} takes a Hugging Face <org>/<repo> model id; {ref!r} is not one"
@@ -1335,8 +1438,68 @@ def _hf_repo_for(pid: str, ref: str) -> Optional[Tuple[Optional[str], str]]:
 
 
 def _engine_is_relay(pid: str) -> bool:
-    music = _music_backend(pid)
-    return bool(music and music in _REMOTE_MUSIC_BACKENDS)
+    """A registered music backend that its plugin describes as a remote service."""
+
+    entry = _music_declaration(pid)
+    return bool(entry and entry.get("remote") is True)
+
+
+def _music_download_tool(pid: str) -> Optional[str]:
+    """How AbstractCore may fetch a local music backend's weights: "huggingface_hub" only
+    where `supported_providers()` says a whole-repository download is that backend's
+    download; None otherwise (MiniMax-Music3 downloads part of its repository by
+    design, with its own tool; a backend AbstractCore has no row for is not guessed)."""
+
+    row = supported_providers().get(_music_backend(pid) or "") or {}
+    return "huggingface_hub" if row.get("download") is True and row.get("tool") == "huggingface_hub" else None
+
+
+def _music_download_instruction(pid: str, artifact: str) -> str:
+    if _music_download_tool(pid):
+        return f"abstractcore models download {pid} {artifact}"
+    return (
+        f"Download {artifact} with AbstractMusic's own command (`abstractmusic` with an explicit --download), "
+        f"which fetches only the files the {pid} backend reads; AbstractCore does not start this download."
+    )
+
+
+def _probe_music_backend(pid: str, artifact: str) -> Optional[ModelPresence]:
+    """A model a registered local music backend DECLARES: the plugin's own judgement of
+    whether its weights are usable here (`metadata.cached_models` of its discovery
+    record) decides; for MiniMax-Music3 that judgement checks the partial snapshot its
+    runtimes read, which a whole-repository reader cannot. The Hugging Face reader
+    supplies the location and the repair detail where the two agree. None for a model
+    the backend does not declare (the Hugging Face reader alone answers)."""
+
+    entry = _music_declaration(pid, fresh=True)
+    if entry is None or entry.get("remote") is True or entry.get("cached_models") is None:
+        return None
+    from ..capabilities.backend_selectors import backends_declaring_model
+
+    if not backends_declaring_model(artifact, {"self": entry.get("models") or []}):
+        return None
+    usable = bool(backends_declaring_model(artifact, {"self": entry.get("cached_models") or []}))
+    downloadable = _music_download_tool(pid) is not None
+    instruction = _music_download_instruction(pid, artifact)
+    hf = _probe_huggingface(pid, artifact) if "/" in artifact else None
+    if hf is not None and (hf.status == PRESENCE_INSTALLED) == usable:
+        return ModelPresence(
+            pid, artifact, hf.status, evidence=hf.evidence, detail=hf.detail, location=hf.location,
+            instruction=None if usable else instruction, downloadable=downloadable, summary=hf.summary,
+        )
+    if usable:
+        return ModelPresence(
+            pid, artifact, PRESENCE_INSTALLED, evidence="music plugin discovery (cached_models)",
+            location=hf.location if hf is not None else None, downloadable=downloadable,
+            summary="On this computer (the music backend says so).",
+        )
+    reason = str(entry.get("reason") or "").strip()
+    return ModelPresence(
+        pid, artifact, PRESENCE_ABSENT, evidence="music plugin discovery (cached_models)",
+        detail=f"the {pid} backend finds no usable weights for {artifact} on this computer" + (f": {reason}" if reason else ""),
+        location=hf.location if hf is not None else None, instruction=instruction, downloadable=downloadable,
+        summary="Not usable on this computer (the music backend says so).",
+    )
 
 
 def _probe_local_checkpoint(pid: str, artifact: str) -> ModelPresence:
@@ -1470,6 +1633,9 @@ def _probe_engine(pid: str, artifact: str) -> Optional[ModelPresence]:
     takes_paths = pid in _HF_REPO_VOICE_ENGINES or pid in ("faster-whisper", "mlx-whisper", "transformers-asr", "sdcpp")
     if takes_paths and _looks_like_path(artifact):
         return _probe_local_checkpoint(pid, artifact)
+    music = _probe_music_backend(pid, artifact) if _music_backend(pid) else None
+    if music is not None:
+        return music
     resolved = _hf_repo_for(pid, artifact)
     if resolved is None:
         return None
@@ -1797,6 +1963,18 @@ def _download(
 
     handler = _DOWNLOADERS.get(pid) or (_download_huggingface if pid in _HF_BACKED else None)
     plan_pid, plan_ref = pid, ref
+    if handler is None and _music_backend(pid) and not _engine_is_relay(pid) and _music_download_tool(pid) is None:
+        # A local music backend whose download is not a whole Hugging Face repository
+        # (MiniMax-Music3 fetches part of its repository, with its own tool) or that
+        # AbstractCore has no row for: never guessed, never started from here.
+        return DownloadOutcome(
+            pid,
+            ref,
+            False,
+            "failed",
+            message=f"AbstractCore does not download {pid} weights",
+            instruction=_music_download_instruction(pid, ref),
+        )
     if pid not in _DOWNLOADERS and not (pid in _HF_BACKED and "/" in ref):
         # An engine that resolves its own ids to a Hugging Face repo
         # (faster-whisper `large-v3`, a sdcpp preset, ...): fetch THAT repo.

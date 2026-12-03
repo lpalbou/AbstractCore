@@ -108,7 +108,8 @@ def test_plugin_registration_and_backend_resolution(monkeypatch):
         provider="mlx-gen",
     )[0]["provider"] == "mlx-gen"
     assert llm.music.t2m("hello") == b"mp3-bytes"
-    assert llm.music.generate("hello", duration_s=4) == b"mp3-bytes"
+    out = llm.music.generate("hello", duration_s=4)  # the selected backend is reported with its result
+    assert out["data"] == b"mp3-bytes" and out["backend_id"] == llm.music.backend_id
     assert llm.scene3d.t23d("hello")["data"] == b"glb-bytes"
     assert llm.scene3d.i23d("object.png")["format"] == "glb"
 

@@ -736,6 +736,35 @@ def _release_cancelled_frames(error: BaseException) -> None:
             pass
         err = err.__cause__ or err.__context__
 
+_AUDIO_FORMAT_BY_CONTENT_TYPE = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/ogg": "ogg",
+}
+
+
+def _sniff_audio_content_type(data: Optional[bytes]) -> Optional[str]:
+    """The audio type bytes announce themselves (RIFF/WAVE, ID3 or an MPEG frame, fLaC,
+    OggS), for a backend that reports none; None when they announce nothing known."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 4:
+        return None
+    head = bytes(data[:12])
+    if head[:4] == b"RIFF":
+        return "audio/wav"
+    if head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
+    if head[:4] == b"fLaC":
+        return "audio/flac"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    return None
+
+
 class BaseProvider(AbstractCoreInterface, ABC):
     """
     Base provider class with integrated telemetry and events.
@@ -2758,15 +2787,38 @@ class BaseProvider(AbstractCoreInterface, ABC):
     def _artifact_or_data(
         value: Any,
     ) -> tuple[Optional[bytes], Optional[Dict[str, Any]], Dict[str, Any]]:
+        def _carried(obj: Any) -> Dict[str, Any]:
+            # What a result object says about itself: bytes subclasses such as
+            # AbstractMusic's GeneratedAudioBytes carry `.metadata` and `.mime_type`.
+            carried = getattr(obj, "metadata", None)
+            out = dict(carried) if isinstance(carried, dict) else {}
+            for attr in ("mime_type", "content_type"):
+                raw = getattr(obj, attr, None)
+                if isinstance(raw, str) and raw.strip() and attr not in out:
+                    out[attr] = raw.strip()
+            return out
+
         if isinstance(value, (bytes, bytearray)):
-            return bytes(value), None, {}
+            return bytes(value), None, _carried(value)
         if is_artifact_ref(value):
-            return None, dict(value), {}
+            # A ref a plugin stored itself: its `metadata` (what the backend reported)
+            # and the reporting keys set next to it (`backend_id`, ...).
+            ref = dict(value)
+            meta = dict(ref["metadata"]) if isinstance(ref.get("metadata"), dict) else {}
+            for key in ("backend_id", "provider", "model", "model_id", "content_type", "mime_type"):
+                if ref.get(key) is not None:
+                    meta[key] = ref[key]
+            return None, ref, meta
         if isinstance(value, dict):
             for key in ("data", "bytes", "content"):
                 content = value.get(key)
                 if isinstance(content, (bytes, bytearray)):
-                    meta = {k: v for k, v in value.items() if k != key}
+                    meta = _carried(content)
+                    outer = {k: v for k, v in value.items() if k != key}
+                    nested = outer.pop("metadata", None)
+                    if isinstance(nested, dict):
+                        meta.update(nested)
+                    meta.update(outer)
                     return bytes(content), None, meta
             return None, dict(value) if is_artifact_ref(value) else None, dict(value)
         content = getattr(value, "data", None)
@@ -3598,6 +3650,29 @@ class BaseProvider(AbstractCoreInterface, ABC):
             ),
         )
 
+    def _stored_output_route(self, spec: Dict[str, Any]) -> Any:
+        """The stored `output.<modality>` route this spec inherits, as the capability
+        registry's lowest selection level (`StoredRoute`); read here, once, and never
+        written into the request's spec (`generate_contract.REGISTRY_ROUTED_MODALITIES`)."""
+        from ..capabilities.registry import StoredRoute
+        from ..config.capability_defaults import capability_route_key_for_output
+        from ..core.generate_contract import resolve_capability_default_route
+
+        key = capability_route_key_for_output(spec.get("modality"), spec.get("task"))
+        row = (
+            resolve_capability_default_route(
+                key,
+                scoped_routes=self._route_defaults_scope(),
+                resolver=getattr(self, "resolve_capability_default", None),
+                config_file=getattr(self, "_abstractcore_config_file", None),
+            )
+            if key
+            else None
+        )
+        if not isinstance(row, dict) or row.get("source") == "not_configured":
+            return StoredRoute()
+        return StoredRoute(provider=row.get("provider") or None, model=row.get("model") or None)
+
     def _run_music_output(
         self,
         *,
@@ -3621,22 +3696,19 @@ class BaseProvider(AbstractCoreInterface, ABC):
                 "Music generation does not accept audio media in v1; pass lyrics/text fields instead."
             )
 
-        if spec.get("backend") is not None or spec.get("music_backend") is not None:
-            raise ValueError(
-                "Music output routing uses `provider` as the backend selector; `backend` and `music_backend` are not supported."
-            )
-
-        fmt = (
-            str(spec.get("format") or spec.get("response_format") or "wav").strip().lower() or "wav"
-        )
-        kwargs = self._output_plugin_kwargs(
-            spec,
-            exclude={"lyrics", "format", "response_format", "provider", "backend", "music_backend"},
-        )
-        if spec.get("provider") is not None:
-            kwargs["provider"] = spec.get("provider")
+        # No format named: none is sent, and the backend's own default applies (ElevenLabs
+        # Music writes MP3 only); the result's MIME type is what is reported.
+        fmt = str(spec.get("format") or spec.get("response_format") or "").strip().lower() or None
+        # The request's own fields (selectors included) go to the music facade, which
+        # resolves or refuses them; the stored `output.music` route goes BESIDE them
+        # (`stored_route`), applied only to what the request and the host leave unnamed
+        # (`CapabilityRegistry.select`).
+        kwargs = self._output_plugin_kwargs(spec, exclude={"lyrics", "format", "response_format"})
+        kwargs["stored_route"] = self._stored_output_route(spec)
         if artifact_store is not None:
             kwargs["artifact_store"] = artifact_store
+        if fmt is not None:
+            kwargs["format"] = fmt
 
         provider_task = (
             str(spec.get("task") or "music_generation").strip().lower().replace("-", "_")
@@ -3666,40 +3738,23 @@ class BaseProvider(AbstractCoreInterface, ABC):
             prompt,
             task=provider_task,
             lyrics=spec.get("lyrics"),
-            format=fmt,
             **kwargs,
         )
         data, artifact_ref, metadata = self._artifact_or_data(raw)
         content_type = str(
-            metadata.get("content_type") or metadata.get("mime_type") or f"audio/{fmt}"
+            metadata.get("content_type")
+            or metadata.get("mime_type")
+            or (f"audio/{'mpeg' if fmt == 'mp3' else fmt}" if fmt else None)
+            or _sniff_audio_content_type(data)
+            or "application/octet-stream"
         )
-        backend_id = (
-            metadata.get("backend_id")
-            or metadata.get("backend")
-            or getattr(self.music, "backend_id", None)
-        )
-        backend_id = (
-            str(backend_id).strip()
-            if isinstance(backend_id, str) and str(backend_id).strip()
-            else None
-        )
-
-        # Provider/model should reflect the invoked backend/result when possible
-        # (not a blind echo of request selectors).
-        music_provider = (
-            metadata.get("provider")
-            or metadata.get("provider_id")
-            or backend_id
-            or getattr(self.music, "backend_id", None)
-            or self.__class__.__name__
-        )
-        music_provider = str(music_provider)
-        music_model = (
-            metadata.get("model")
-            or metadata.get("model_id")
-            or metadata.get("modelId")
-            or spec.get("model")
-        )
+        fmt = fmt or _AUDIO_FORMAT_BY_CONTENT_TYPE.get(content_type.split(";", 1)[0].strip().lower())
+        # The backend the registry SELECTED (the music facade reports it as `backend_id`),
+        # never a plugin's claim; the model the backend REPORTS it ran (`model_id`), else
+        # none: the model it was handed is `metadata["requested_model"]`, not an echo.
+        backend_id = metadata.get("backend_id") if isinstance(metadata.get("backend_id"), str) else None
+        music_provider = backend_id or self.__class__.__name__
+        music_model = metadata.get("model_id") or metadata.get("model")
         if artifact_ref is None:
             data, stored_ref = self._store_generated_data(
                 data,
@@ -3828,8 +3883,12 @@ class BaseProvider(AbstractCoreInterface, ABC):
                 "seeds",
             },
         )
+        # The request's own selector goes to the facade; the stored `output.scene3d` route
+        # goes BESIDE it (`stored_route`), applied only to what the request and the host
+        # leave unnamed (`CapabilityRegistry.select`).
         if spec.get("provider") is not None:
             kwargs["provider"] = spec.get("provider")
+        kwargs["stored_route"] = self._stored_output_route(spec)
         if artifact_store is not None:
             kwargs["artifact_store"] = artifact_store
         if should_i23d:
@@ -3857,11 +3916,7 @@ class BaseProvider(AbstractCoreInterface, ABC):
         content_type = str(
             metadata.get("content_type") or metadata.get("mime_type") or default_content_type
         )
-        backend_id = (
-            metadata.get("backend_id")
-            or metadata.get("backend")
-            or getattr(self.scene3d, "backend_id", None)
-        )
+        backend_id = metadata.get("backend_id")  # the backend the registry selected (the facade reports it)
         backend_id = (
             str(backend_id).strip()
             if isinstance(backend_id, str) and str(backend_id).strip()
@@ -3874,12 +3929,8 @@ class BaseProvider(AbstractCoreInterface, ABC):
             or getattr(self.scene3d, "backend_id", None)
             or self.__class__.__name__
         )
-        model_id = (
-            metadata.get("model")
-            or metadata.get("model_id")
-            or metadata.get("modelId")
-            or spec.get("model")
-        )
+        # What the backend reports it ran, never the request's model echoed.
+        model_id = metadata.get("model") or metadata.get("model_id") or metadata.get("modelId")
         if artifact_ref is None:
             data, stored_ref = self._store_generated_data(
                 data,

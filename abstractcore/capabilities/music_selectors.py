@@ -1,53 +1,22 @@
-"""Music backend selector helpers.
+"""Music backend selector helper.
 
-These helpers are intentionally dependency-light so they can be reused by:
-- local library-mode generation (`llm.generate(..., output={"modality": "music", ...})`)
-- AbstractCore Server audio routes (`/v1/audio/music`)
-
-Music exposes one selector space only: the backend name (via `provider`) or the
-full registered plugin backend id.
+What a music selector selects is decided by the backends that are REGISTERED
+(`backend_selectors.resolve_backend_selector`): `minimax-music3` selects
+`abstractmusic:minimax-music3` when AbstractMusic registers it, and is an error that
+lists the registered backends otherwise. There is no table of known backends.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Iterable
+
+from .backend_selectors import BackendSelectorError, resolve_backend_selector
 
 
-MUSIC_BACKEND_IDS = {
-    "abstractmusic:acemusic",
-    "abstractmusic:elevenlabs-music",
-    "abstractmusic:acestep",
-    "abstractmusic:stable-audio",
-    "abstractmusic:stable-audio-3",
-    "abstractmusic:diffusers",
-}
+def resolve_music_backend_id(selector: Any, *, registered_ids: Iterable[str]) -> str:
+    """The registered music backend id `selector` names, or `BackendSelectorError`."""
 
-MUSIC_BACKEND_NAMES = {item.split(":", 1)[-1] for item in MUSIC_BACKEND_IDS}
+    return resolve_backend_selector("music", selector, list(registered_ids))
 
 
-def _selector_text(value: Any) -> Optional[str]:
-    if isinstance(value, str) and value.strip():
-        return value.strip().lower().replace("_", "-")
-    return None
-
-
-def resolve_music_backend_id(*values: Any, allow_unknown: bool = False) -> Optional[str]:
-    """Resolve exact music backend selectors into a concrete plugin backend_id."""
-
-    for value in values:
-        text = _selector_text(value)
-        if not text:
-            continue
-        if text in MUSIC_BACKEND_IDS:
-            return text
-        if text in MUSIC_BACKEND_NAMES:
-            return f"abstractmusic:{text}"
-        if allow_unknown:
-            return text
-    return None
-
-__all__ = [
-    "MUSIC_BACKEND_IDS",
-    "MUSIC_BACKEND_NAMES",
-    "resolve_music_backend_id",
-]
+__all__ = ["BackendSelectorError", "resolve_music_backend_id"]

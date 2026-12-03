@@ -21,12 +21,13 @@ import os
 import threading
 import urllib.parse
 import base64
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Path as FastAPIPath, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..capabilities.backend_selectors import refusal_attributes
 from ..capabilities.errors import CapabilityUnavailableError
 from ..exceptions import AuthenticationError, InvalidRequestError, ModelNotFoundError, ProviderAPIError, RateLimitError
 from ..utils.structured_logging import get_logger
@@ -220,15 +221,21 @@ class AudioMusicRequest(BaseModel):
         description=(
             "Optional music model id. For remote ACE Music this is commonly "
             "`acemusic/ace-step-api`; for local AbstractMusic backends this is commonly "
-            "a Hugging Face repo id."
+            "a Hugging Face repo id. With no `provider` (and no backend configured on the server), "
+            "the model selects the one registered music backend that declares it "
+            "(`AbstractFramework/minimax-music3-8bit` -> `minimax-music3`); a model no backend "
+            "declares, or several do, is refused. With a `provider`, a model another backend "
+            "declares is refused."
         ),
         examples=["acemusic/ace-step-api", "ACE-Step/acestep-v15-xl-turbo-diffusers"],
     )
     provider: Optional[str] = Field(
         default=None,
         description=(
-            "Optional music backend selector, for example `acemusic`, `acestep`, "
-            "`stable-audio`, `stable-audio-3`, or `diffusers`."
+            "Optional music backend selector: a registered music backend id or its short name, "
+            "for example `acestep`, `minimax-music3`, `stable-audio-3`, `stable-audio`, `diffusers`, "
+            "`elevenlabs-music` or `acemusic` (AbstractMusic's). A name no registered backend has is "
+            "refused (400) with the registered list; no other backend is used in its place."
         ),
         examples=["acemusic", "acestep"],
     )
@@ -297,17 +304,29 @@ _CAPABILITY_ENV_MAP = {
     "ABSTRACTVOICE_CLONING_ENGINE": "voice_cloning_engine",
     "ABSTRACTVOICE_REMOTE_TIMEOUT_S": "voice_remote_timeout_s",
     "ABSTRACTVOICE_TTS_DELIVERY_MODE": "voice_tts_delivery_mode",
-    "ABSTRACTMUSIC_BACKEND": "music_backend",
-    "ABSTRACTMUSIC_MODEL_ID": "music_model_id",
-    "ABSTRACTMUSIC_DEVICE": "music_device",
-    "ABSTRACTMUSIC_TORCH_DTYPE": "music_torch_dtype",
-    "ABSTRACTMUSIC_PIPELINE_CLASS": "music_pipeline_class",
-    "ABSTRACTMUSIC_NUM_INFERENCE_STEPS": "music_num_inference_steps",
-    "ABSTRACTMUSIC_DURATION_S": "music_duration_s",
-    "ABSTRACTMUSIC_GUIDANCE_SCALE": "music_guidance_scale",
-    "ABSTRACTMUSIC_TEXT_PLANNER": "music_text_planner_mode",
-    "ABSTRACTMUSIC_REVISION": "music_revision",
 }
+
+# Music behaviour is never read from the environment (owner rule: environment variables
+# carry credentials only). These names configured it up to 2.41.0; a stray one is ignored
+# and reported (`ignored_music_environment`, the music discovery payloads).
+IGNORED_MUSIC_ENV_VARS = (
+    "ABSTRACTMUSIC_BACKEND",
+    "ABSTRACTMUSIC_MODEL_ID",
+    "ABSTRACTMUSIC_DEVICE",
+    "ABSTRACTMUSIC_TORCH_DTYPE",
+    "ABSTRACTMUSIC_PIPELINE_CLASS",
+    "ABSTRACTMUSIC_NUM_INFERENCE_STEPS",
+    "ABSTRACTMUSIC_DURATION_S",
+    "ABSTRACTMUSIC_GUIDANCE_SCALE",
+    "ABSTRACTMUSIC_TEXT_PLANNER",
+    "ABSTRACTMUSIC_REVISION",
+    "ABSTRACTCORE_MUSIC_BACKEND",
+)
+
+
+def ignored_music_environment() -> List[str]:
+    """The music behaviour variables set in this process's environment, which nothing reads."""
+    return [name for name in IGNORED_MUSIC_ENV_VARS if str(os.getenv(name) or "").strip()]
 
 
 # Route-option name → plugin config key, per modality. The capability-defaults
@@ -409,8 +428,10 @@ def _capability_config_from_config_defaults() -> Dict[str, Any]:
     # input.voice base_url shares the plugin's single voice_remote_base_url.
     _apply("input", "voice", "voice_stt_engine", "voice_stt_model", "voice_remote_base_url",
            extra_model_keys=("voice_whisper_model",))
-    # Music base_url is per-backend (no generic plugin key) — deliberately not mapped.
-    _apply("output", "music", "music_backend", "music_model_id")
+    # The output.music route is NOT mapped into host keys (`music_backend` / `music_model_id`):
+    # `generate` hands it to the capability registry as the stored-route level, once
+    # (`CapabilityRegistry.select`: request > host > stored route), so it never refuses or
+    # replaces a backend or model the request names.
     if unknown_option_keys:
         logger.warning(
             f"#FALLBACK voice/music route options not in the plugin vocabulary, passed through unverified: "
@@ -577,15 +598,32 @@ def _get_capability_core() -> Any:
 
     It never carries a provider key (see `_voice_core_for_request`).
     """
-    global _CORE
+    global _CORE, _CORE_CONFIG_FINGERPRINT
+    config = _capability_config()
+    fingerprint = _config_fingerprint(config)
     with _CORE_LOCK:
-        if _CORE is not None:
+        # Rebuilt when the configuration it was built from changes (a route added,
+        # changed or removed while the server runs): a removed route stops applying
+        # and a changed one applies, without a restart.
+        if _CORE is not None and fingerprint == _CORE_CONFIG_FINGERPRINT:
             return _CORE
 
         from .capability_generation import create_capability_generation_core
 
-        _CORE = create_capability_generation_core(**_capability_config())
+        _CORE = create_capability_generation_core(**config)
+        _CORE_CONFIG_FINGERPRINT = fingerprint
         return _CORE
+
+
+_CORE_CONFIG_FINGERPRINT: Optional[str] = None
+
+
+def _config_fingerprint(config: Dict[str, Any]) -> str:
+    """A stable text for a capability config (by value; objects JSON cannot write, by
+    identity), so an unchanged configuration reuses the shared core and its backends."""
+    import json
+
+    return json.dumps(config, sort_keys=True, default=lambda o: f"<{type(o).__name__} {id(o)}>")
 
 
 def _require_dict(data: Any, *, where: str) -> Dict[str, Any]:
@@ -862,7 +900,44 @@ def _provider_exception_status(exc: Exception) -> int:
     return 500
 
 
+def refusal_status(exc: BaseException) -> Optional[int]:
+    """The HTTP status of a refusal of the request as asked (the refusal contract, read by
+    `refusal_attributes` along the explicit cause chain): 409 when the refused value was
+    named by the host or a stored route (the server's configuration conflicts with the
+    request), 400 when the request named it. None for anything else (a server failure)."""
+    refusal = refusal_attributes(exc)
+    if not refusal:
+        return None
+    return 409 if refusal.get("named_by") in ("host", "stored_route") else 400
+
+
+def refusal_http_exception(exc: BaseException, message: str) -> Optional[HTTPException]:
+    """The HTTP answer to a refusal, or None when `exc` is not one: the server's error
+    envelope, machine-readable: `{"error": {"message", "type": "request_refused",
+    "request_refused": true, "named_by", "named_by_source"}}` (`code` is added by the
+    server's handler), status 400 or 409 (`refusal_status`)."""
+    status = refusal_status(exc)
+    if status is None:
+        return None
+    refusal = refusal_attributes(exc)
+    return HTTPException(
+        status_code=status,
+        detail={
+            "error": {
+                "message": message,
+                "type": "request_refused",
+                "request_refused": True,
+                "named_by": refusal.get("named_by"),
+                "named_by_source": refusal.get("named_by_source"),
+            }
+        },
+    )
+
+
 def _plugin_exception_status(exc: Exception) -> int:
+    refused = refusal_status(exc)
+    if refused is not None:
+        return refused
     if isinstance(exc, (AuthenticationError, RateLimitError, ModelNotFoundError, InvalidRequestError, ProviderAPIError)):
         return _provider_exception_status(exc)
 
@@ -909,38 +984,91 @@ def _optional_int(value: Any, *, field: str) -> Optional[int]:
         raise HTTPException(status_code=422, detail=f"Invalid {field}: expected an integer.") from e
 
 
-from ..capabilities.music_selectors import MUSIC_BACKEND_NAMES
-from ..capabilities.music_selectors import resolve_music_backend_id as _music_backend_selector
+from ..capabilities.backend_selectors import normalize_backend_selector
+
+
+def requested_backend(capability: str, selectors: List[tuple]) -> Optional[str]:
+    """The registered `capability` backend a request names, None when it names none.
+
+    `selectors` is `[(where, value), ...]` (body field, route prefix). Each named one is
+    resolved by the registry (`resolve_backend_id`: a registered id or short name, never
+    a static list); one that selects nothing is refused and the refusal lists the
+    registered backends: 501 when the registry gives an install hint (nothing registered,
+    or a backend the capability's plugin provides that this install does not register),
+    400 otherwise (a typo, an ambiguous name, a blank or non-string value). Two that
+    select different backends are refused (400): none silently overrides another, and
+    nothing ever falls back to another backend."""
+    from ..capabilities.backend_selectors import NAMED_BY_REQUEST, selection_refusal
+
+    resolved: Dict[str, str] = {}
+    try:
+        for where, selector in selectors:
+            if selector is None or selector == "":
+                continue
+            resolved[where] = _get_capability_core().capabilities.resolve_backend_id(
+                capability, selector, named_by_source=where
+            )
+        if len(set(resolved.values())) > 1:
+            raise selection_refusal(
+                capability,
+                f"The request names two {capability} backends: "
+                + " and ".join(f"{where} {backend!r}" for where, backend in resolved.items())
+                + ". Name one.",
+                named_by=NAMED_BY_REQUEST,
+                named_by_source=" and ".join(resolved),
+            )
+    except CapabilityUnavailableError as e:
+        # A refusal of the name is the caller's (400); nothing installed is the server's (501).
+        raise (refusal_http_exception(e, str(e)) or HTTPException(status_code=501, detail=str(e))) from e
+    return next(iter(resolved.values()), None)
 
 
 def _requested_music_backend(data: Dict[str, Any], *, path_provider: Optional[str] = None) -> Optional[str]:
-    """The music backend id the request selects (body `provider`, else the
-    route prefix), None when it selects none. An unknown selector is refused
-    (400): it must never fall back to another backend, least of all with the
-    caller's key."""
-    for selector in (data.get("provider"), path_provider):
-        if selector in (None, ""):
-            continue
-        backend = _music_backend_selector(selector)
-        if backend is None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Unknown music backend selector {str(selector)!r}. "
-                    f"Known selectors: {', '.join(sorted(MUSIC_BACKEND_NAMES))}."
-                ),
-            )
-        return backend
+    """The music backend the request names: body `provider`, its synonym `backend`, the
+    route prefix (`requested_backend`)."""
+    return requested_backend(
+        "music",
+        [("body provider", data.get("provider")), ("body backend", data.get("backend")), ("route prefix", path_provider)],
+    )
+
+
+_SELECTOR_QUERY_PARAMS = ("provider", "backend", "backend_id", "provider_id", "engine", "model", "model_id", "music_backend")
+
+
+def refuse_unread_selectors(request: Request, data: Dict[str, Any]) -> None:
+    """400 for a selector in the query string, which the route does not read: never
+    ignored (an ignored selector runs another backend than the one named). Body fields
+    are the capability facade's to resolve or refuse (`registry.request_selectors`)."""
+    in_query = [name for name in _SELECTOR_QUERY_PARAMS if name in request.query_params]
+    if in_query:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The query string is not read for selection ({', '.join(in_query)}): send `provider` "
+                "(or `backend`) and `model` in the JSON body, or use the /{provider}/v1/... route prefix."
+            ),
+        )
+
+
+def _music_key_slot_backend(value: Any) -> Optional[str]:
+    """The REMOTE music backend (`MUSIC_BACKEND_KEY_CONFIG`) `value` spells, or None.
+
+    Credential routing only: it decides which owner-key slot a caller's key may
+    fill, never which backend runs (the registry resolves that strictly, so a
+    name it does not hold fails there)."""
+    text = normalize_backend_selector(value)
+    if not text:
+        return None
+    for backend_id in MUSIC_BACKEND_KEY_CONFIG:
+        if text == backend_id or text == backend_id.rsplit(":", 1)[-1]:
+            return backend_id
     return None
 
 
 def _music_caller_key_config(backend: Optional[str]) -> tuple:
-    """The owner keys a caller key is handed over as: only the selected
-    backend's (none for a local backend); with no selection, the configured
-    backend's, else every remote backend's (whichever the registry picks sees
-    only the caller's key)."""
-    if backend is None:
-        backend = _music_backend_selector(_capability_config().get("music_backend"))
+    """The owner keys a caller key is handed over as: only the selected backend's (none
+    for a local backend); with no selection, every remote backend's (whichever the
+    registry picks sees only the caller's key)."""
     if backend is None:
         return tuple(MUSIC_SERVER_KEYS.values())
     key = MUSIC_BACKEND_KEY_CONFIG.get(backend)
@@ -948,38 +1076,26 @@ def _music_caller_key_config(backend: Optional[str]) -> tuple:
 
 
 def _music_capability_core_for_request(
-    data: Dict[str, Any], *, path_provider: Optional[str] = None, caller_key: Optional[str] = None
+    data: Dict[str, Any], *, backend: Optional[str] = None, caller_key: Optional[str] = None
 ) -> Any:
-    """Return a capability host honoring request-level music backend/model
-    overrides; a caller key reaches only the selected backend (`_music_caller_key_config`)."""
-    backend = _requested_music_backend(data, path_provider=path_provider)
-    model = _optional_text(data.get("model") or data.get("music_model_id"))
-
-    overrides: Dict[str, Any] = {}
-    if backend:
-        overrides["music_backend"] = backend
-    if model:
-        overrides["music_model_id"] = model
-
-    passthrough_config = {
+    """The capability host that serves one music request: the shared core (its backends are
+    built once and reused), or, when the request sets a load-time option or brings its own
+    key, a core for that configuration (reused while it is unchanged; a caller key reaches
+    only the selected backend, `_music_caller_key_config`). The request's backend and
+    model are NOT configuration: they travel in the request (`CapabilityRegistry.select`)."""
+    load_time_config = {
         "device": "music_device",
         "torch_dtype": "music_torch_dtype",
         "pipeline_class": "music_pipeline_class",
         "revision": "music_revision",
-        "duration_s": "music_duration_s",
-        "num_inference_steps": "music_num_inference_steps",
-        "guidance_scale": "music_guidance_scale",
-        "text_planner_mode": "music_text_planner_mode",
         "text_planner": "music_text_planner_mode",
     }
-    for request_key, config_key in passthrough_config.items():
-        value = data.get(request_key)
-        if value is not None:
-            overrides[config_key] = value
+    overrides: Dict[str, Any] = {
+        config_key: data[request_key] for request_key, config_key in load_time_config.items() if data.get(request_key) is not None
+    }
     if caller_key:
         for config_key in _music_caller_key_config(backend):
             overrides[config_key] = caller_key
-
     if not overrides:
         return _get_capability_core()
 
@@ -987,7 +1103,19 @@ def _music_capability_core_for_request(
 
     config = _capability_config()
     config.update(overrides)
-    return create_capability_generation_core(**config)
+    if caller_key:
+        return create_capability_generation_core(**config)  # never cached: it holds the caller's key
+    fingerprint = _config_fingerprint(config)
+    with _CORE_LOCK:
+        core = _REQUEST_CORES.get(fingerprint)
+        if core is None:
+            if len(_REQUEST_CORES) >= 4:
+                _REQUEST_CORES.pop(next(iter(_REQUEST_CORES)))
+            core = _REQUEST_CORES[fingerprint] = create_capability_generation_core(**config)
+        return core
+
+
+_REQUEST_CORES: Dict[str, Any] = {}
 
 
 def _audio_max_bytes() -> int:
@@ -2624,6 +2752,23 @@ _AUDIO_MUSIC_RESPONSES = {
             "audio/flac": _AUDIO_BINARY_RESPONSE,
             "application/octet-stream": _AUDIO_BINARY_RESPONSE,
         },
+        "headers": {
+            "X-AbstractCore-Music-Backend": {
+                "description": "The registered music backend that ran (e.g. `abstractmusic:minimax-music3`).",
+                "schema": {"type": "string"},
+            },
+            "X-AbstractCore-Music-Model": {
+                "description": "The model that ran, as the backend reports it (absent when it reports none); printable ASCII, non-ASCII percent-encoded, at most 1 KiB.",
+                "schema": {"type": "string"},
+            },
+            "X-AbstractCore-Music-Metadata": {
+                "description": (
+                    "The backend's own report of the run as compact ASCII JSON (AbstractMusic: model_id, "
+                    "model_id_source, backend, runtime, settings_sources, ...); absent when over 4 KiB."
+                ),
+                "schema": {"type": "string"},
+            },
+        },
     }
 }
 
@@ -2838,11 +2983,7 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
     """
 
     data = _model_payload(payload)
-    if data.get("backend") not in (None, "") or data.get("music_backend") not in (None, ""):
-        raise HTTPException(
-            status_code=422,
-            detail="Music request routing uses `provider` as the backend selector; `backend` and `music_backend` are not supported.",
-        )
+    refuse_unread_selectors(request, data)
 
     prompt = data.get("prompt")
     if prompt is None:
@@ -2858,8 +2999,10 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
     fmt = data.get("format")
     if fmt is None:
         fmt = data.get("response_format")
-    fmt = str(fmt).strip().lower() if isinstance(fmt, str) and fmt.strip() else "wav"
-    if fmt not in {"wav", "mp3", "flac"}:
+    # No format named: none is sent, the backend's own default applies (ElevenLabs Music
+    # writes MP3 only), and the response's Content-Type says what came back.
+    fmt = str(fmt).strip().lower() if isinstance(fmt, str) and fmt.strip() else None
+    if fmt is not None and fmt not in {"wav", "mp3", "flac"}:
         raise HTTPException(status_code=422, detail="format must be one of: wav, mp3, flac.")
 
     output_spec = {
@@ -2882,14 +3025,10 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
             "modality": "music",
             "task": str(data.get("task") or "music_generation"),
             "lyrics": lyrics,
-            "format": fmt,
         }
     )
-    # The selected backend (body `provider` or route prefix) is pinned for the
-    # call: the registry runs exactly it or refuses, never another backend.
-    selected_backend = _requested_music_backend(data, path_provider=path_provider)  # 400 on an unknown selector
-    if selected_backend is not None:
-        output_spec["provider"] = selected_backend
+    if fmt is not None:
+        output_spec["format"] = fmt
     if data.get("duration_s") is not None:
         output_spec["duration_s"] = _optional_float(data.get("duration_s"), field="duration_s")
     if data.get("seconds") is not None:
@@ -2911,7 +3050,15 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
 
     caller_key = _provider_api_key_from_request(request)
     guard_music_credentials(request=request, explicit_provider_key=bool(caller_key), config=_capability_config())
-    core = _music_capability_core_for_request(data, path_provider=path_provider, caller_key=caller_key)
+    # The selected backend (body `provider` or route prefix) is pinned for the
+    # call: the registry runs exactly it or refuses, never another backend.
+    # Resolved after the credential guard, so a refused request learns nothing
+    # about the registered backends.
+    selected_backend = _requested_music_backend(data, path_provider=path_provider)  # 400/501 when it selects none
+    if selected_backend is not None:
+        output_spec["provider"] = selected_backend  # body provider/backend and prefix, reconciled
+        output_spec.pop("backend", None)
+    core = _music_capability_core_for_request(data, backend=selected_backend, caller_key=caller_key)
     try:
         result = core.generate(text=str(prompt), output=output_spec)
         # A sound effect (task text_to_audio) comes back under `sound`, music under `music`.
@@ -2920,15 +3067,79 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
         music_item = music_items[0] if music_items else None
         audio = getattr(music_item, "data", None)
         content_type = getattr(music_item, "content_type", None)
-    except CapabilityUnavailableError as e:
-        raise HTTPException(status_code=501, detail=str(e)) from e
     except Exception as e:
+        refused = refusal_http_exception(e, str(e))
+        if refused is not None:
+            raise refused from e
+        if isinstance(e, CapabilityUnavailableError):
+            raise HTTPException(status_code=501, detail=str(e)) from e
         raise HTTPException(status_code=_plugin_exception_status(e), detail=f"Music generation failed: {e}") from e
 
     if not isinstance(audio, (bytes, bytearray)):
         raise HTTPException(status_code=500, detail="Music backend returned an unexpected type (expected raw bytes).")
 
-    return Response(content=bytes(audio), media_type=str(content_type or "audio/wav"))
+    # Reporting never turns a finished generation into an error: headers are bounded,
+    # sanitized, and left out when they cannot be written.
+    try:
+        headers = _music_result_headers(music_item)
+    except Exception:  # pragma: no cover - defensive: a reporting problem is not a failure
+        headers = {}
+    return Response(content=bytes(audio), media_type=_safe_content_type(content_type), headers=headers)
+
+
+#: Response headers that say what ran (the body stays the audio bytes, unchanged).
+MUSIC_BACKEND_HEADER = "X-AbstractCore-Music-Backend"
+MUSIC_MODEL_HEADER = "X-AbstractCore-Music-Model"
+MUSIC_METADATA_HEADER = "X-AbstractCore-Music-Metadata"
+_HEADER_VALUE_MAX = 1024
+_METADATA_HEADER_MAX = 4096
+
+
+def _header_value(value: Any, limit: int = _HEADER_VALUE_MAX) -> Optional[str]:
+    """A header-safe value: printable ASCII only (anything else percent-encoded, control
+    characters included), at most `limit` characters; None when empty or too long."""
+    import urllib.parse
+
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = urllib.parse.quote(value.strip(), safe="".join(chr(c) for c in range(0x20, 0x7F) if chr(c) not in "%"))
+    return text if len(text) <= limit else None
+
+
+def _safe_content_type(value: Any) -> str:
+    """`type/subtype` (with optional `; params` of safe characters), else application/octet-stream."""
+    import re
+
+    text = value.strip() if isinstance(value, str) else ""
+    # Spaces only between parameters: no control character (CR, LF, tab) is admitted.
+    if re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+( *; *[A-Za-z0-9!#$&^_.+=\"-]+)*", text):
+        return text
+    return "application/octet-stream"
+
+
+def _music_result_headers(item: Any) -> Dict[str, str]:
+    """`X-AbstractCore-Music-Backend` (the backend the registry selected), `-Model` (the
+    model the backend reported it ran; absent when it reported none) and `-Metadata` (the
+    backend's own report as compact ASCII JSON). Each value is printable ASCII (non-ASCII
+    percent-encoded, no control characters); Backend and Model are capped at 1 KiB, the
+    metadata at 4 KiB; a value over its cap is left out."""
+    import json
+
+    headers: Dict[str, str] = {}
+    for name, value in ((MUSIC_BACKEND_HEADER, getattr(item, "backend_id", None)), (MUSIC_MODEL_HEADER, getattr(item, "model", None))):
+        safe = _header_value(value)
+        if safe:
+            headers[name] = safe
+    metadata = getattr(item, "metadata", None)
+    if isinstance(metadata, dict) and metadata:
+        try:
+            text = json.dumps(metadata, ensure_ascii=True, separators=(",", ":"), sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            text = ""
+        safe = _header_value(text, _METADATA_HEADER_MAX)
+        if safe:
+            headers[MUSIC_METADATA_HEADER] = safe
+    return headers
 
 
 @router.post(

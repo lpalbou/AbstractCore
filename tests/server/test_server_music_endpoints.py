@@ -26,7 +26,11 @@ class _EntryPoints:
         return []
 
 
-def _make_fake_music_plugin_ep(calls=None):
+def _make_fake_music_plugin_ep(calls=None, *, declares=None):
+    """`declares`: model ids the backend lists in `provider_details` (a model the request
+    names, with no backend named, selects the backend that declares it); None = no
+    `provider_details` method at all."""
+
     def register(registry):
         class _Music:
             backend_id = "fake-music"
@@ -37,6 +41,8 @@ def _make_fake_music_plugin_ep(calls=None):
                 return b"wav-bytes"
 
         registry.register_music_backend(backend_id="fake-music", factory=lambda _owner: _Music(), priority=0)
+        if declares is not None:
+            registry.declare_models("music", "fake-music", list(declares))
 
     return _FakeEntryPoint(name="fake", value="tests.fake_music:register", obj=register)
 
@@ -120,7 +126,8 @@ def test_audio_music_returns_501_when_plugin_unavailable(client, monkeypatch):
 
 def test_audio_music_happy_path_with_stubbed_plugin(client, monkeypatch):
     calls = []
-    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_fake_music_plugin_ep(calls)]))
+    ep = _make_fake_music_plugin_ep(calls, declares=["ACE-Step/acestep-v15-xl-turbo-diffusers"])
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([ep]))
     _reset_audio_core(monkeypatch)
 
     resp = client.post(
@@ -181,16 +188,23 @@ def test_audio_music_provider_selects_acemusic_and_allow_mp3(client, monkeypatch
     assert calls[0]["format"] == "mp3"
 
 
-def test_audio_music_rejects_legacy_backend_fields(client, monkeypatch):
-    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_fake_music_plugin_ep()]))
+def test_audio_music_backend_is_a_synonym_of_provider_and_music_backend_is_refused(client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_make_fake_multi_music_plugin_ep(calls)]))
     _reset_audio_core(monkeypatch)
 
     resp = client.post("/v1/audio/music", json={"prompt": "hello", "backend": "acemusic", "format": "wav"})
+    assert resp.status_code == 200, resp.text[:300]
+    assert calls[0]["backend_id"] == "abstractmusic:acemusic"
 
-    assert resp.status_code == 422
+    resp = client.post("/v1/audio/music", json={"prompt": "hello", "backend": "acemusic", "provider": "diffusers"})
+    assert resp.status_code == 400 and "two music backends" in resp.text
+
+    resp = client.post("/v1/audio/music", json={"prompt": "hello", "music_backend": "acemusic", "format": "wav"})
+    assert resp.status_code == 400  # refused as asked (`request_refused`), by the music facade
     body = resp.json()
     message = body.get("detail") or (body.get("error") or {}).get("message") or ""
-    assert "provider" in message
+    assert "provider" in message and "music_backend" in message
 
 
 def test_audio_music_missing_ace_key_is_service_configuration_error(client, monkeypatch):
@@ -411,7 +425,10 @@ def test_a_selected_backend_that_is_not_registered_never_falls_back(client, monk
     )
     _reset_audio_core(monkeypatch)
     resp = client.post("/diffusers/v1/audio/music", json={"prompt": "x"}, headers={"X-AbstractCore-Provider-API-Key": "sk-caller-own"})
-    assert resp.status_code == 501, resp.text[:200]
+    # The request names a backend this install does not register: the request is refused
+    # as asked (`request_refused`, 400), with the install hint in the message.
+    assert resp.status_code == 400, resp.text[:200]
+    assert resp.json()["error"]["request_refused"] is True
     assert calls == []
 
 

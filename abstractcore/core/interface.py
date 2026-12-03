@@ -3,7 +3,7 @@ Core interface for LLM providers.
 """
 
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional, Union, Iterator, TYPE_CHECKING
+from typing import Mapping, List, Dict, Any, Optional, Union, Iterator, TYPE_CHECKING
 from .types import GenerateResponse, Message
 
 if TYPE_CHECKING:
@@ -137,8 +137,12 @@ class AbstractCoreInterface(ABC):
                 explicit_prefs = None
 
             merged_prefs: Dict[str, str] = {}
+            # Where each preference came from, named in the registry's error when
+            # it selects no registered backend (it never falls back to another).
+            pref_sources: Dict[str, str] = {}
 
-            # Global config defaults (config-manager) — lowest precedence.
+            # Global config (config-manager) — lowest precedence. Set only by the
+            # user (`abstractcore config --set-stt-backend-id`); unset by default.
             try:
                 from ..config.manager import get_config_manager
 
@@ -147,33 +151,50 @@ class AbstractCoreInterface(ABC):
                 stt_backend_id = None
             if isinstance(stt_backend_id, str) and stt_backend_id.strip():
                 merged_prefs["audio"] = stt_backend_id.strip()
+                pref_sources["audio"] = "the AbstractCore config (audio.stt_backend_id)"
 
-            # Convenience per-instance config (e.g. create_llm(..., music_backend="diffusers")).
-            # Music config accepts exact backend names or full plugin backend ids.
-            try:
-                mb = self.config.get("music_backend")
-            except Exception:
-                mb = None
-            if isinstance(mb, str) and mb.strip():
-                from ..capabilities.music_selectors import resolve_music_backend_id
+            # The host's music backend and model (create_llm(..., music_backend=...,
+            # music_model_id=...)), passed as written: the registry resolves them against
+            # what is REGISTERED when music is used, and refuses by name one that selects
+            # nothing or is not a string (None or "" means "not set").
+            preferred_models: Dict[str, Any] = {}
+            for key, target in (("music_backend", merged_prefs), ("music_model_id", preferred_models)):
+                try:
+                    value = self.config.get(key)
+                except Exception:
+                    value = None
+                if value is not None and value != "":
+                    target["music"] = value  # as written: blank or non-string is refused when used
+                    if target is merged_prefs:
+                        pref_sources["music"] = key
 
-                resolved = resolve_music_backend_id(mb, allow_unknown=True)
-                if resolved:
-                    merged_prefs["music"] = resolved
+            # Per-instance explicit preferences — highest precedence, passed as written.
+            if explicit_prefs is not None and not isinstance(explicit_prefs, Mapping):
+                from ..capabilities.backend_selectors import NAMED_BY_HOST, selection_refusal
 
-            # Per-instance explicit preferences — highest precedence.
-            if isinstance(explicit_prefs, dict):
-                for k, v in explicit_prefs.items():
-                    ks = str(k or "").strip()
-                    vs = str(v or "").strip()
-                    if ks and vs:
-                        merged_prefs[ks] = vs
+                raise selection_refusal(
+                    "unknown",
+                    f"capabilities_preferred_backends must be a mapping {{capability: backend}}, got {type(explicit_prefs).__name__}.",
+                    named_by=NAMED_BY_HOST,
+                    named_by_source="capabilities_preferred_backends",
+                )
+            for k, v in dict(explicit_prefs or {}).items():
+                if v is None or v == "":
+                    continue
+                merged_prefs[k] = v
+                pref_sources[k] = f"capabilities_preferred_backends[{k!r}]"
 
             self._seed_host_voice_credentials()
 
             from ..capabilities.registry import CapabilityRegistry
 
-            self._capability_registry = CapabilityRegistry(self, preferred_backends=merged_prefs or None)
+            self._capability_registry = CapabilityRegistry(
+                self,
+                preferred_backends=merged_prefs or None,
+                preferred_backend_sources=pref_sources or None,
+                preferred_models=preferred_models or None,
+                preferred_model_sources={"music": "music_model_id"} if preferred_models else None,
+            )
         return self._capability_registry
 
     def _seed_host_voice_credentials(self) -> None:

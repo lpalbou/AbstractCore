@@ -126,16 +126,35 @@ class DefaultCoreTextGenerationService:
             self._exit()
 
 
+def host_offers_text_generation(owner: Any) -> bool:
+    """Whether `owner` can answer the text service it would hand capability plugins.
+
+    An owner declares it cannot with `host_text_generation_available = False`
+    (the media-only capability host, which refuses every text request). Such a
+    host offers no text service at all, so a plugin that plans with one when
+    offered (AbstractMusic's music planner) uses its own deterministic path
+    instead of failing every request on a service that can only refuse.
+    """
+
+    return getattr(owner, "host_text_generation_available", True) is not False
+
+
 @dataclass(frozen=True)
 class DefaultCapabilityHostContext:
     owner: Any
 
     @property
-    def text(self) -> DefaultCoreTextGenerationService:
+    def text(self) -> Optional[DefaultCoreTextGenerationService]:
+        """The host text service, or None when the owner has no text model to run it."""
+        if not host_offers_text_generation(self.owner):
+            return None
         return DefaultCoreTextGenerationService(self.owner)
 
     def service(self, name: str) -> Any:
         service_name = str(name or "").strip().lower()
         if service_name in {"text", "text_generation", "core_text", "abstractcore.text"}:
-            return self.text
+            service = self.text
+            if service is None:
+                raise KeyError(f"This capability host has no text generation service ({name!r}): it has no text model.")
+            return service
         raise KeyError(f"Unknown capability host service: {name}")

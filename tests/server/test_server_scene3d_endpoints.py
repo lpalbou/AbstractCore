@@ -234,7 +234,7 @@ def test_scene3d_generations_bad_format_is_422(client, monkeypatch):
     assert resp.status_code == 422
 
 
-def test_scene3d_generations_unknown_provider_is_501(client, monkeypatch):
+def test_scene3d_generations_unknown_provider_is_400(client, monkeypatch):
     monkeypatch.setattr(
         importlib.metadata, "entry_points", lambda: _EntryPoints([_make_fake_scene3d_plugin_ep()])
     )
@@ -243,7 +243,7 @@ def test_scene3d_generations_unknown_provider_is_501(client, monkeypatch):
     resp = client.post(
         "/v1/scene3d/generations", json={"prompt": "a cube", "provider": "not-a-backend"}
     )
-    assert resp.status_code == 501
+    assert resp.status_code == 400  # a name no registered backend has (the music route's rule)
     assert "not-a-backend" in resp.json()["error"]["message"]
 
 
@@ -414,7 +414,7 @@ def test_scene3d_generations_handlers_run_on_threadpool():
 
 @pytest.mark.parametrize("alias", ["hunyuan3d", "hunyuan3d21-local", "step1x-local", "trellis2"])
 def test_scene3d_selector_aliases_resolve(alias):
-    from abstractcore.capabilities.scene3d_selectors import resolve_scene3d_backend_id
+    from abstractcore.capabilities.scene3d_selectors import SCENE3D_BACKEND_ALIASES, resolve_scene3d_backend_id
 
-    resolved = resolve_scene3d_backend_id(alias)
+    resolved = resolve_scene3d_backend_id(alias, registered_ids=sorted(set(SCENE3D_BACKEND_ALIASES.values())))
     assert resolved is not None and resolved.startswith("abstract3d:")

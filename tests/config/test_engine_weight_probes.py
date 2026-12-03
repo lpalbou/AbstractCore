@@ -59,6 +59,9 @@ def offline(monkeypatch, tmp_path):
     cache.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    # The same cache for the engines that judge their own weights (a music plugin reads
+    # the Hugging Face cache huggingface_hub would load from, i.e. this variable).
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
     monkeypatch.setattr(mm, "_hf_cache_dirs", lambda: [cache])
 
     def no_net(*_a, **_k):
@@ -98,13 +101,13 @@ HF_ENGINE_CASES = [
     pytest.param("audiodit", "meituan-longcat/LongCat-AudioDiT-1B", "meituan-longcat/LongCat-AudioDiT-1B", id="audiodit"),
     pytest.param("omnivoice", "k2-fsa/OmniVoice", "k2-fsa/OmniVoice", id="omnivoice"),
     pytest.param("qwen3-tts", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", id="qwen3-tts"),
-    pytest.param("stable-audio-3", "stabilityai/stable-audio-3-medium", "stabilityai/stable-audio-3-medium", id="stable-audio-3"),
-    pytest.param("stable-audio", "stabilityai/stable-audio-open-small", "stabilityai/stable-audio-open-small", id="stable-audio"),
-    pytest.param("acestep", "ACE-Step/acestep-v15-xl-turbo-diffusers", "ACE-Step/acestep-v15-xl-turbo-diffusers", id="acestep"),
-    pytest.param("triposr", "stabilityai/TripoSR", "stabilityai/TripoSR", id="triposr"),
-    pytest.param("trellis2", "microsoft/TRELLIS.2-4B", "microsoft/TRELLIS.2-4B", id="trellis2"),
-    pytest.param("abstract3d:step1x-local", "stepfun-ai/Step1X-3D", "stepfun-ai/Step1X-3D", id="step1x"),
-    pytest.param("hunyuan3d", "tencent/Hunyuan3D-2.1", "tencent/Hunyuan3D-2.1", id="hunyuan3d"),
+    pytest.param("stable-audio-3", "stabilityai/stable-audio-3-medium", "stabilityai/stable-audio-3-medium", marks=_needs("abstractmusic"), id="stable-audio-3"),
+    pytest.param("stable-audio", "stabilityai/stable-audio-open-small", "stabilityai/stable-audio-open-small", marks=_needs("abstractmusic"), id="stable-audio"),
+    pytest.param("acestep", "ACE-Step/acestep-v15-xl-turbo-diffusers", "ACE-Step/acestep-v15-xl-turbo-diffusers", marks=_needs("abstractmusic"), id="acestep"),
+    pytest.param("triposr", "stabilityai/TripoSR", "stabilityai/TripoSR", marks=_needs("abstract3d"), id="triposr"),
+    pytest.param("trellis2", "microsoft/TRELLIS.2-4B", "microsoft/TRELLIS.2-4B", marks=_needs("abstract3d"), id="trellis2"),
+    pytest.param("abstract3d:step1x-local", "stepfun-ai/Step1X-3D", "stepfun-ai/Step1X-3D", marks=_needs("abstract3d"), id="step1x"),
+    pytest.param("hunyuan3d", "tencent/Hunyuan3D-2.1", "tencent/Hunyuan3D-2.1", marks=_needs("abstract3d"), id="hunyuan3d"),
     pytest.param("sdcpp", "FLUX.2-dev", "city96/FLUX.2-dev-gguf", marks=_needs("abstractvision"), id="sdcpp-preset"),
     pytest.param("mlx-gen", "klein-4b", "AbstractFramework/flux.2-klein-4b-4bit", marks=_needs("abstractvision"), id="mlx-gen-preset"),
 ]
@@ -220,9 +223,32 @@ def test_cloning_engines_answer_from_their_own_folder(offline, provider, folder,
 
 @pytest.mark.parametrize("provider", ["elevenlabs-music", "acemusic", "abstractmusic:elevenlabs-music"])
 def test_remote_music_services_are_remote(offline, provider):
+    pytest.importorskip("abstractmusic")  # the plugin registers them (it needs Python 3.10+)
     presence = mm.probe(provider, "elevenlabs/music_v1")
     assert presence.status == mm.PRESENCE_NOT_APPLICABLE
     assert presence.summary_text() == "Served remotely."
+
+
+def test_minimax_music3_weights_are_judged_by_abstractmusic_and_never_downloaded_by_core(offline, monkeypatch):
+    """MiniMax-Music3 downloads only part of its repository by design: a snapshot with
+    some weights is not a usable one, and only the plugin can tell. AbstractCore asks
+    it (`cached_models`) and never starts the download (28.6 GB) itself."""
+
+    plugin = pytest.importorskip("abstractmusic.integrations.abstractcore_plugin")
+    # The verdict under test is about the weights: the same on a machine without the model runtime.
+    monkeypatch.setattr(plugin, "_runtime_installed", lambda extra: True)
+    repo = "MiniMaxAI/MiniMax-Music3"
+    _hf_repo(offline["cache"], repo, files=("model.safetensors",))
+
+    presence = mm.probe("minimax-music3", repo)
+    assert presence.status == mm.PRESENCE_ABSENT, presence
+    assert presence.evidence == "music plugin discovery (cached_models)"
+    assert "incomplete download" in presence.detail  # the plugin's own reason
+    assert presence.downloadable is False and "abstractmusic" in (presence.instruction or "")
+
+    outcome = mm.download("minimax-music3", repo, dry_run=True)
+    assert outcome.ok is False and outcome.status == "failed" and outcome.command == []
+    assert "does not download" in outcome.message
 
 
 def test_a_local_checkpoint_path_is_answered_from_disk(offline, tmp_path):
@@ -255,12 +281,15 @@ def _route_provider_inventory():
         ids.update(known_engines())
     except Exception:
         ids.update({"openai", "openai-compatible", "supertonic", "piper", "audiodit", "qwen3-tts", "omnivoice", "f5_tts", "chroma", "faster-whisper", "transformers-asr"})
-    from abstractcore.capabilities.music_selectors import MUSIC_BACKEND_NAMES
-    from abstractcore.capabilities.scene3d_selectors import SCENE3D_BACKEND_ALIASES, SCENE3D_BACKEND_IDS
+    from abstractcore.capabilities.registry import CapabilityRegistry
+    from abstractcore.capabilities.scene3d_selectors import SCENE3D_BACKEND_ALIASES
 
-    ids.update(MUSIC_BACKEND_NAMES)
-    ids.update(SCENE3D_BACKEND_IDS)
-    ids.update(SCENE3D_BACKEND_ALIASES)
+    # The music and scene3d backends the installed plugins register (no table of them).
+    for info in CapabilityRegistry(object()).list_backend_infos():
+        if info.capability in ("music", "scene3d"):
+            ids.update({info.backend_id, info.backend_id.rsplit(":", 1)[-1]})
+    if importlib.util.find_spec("abstract3d") is not None:
+        ids.update(SCENE3D_BACKEND_ALIASES)  # an alias selects a backend only where abstract3d registers it
     ids.update({"openai", "openai-compatible", "huggingface", "mlx-gen", "mflux", "sdcpp", "diffusers"})  # image / video
     ids.update({"lmstudio", "ollama", "mlx", "mlx-vlm", "huggingface", "vllm", "openrouter", "portkey", "anthropic"})  # text, embedding, rerank
     return sorted(ids)
