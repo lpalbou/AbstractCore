@@ -3,7 +3,28 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 
-class CapabilityError(RuntimeError):
+def _restore_error(cls: type, args: tuple, state: Dict[str, Any]) -> BaseException:
+    """Rebuild an error pickled by `PortableError.__reduce__` without calling its
+    (keyword-only) constructor: same type, `args` (hence message) and attributes."""
+    error = cls.__new__(cls, *args)
+    error.args = args
+    error.__dict__.update(state)
+    return error
+
+
+class PortableError:
+    """Mixin: the error survives a process boundary. `pickle.loads(pickle.dumps(e))` and
+    `copy.copy(e)` give an error of the same type with the same message and attributes
+    (`capability`, `details`, and the refusal contract's `request_refused`, `named_by`,
+    `named_by_source`), so a host that runs capabilities in a child process (AbstractGateway)
+    still reads a refusal as one (`backend_selectors.refusal_attributes`). A chained
+    `__cause__` is not carried by pickle: a wrapper carries what its readers need itself."""
+
+    def __reduce__(self) -> Any:
+        return (_restore_error, (type(self), tuple(self.args), dict(self.__dict__)))  # type: ignore[attr-defined]
+
+
+class CapabilityError(PortableError, RuntimeError):
     """Base class for capability-related errors."""
 
 

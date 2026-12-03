@@ -1062,6 +1062,25 @@ def test_every_selection_refusal_carries_the_contract(monkeypatch, make, expecte
         e.value.__cause__, (BackendSelectorError, ModelSelectorError)
     )
     assert log.get("called") is None
+    _assert_survives_a_process_boundary(e.value)
+
+
+def _assert_survives_a_process_boundary(error):
+    """A host that runs capabilities in a child process (AbstractGateway) copies errors with
+    pickle: type, message, attributes and the refusal reading must survive (the chained cause
+    does not travel; the wrapper carries what readers need)."""
+    import copy
+    import pickle
+
+    from abstractcore.capabilities.backend_selectors import refusal_attributes
+
+    for copied in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+        assert type(copied) is type(error) and str(copied) == str(error) and copied.args == error.args
+        for name in ("capability", "details", "request_refused", "named_by", "named_by_source"):
+            assert getattr(copied, name, None) == getattr(error, name, None), name
+        assert refusal_attributes(copied) == refusal_attributes(error)
+        if error.__cause__ is not None:
+            _assert_survives_a_process_boundary(error.__cause__)
 
 
 @pytest.mark.basic
@@ -1070,6 +1089,7 @@ def test_not_installed_and_failed_to_initialize_are_not_request_refusals(monkeyp
     with pytest.raises(CapabilityUnavailableError) as e:
         CapabilityRegistry(object()).music.generate("x", provider="minimax-music3")
     assert getattr(e.value, "request_refused", None) is None
+    _assert_survives_a_process_boundary(e.value)
 
     def register(registry):
         def broken(_owner):
@@ -1081,6 +1101,7 @@ def test_not_installed_and_failed_to_initialize_are_not_request_refusals(monkeyp
     with pytest.raises(CapabilityUnavailableError) as e:
         CapabilityRegistry(object()).music.generate("x", provider="broken")
     assert "failed to initialize" in str(e.value) and getattr(e.value, "request_refused", None) is None
+    _assert_survives_a_process_boundary(e.value)
 
 
 @pytest.mark.basic

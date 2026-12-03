@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
+from .errors import PortableError
+
 
 #: Who named a refused value (`named_by` of a selection refusal).
 NAMED_BY_REQUEST = "request"
@@ -36,7 +38,7 @@ NAMED_BY_HOST = "host"
 NAMED_BY_STORED_ROUTE = "stored_route"
 
 
-class BackendSelectorError(ValueError):
+class BackendSelectorError(PortableError, ValueError):
     """A selection refusal: the call names no registered backend, or more than one, or
     names it in a form that is refused (a non-string or blank selector, two backends in
     disagreement, an unknown capability key).
@@ -206,7 +208,7 @@ def resolve_backend_selector(
     raise BackendSelectorError(capability=capability, selector=raw, registered=registered, named_by=named_by, named_by_source=named_by_source)
 
 
-class ModelSelectorError(ValueError):
+class ModelSelectorError(PortableError, ValueError):
     """A selection refusal about a model: declared by no registered backend that could run
     it, by more than one, or not runnable by the backend named (`message`). Same refusal
     contract as `BackendSelectorError` (`request_refused`, `named_by`, `named_by_source`).
