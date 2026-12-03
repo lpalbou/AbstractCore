@@ -278,11 +278,13 @@ def _route_provider_inventory():
         ids.update(known_engines())
     except Exception:
         ids.update({"openai", "openai-compatible", "supertonic", "piper", "audiodit", "qwen3-tts", "omnivoice", "f5_tts", "chroma", "faster-whisper", "transformers-asr"})
-    from abstractcore.capabilities.music_selectors import MUSIC_BACKEND_NAMES
-    from abstractcore.capabilities.scene3d_selectors import SCENE3D_BACKEND_ALIASES, SCENE3D_BACKEND_IDS
+    from abstractcore.capabilities.registry import CapabilityRegistry
+    from abstractcore.capabilities.scene3d_selectors import SCENE3D_BACKEND_ALIASES
 
-    ids.update(MUSIC_BACKEND_NAMES)
-    ids.update(SCENE3D_BACKEND_IDS)
+    # The music and scene3d backends the installed plugins register (no table of them).
+    for info in CapabilityRegistry(object()).list_backend_infos():
+        if info.capability in ("music", "scene3d"):
+            ids.update({info.backend_id, info.backend_id.rsplit(":", 1)[-1]})
     ids.update(SCENE3D_BACKEND_ALIASES)
     ids.update({"openai", "openai-compatible", "huggingface", "mlx-gen", "mflux", "sdcpp", "diffusers"})  # image / video
     ids.update({"lmstudio", "ollama", "mlx", "mlx-vlm", "huggingface", "vllm", "openrouter", "portkey", "anthropic"})  # text, embedding, rerank

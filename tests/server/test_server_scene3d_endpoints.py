@@ -414,7 +414,7 @@ def test_scene3d_generations_handlers_run_on_threadpool():
 
 @pytest.mark.parametrize("alias", ["hunyuan3d", "hunyuan3d21-local", "step1x-local", "trellis2"])
 def test_scene3d_selector_aliases_resolve(alias):
-    from abstractcore.capabilities.scene3d_selectors import resolve_scene3d_backend_id
+    from abstractcore.capabilities.scene3d_selectors import SCENE3D_BACKEND_ALIASES, resolve_scene3d_backend_id
 
-    resolved = resolve_scene3d_backend_id(alias)
+    resolved = resolve_scene3d_backend_id(alias, registered_ids=sorted(set(SCENE3D_BACKEND_ALIASES.values())))
     assert resolved is not None and resolved.startswith("abstract3d:")

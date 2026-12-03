@@ -65,10 +65,13 @@ A model named without a backend selects the ONE registered backend that declares
 compared case-insensitively). Declared by several: the host's preference if it is one of
 them, else refused naming them. Declared by none: the host's preference, else the route's
 backend, receives it only when its declaration is empty or absent (it runs any
-checkpoint); else refused naming the model. The backend is handed the highest-level model
-it runs (one it declares, or any when its declaration is empty or absent): a lower-level
-model it does not run is not handed over, and a request naming a backend and a model that
-backend does not run is refused. A selector that is not a string or is blank is refused
+checkpoint); else refused naming the model. A model named at the same level as the
+backend (request `provider` + `model`, host `music_backend` + `music_model_id`, route
+provider + model) must be one that backend runs (one it declares, or any when its
+declaration is empty or absent), else the call is refused naming that level; it is never
+dropped. With no model at that level, a model from a strictly lower level is handed over
+only to a backend that DECLARES it (a backend that runs any checkpoint receives a model
+only from the level that selected it or from the request). A selector that is not a string or is blank is refused
 (an empty string means "not named"); so are `backend_id`, `provider_id`, `engine`,
 `music_backend` as request fields, a miscased `Provider`, and on the server a selector in
 the query string. A preference of None or "" means "no preference"; a preference is checked
@@ -77,8 +80,9 @@ never rewritten.
 
 Discovery (`available_providers`, `list_models`, `list_operations`, the server's
 discovery routes) asks the selected backend, then the highest-priority backend of every
-other plugin that registered backends for the capability. When the host's preference
-selects nothing, discovery still lists what is registered and reports the problem
+other plugin that registered backends for the capability. When the host's preference,
+or the configured route, selects nothing, discovery still lists what is registered and
+reports the problem
 (`registry.selection_problem(...)`, `selection_error` in the server payloads; a
 preference for a capability nothing registers is listed as `unused_preferences` in
 `status()`); only generation refuses. Music behaviour is never read from the environment
@@ -98,7 +102,7 @@ reused with its backends; a changed configuration rebuilds it.
   releases). Include models whose weights are not downloaded yet: such a model still
   selects its backend, which then reports the missing weights. An EMPTY declaration means
   "runs any checkpoint": the backend is never selected by a model alone, and it receives
-  any model it is sent. A backend that declares nothing is never selected by a model.
+  the model of the level that selected it or of the request. A backend that declares nothing is never selected by a model.
   Declaring again replaces; declaring for a backend that is not registered raises
   `ValueError`. Routing by model reads only declarations: it builds no backend but the
   selected one and opens no connection.

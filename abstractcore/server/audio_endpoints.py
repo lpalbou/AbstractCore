@@ -984,16 +984,7 @@ def _optional_int(value: Any, *, field: str) -> Optional[int]:
         raise HTTPException(status_code=422, detail=f"Invalid {field}: expected an integer.") from e
 
 
-from ..capabilities.backend_selectors import BackendSelectorError, normalize_backend_selector
-from ..capabilities.music_selectors import resolve_music_backend_id
-
-
-def _registered_music_backend_ids() -> List[str]:
-    """The music backend ids registered in this server process (the shared
-    capability host's registry: the registry that serves the request).
-    Lists registrations only; no backend is instantiated."""
-    registry = _get_capability_core().capabilities
-    return [info.backend_id for info in registry.list_backend_infos("music")]
+from ..capabilities.backend_selectors import normalize_backend_selector
 
 
 def requested_backend(capability: str, selectors: List[tuple]) -> Optional[str]:
@@ -1075,19 +1066,9 @@ def _music_key_slot_backend(value: Any) -> Optional[str]:
 
 
 def _music_caller_key_config(backend: Optional[str]) -> tuple:
-    """The owner keys a caller key is handed over as: only the selected
-    backend's (none for a local backend); with no selection, the configured
-    backend's, else every remote backend's (whichever the registry picks sees
-    only the caller's key)."""
-    if backend is None:
-        configured = _capability_config().get("music_backend")
-        if isinstance(configured, str) and configured.strip():
-            try:
-                backend = resolve_music_backend_id(configured, registered_ids=_registered_music_backend_ids())
-            except BackendSelectorError:
-                # The registry refuses this preference when the request runs
-                # (no backend is used in its place): no key slot is filled.
-                return ()
+    """The owner keys a caller key is handed over as: only the selected backend's (none
+    for a local backend); with no selection, every remote backend's (whichever the
+    registry picks sees only the caller's key)."""
     if backend is None:
         return tuple(MUSIC_SERVER_KEYS.values())
     key = MUSIC_BACKEND_KEY_CONFIG.get(backend)
@@ -3130,7 +3111,8 @@ def _safe_content_type(value: Any) -> str:
     import re
 
     text = value.strip() if isinstance(value, str) else ""
-    if re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(\s*;\s*[A-Za-z0-9!#$&^_.+=\"-]+)*", text):
+    # Spaces only between parameters: no control character (CR, LF, tab) is admitted.
+    if re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+( *; *[A-Za-z0-9!#$&^_.+=\"-]+)*", text):
         return text
     return "application/octet-stream"
 

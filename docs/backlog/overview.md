@@ -10,10 +10,12 @@ Use this file as the entry point for planning status, recommended next work, and
 ## Counts
 
 - Planned: 33
-- Proposed: 29
+- Proposed: 30
 - Completed: 53
 - Deprecated: 6
 - Recurrent: 0
+
+2026-12-03: added proposed [1372](proposed/1372_server_load_time_music_options_should_be_configuration_not_per_request_cores.md): load-time music options chosen per request build one capability each (a caller key with nothing named rebuilds the local default per request); make them server configuration.
 
 2026-12-03: added proposed [1371](proposed/1371_a_registered_backend_states_what_an_explicit_download_fetches.md): a registered backend states per declared model what an explicit download fetches (`repo_id`, optional `allow_patterns`, `revision`), so `abstractcore models download` can fetch MiniMax-Music3's partial repository without a hard-coded name; today it refuses.
 

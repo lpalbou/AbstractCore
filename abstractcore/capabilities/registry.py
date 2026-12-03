@@ -937,10 +937,12 @@ class CapabilityRegistry:
         it; else the route's backend; else the route's model selects it; else the highest
         priority. A name at the deciding level that selects nothing is refused.
 
-        Model: the highest-level model the selected backend can run (`_model_for`: one it
-        declares, or any when its declaration is empty or absent); a lower-level model it
-        cannot run is not handed over. A request naming a backend and a model it cannot run
-        is refused. A non-string or blank value at any level is refused.
+        Model: the model named at the level that selected the backend, which the backend must
+        run (one it declares, or any when its declaration is empty or absent), else refused
+        with that level; with none there, a model from a strictly lower level only when the
+        backend DECLARES it (a backend that runs any checkpoint receives a model only from
+        the level that selected it or from the request). A non-string or blank value at any
+        level is refused.
         """
         self._ensure_plugins_loaded()
         cap = str(capability or "").strip()
@@ -965,26 +967,39 @@ class CapabilityRegistry:
                     named_by_source=source,
                 )
 
-        def runnable(bid: str, *candidates: Any) -> Optional[str]:
-            return next((m for m in (self._model_for(cap, bid, c) for c in candidates) if m), None)
+        def same_level(bid: str, chosen_model: Any, level: str, source: str) -> Optional[str]:
+            """The model named at the level that named the backend: the backend must run it."""
+            if chosen_model is None:
+                return None
+            runs = self._model_for(cap, bid, chosen_model)
+            if runs is None:
+                declared = self.declared_models(cap)
+                elsewhere = backends_declaring_model(chosen_model, {b: d["models"] for b, d in declared.items()})
+                message = (
+                    f"The {cap} backend {bid!r} named by {source} does not run model {chosen_model.strip()!r} "
+                    f"(it declares: {', '.join(declared[bid]['models'])}"
+                    + (f"; the model is declared by {', '.join(elsewhere)}" if elsewhere else "")
+                    + "); no other backend is used in its place. Name a model it runs, or the backend that runs this one."
+                )
+                cause = ModelSelectorError(capability=cap, model=chosen_model.strip(), message=message, named_by=level, named_by_source=source)
+                raise selection_refusal(cap, message, named_by=level, named_by_source=source, cause=cause) from cause
+            return runs
+
+        def declared_lower(bid: str, *lower_models: Any) -> Optional[str]:
+            """A model from a strictly lower level: handed over only to a backend that DECLARES it."""
+            declared = (self._declarations.get(cap) or {}).get(bid) or {}
+            for candidate in lower_models:
+                wanted = normalize_model_id(candidate)
+                match = next((m for m in declared.get("models") or () if normalize_model_id(m) == wanted), None)
+                if wanted and match:
+                    return match
+            return None
 
         if backend is not None:
             bid = self.resolve_backend_id(cap, backend, named_by_source="provider")
             if model is not None:
-                chosen = self._model_for(cap, bid, model)
-                if chosen is None:
-                    declared = self.declared_models(cap)
-                    elsewhere = backends_declaring_model(model, {b: d["models"] for b, d in declared.items()})
-                    message = (
-                        f"The {cap} backend {bid!r} named by the request does not run model {model.strip()!r} "
-                        f"(it declares: {', '.join(declared[bid]['models'])}"
-                        + (f"; the model is declared by {', '.join(elsewhere)}" if elsewhere else "")
-                        + "); no other backend is used in its place. Name a model it runs, or the backend that runs this one."
-                    )
-                    cause = ModelSelectorError(capability=cap, model=model.strip(), message=message, named_by=NAMED_BY_REQUEST, named_by_source="model")
-                    raise selection_refusal(cap, message, named_by=NAMED_BY_REQUEST, named_by_source="model", cause=cause) from cause
-                return BackendSelection(bid, chosen)
-            return BackendSelection(bid, runnable(bid, host_model, route_model))
+                return BackendSelection(bid, same_level(bid, model, NAMED_BY_REQUEST, "model"))
+            return BackendSelection(bid, declared_lower(bid, host_model, route_model))
         if model is not None:
             bid = self._backend_for_model(
                 cap, model.strip(), named_by=NAMED_BY_REQUEST, source="model", preferred=host_backend, route_backend=route_backend
@@ -992,7 +1007,9 @@ class CapabilityRegistry:
             return BackendSelection(bid, self._model_for(cap, bid, model))
         if host_backend is not None:
             bid = self._resolve_stored(cap, host_backend, NAMED_BY_HOST)
-            return BackendSelection(bid, runnable(bid, host_model, route_model))
+            if host_model is not None:
+                return BackendSelection(bid, same_level(bid, host_model, NAMED_BY_HOST, host_model_source))
+            return BackendSelection(bid, declared_lower(bid, route_model))
         if host_model is not None:
             bid = self._backend_for_model(
                 cap, host_model.strip(), named_by=NAMED_BY_HOST, source=host_model_source, preferred=None, route_backend=route_backend
@@ -1000,7 +1017,7 @@ class CapabilityRegistry:
             return BackendSelection(bid, self._model_for(cap, bid, host_model))
         if route_backend is not None:
             bid = self._resolve_stored(cap, route_backend, NAMED_BY_STORED_ROUTE)
-            return BackendSelection(bid, runnable(bid, route_model))
+            return BackendSelection(bid, same_level(bid, route_model, NAMED_BY_STORED_ROUTE, f"output.{cap} route"))
         if route_model is not None:
             bid = self._backend_for_model(
                 cap, route_model.strip(), named_by=NAMED_BY_STORED_ROUTE, source=f"output.{cap} route", preferred=None, route_backend=None
@@ -1013,8 +1030,9 @@ class CapabilityRegistry:
         return self.select(capability, **selectors).backend_id
 
     def selection_problem(self, capability: str) -> Optional[Dict[str, Any]]:
-        """Why `capability` has no selected backend (a host preference or model that selects
-        nothing, or a preference for a capability nothing registers), as data for discovery
+        """Why `capability` has no selected backend (a host preference or model, or the
+        configured output route, that selects nothing; or a preference for a capability
+        nothing registers), as data for discovery
         payloads: `{"capability", "message", "request_refused", "named_by",
         "named_by_source", ...details}`; None when one is selected. Discovery keeps answering
         with what is registered; only acting calls refuse."""
@@ -1031,7 +1049,16 @@ class CapabilityRegistry:
                 }
             return None
         try:
-            self.select(cap)
+            # The configured output route too (music, scene3d): a stale route is reported here,
+            # not only refused at generation.
+            route = StoredRoute()
+            reader = getattr(self._owner, "_stored_output_route", None)
+            if callable(reader):
+                from ..core.generate_contract import REGISTRY_ROUTED_MODALITIES
+
+                if cap in REGISTRY_ROUTED_MODALITIES:
+                    route = reader({"modality": cap})
+            self.select(cap, route_backend=route.provider, route_model=route.model)
         except CapabilityUnavailableError as e:
             return {"capability": cap, "message": str(e), **refusal_attributes(e), **dict(getattr(e, "details", None) or {})}
         return None

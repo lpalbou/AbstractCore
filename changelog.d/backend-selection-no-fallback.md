@@ -13,7 +13,9 @@
   it runs any checkpoint, else refused naming the model.
 - **One order of precedence**: what the request names, then what the host was constructed with, then the configured
   `output.<modality>` route, then the highest priority. A configured route never replaces nor refuses a backend or a
-  model the request or the host names; the backend receives only a model it runs.
+  model the request or the host names. A model named at the same level as its backend (request, host, or route) must
+  be one that backend runs, else the call is refused naming that level; a lower level's model goes only to a
+  backend that declares it.
 - **`registry.declare_models(capability, backend_id, models, *, remote=None)` for plugin authors**: declare at
   registration the models each backend runs (an empty list: it runs any checkpoint and is never selected by a model
   alone). Routing by model builds no other backend and opens no connection. `registry.select(...)` returns the
@@ -32,7 +34,8 @@
 ### Changed
 
 - **No music format is forced**: without `format`, the backend's own default applies and its MIME type is reported.
-- **Discovery reports a preference that selects nothing** (`selection_error`, `unused_preferences` in `status()`)
+- **Discovery reports a preference or configured route that selects nothing** (`selection_error`,
+  `unused_preferences` in `status()`)
   and keeps listing what is registered, including a second plugin's backends; only generation refuses.
 - **The server reuses its capability backends** and follows its configuration while it runs: a changed or removed
   route applies at once, without a restart, and a backend a request names is built once.
@@ -47,6 +50,11 @@
   `ABSTRACTMUSIC_TEXT_PLANNER`, `ABSTRACTMUSIC_REVISION` and `ABSTRACTCORE_MUSIC_BACKEND` no longer configure the
   server; a stray one is listed as `ignored_environment`. **Migration**: set `output.music` with
   `abstractcore config`.
+
+- **Static backend tables**: `music_selectors.MUSIC_BACKEND_IDS` / `MUSIC_BACKEND_NAMES`,
+  `scene3d_selectors.SCENE3D_BACKEND_IDS`, and the registry-free form of `resolve_music_backend_id` /
+  `resolve_scene3d_backend_id` (both now take `registered_ids=`). **Migration**: list registered backends with
+  `registry.list_backend_infos(capability)`.
 
 ### Fixed
 
