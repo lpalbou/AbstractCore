@@ -280,7 +280,12 @@ class StructuredOutputHandler:
         if provider_name == 'HuggingFaceProvider':
             # Check if it's a GGUF model - these use llama-cpp-python which supports native structured outputs
             if hasattr(provider, 'model_type') and provider.model_type == 'gguf':
-                return True
+                # llama.cpp's grammar applies from the first generated token: behind a template
+                # whose generation prompt opens a thinking block (LFM3), the JSON is written
+                # inside that block, Core files it as unfinished reasoning, and the request is
+                # generated a second time on the prompted lane. One prompted generation instead.
+                lands_in_thinking = getattr(provider, "gguf_constrained_output_lands_in_thinking", None)
+                return not (callable(lands_in_thinking) and lands_in_thinking())
 
             # Check if it's a Transformers model with Outlines available
             if hasattr(provider, 'model_type') and provider.model_type == 'transformers':
@@ -290,13 +295,22 @@ class StructuredOutputHandler:
                 except ImportError:
                     return False
 
-        # MLXProvider supports native via Outlines
+        # MLXProvider supports native via Outlines, on its mlx-lm lane only: a model served
+        # through mlx-vlm (LFM3, Qwen4-Exp, MTP checkpoints, batching) has no Outlines lane, so
+        # a "native" attempt there was an unconstrained generation without the schema in the
+        # prompt, and every request generated twice (measured on LFM3-1.7B, 2026-11-30: 3 native
+        # + 3 prompted generations for 3 requests).
         if provider_name == 'MLXProvider':
             try:
                 import outlines
-                return True
             except ImportError:
                 return False
+            # An explicit `structured_output_method="native_outlines"` still goes to the
+            # provider, which refuses it on the mlx-vlm lane (never a silent switch to prompted).
+            return (
+                getattr(provider, "_mtp_processor", None) is None
+                or getattr(provider, "structured_output_method", "auto") == "native_outlines"
+            )
 
         # For other providers, check model capabilities
         capabilities = getattr(provider, 'model_capabilities', {})

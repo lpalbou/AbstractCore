@@ -281,3 +281,22 @@ def test_hy_stream_still_strips_the_wrapper(step: int) -> None:
     assert _calls(calls) == [("save_memory", {"fact": "Alex is allergic to peanuts"})]
     assert content.strip() == "Saving."
     assert unparsed is None
+
+
+# --- A structured answer is not a tool call (LFM3 integration, 2026-11-30) ---
+
+
+def test_a_json_answer_naming_no_offered_tool_is_not_a_call() -> None:
+    """Recorded LFM3-1.7B structured-output answer: with the request's tools known, a JSON
+    object is a call only when it names one of them (the stream's rule for ```json blocks),
+    for every family. The pin above (no tools given: `tool_names=None`) keeps reading any
+    name, for a caller that does not know the offered tools."""
+    answer = '{"name": "Maria Lopez", "age": 34, "skills": ["python", "sql"]}'
+    for model in ("LiquidAI/LFM3-1.7B-MLX-4bit", "Qwen/Qwen3-8B", "mistralai/Mistral-7B-Instruct-v0.3", None):
+        assert parse_tool_calls(answer, model, tool_names={"get_weather"}) == []
+        assert parse_tool_calls(answer, model, tool_names=set()) == []
+    # the envelope itself still parses
+    call = '<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>'
+    assert _calls(parse_tool_calls(call, "LiquidAI/LFM3-1.7B-MLX-4bit", tool_names={"get_weather"})) == [
+        ("get_weather", {"city": "Paris"})
+    ]

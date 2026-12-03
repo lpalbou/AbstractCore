@@ -1387,6 +1387,16 @@ class BaseProvider(AbstractCoreInterface, ABC):
         ):
             return error
 
+        # A request this provider or model cannot carry (an attachment the route cannot
+        # deliver, a file that cannot be read) is the CALLER's, decided before anything is
+        # sent: keep its type. Wrapped as ProviderAPIError("API error: ...") it was retried
+        # as a transient fault and reached HTTP clients as a server error.
+        from ..exceptions import UnsupportedFeatureError
+        from ..media.base import MediaProcessingError
+
+        if isinstance(error, (UnsupportedFeatureError, MediaProcessingError)):
+            return error
+
         # `require_acceleration=True` is a caller assertion about the LANE, not a
         # transient API fault. Wrapping it into ProviderAPIError would destroy
         # both the type callers catch and the machine-readable `.reason` that is
@@ -4467,13 +4477,23 @@ class BaseProvider(AbstractCoreInterface, ABC):
                     media_enrichment = enrichments
 
                 elif policy == "auto":
-                    if model_supports_audio:
+                    # The native path needs both a model that hears AND a provider route that
+                    # carries audio to it (`_carries_native_audio`); otherwise the configured
+                    # speech-to-text serves the request, as for a model that cannot hear.
+                    if model_supports_audio and self._carries_native_audio():
                         pass  # provider-native path
                     else:
                         if not stt_route_default:
+                            why = (
+                                f"model '{self.model}' hears, but {self.__class__.__name__} has no route that carries audio to it"
+                                if model_supports_audio
+                                else f"Audio input is not supported by model '{self.model}'"
+                            )
                             raise UnsupportedFeatureError(
-                                f"Audio input is not supported by model '{self.model}', and input.voice is not configured. "
-                                "Configure the input.voice capability default for STT fallback, or choose an audio-capable model."
+                                f"{why}, and input.voice is not configured. "
+                                "Configure the input.voice capability default for speech-to-text, or pass "
+                                "audio_policy='speech_to_text' with a speech-to-text engine installed, or choose a "
+                                "route that carries audio."
                             )
                         stt_language = kwargs.pop("audio_language", None) or kwargs.pop(
                             "stt_language", None
@@ -5572,6 +5592,12 @@ class BaseProvider(AbstractCoreInterface, ABC):
                             model_capabilities=self.model_capabilities,
                             assume_visible_start=thinking_effectively_off
                             or native_separated_reasoning,
+                            # A model the registry says closes a block it was never given
+                            # with thinking off (LFM3): that one tag is markup, removed and
+                            # counted in metadata `thinking_stray_close_tags`.
+                            strip_stray_close=self._strips_stray_close_tag(
+                                thinking_effectively_off, native_separated_reasoning
+                            ),
                         )
                         last_chunk: Optional[GenerateResponse] = None
                         last_seen_usage: Optional[Dict[str, Any]] = None
@@ -5691,9 +5717,15 @@ class BaseProvider(AbstractCoreInterface, ABC):
                                     model_capabilities=self.model_capabilities,
                                 )
                                 if thinking_stripper is not None:
+                                    stray_before = thinking_stripper.stray_close_tags
                                     processed_chunk.content = thinking_stripper.process(
                                         processed_chunk.content
                                     )
+                                    if thinking_stripper.stray_close_tags != stray_before:
+                                        processed_chunk.metadata = dict(processed_chunk.metadata or {})
+                                        processed_chunk.metadata["thinking_stray_close_tags"] = (
+                                            thinking_stripper.stray_close_tags
+                                        )
                                     # Inline thinking streams as `reasoning_delta` as it
                                     # is generated (display only; the complete
                                     # `reasoning` still comes from the stripper at the
@@ -6692,17 +6724,31 @@ class BaseProvider(AbstractCoreInterface, ABC):
             return response
 
         # Parse tool calls from response content using UniversalToolHandler
-        tool_call_response = self.tool_handler.parse_response(response.content, mode="prompted")
+        tool_names = self._offered_tool_names(tools)
+        tool_call_response = self.tool_handler.parse_response(
+            response.content, mode="prompted", tool_names=tool_names
+        )
         tool_calls = tool_call_response.tool_calls
 
         if not tool_calls:
             return response
 
         # Execute with events and return result
-        return self._execute_tools_with_events(response, tool_calls, execute_tools_param)
+        return self._execute_tools_with_events(
+            response, tool_calls, execute_tools_param, tool_names=tool_names
+        )
+
+    def _offered_tool_names(self, tools: Optional[List[Any]]) -> set[str]:
+        """Names of the tools offered on a request (any accepted tool shape)."""
+        return self._get_allowed_tool_names(self._convert_request_tools(tools, warn_unknown=False))
 
     def _execute_tools_with_events(
-        self, response: GenerateResponse, tool_calls: List, execute_tools_param: bool = None
+        self,
+        response: GenerateResponse,
+        tool_calls: List,
+        execute_tools_param: bool = None,
+        *,
+        tool_names: Optional[set[str]] = None,
     ) -> GenerateResponse:
         """Core tool execution with event emission (shared implementation)"""
         # Check if tool execution is enabled
@@ -6765,7 +6811,9 @@ class BaseProvider(AbstractCoreInterface, ABC):
 
         # Return updated response with tool results
         # Use the cleaned content from tool parsing
-        tool_call_response = self.tool_handler.parse_response(response.content, mode="prompted")
+        tool_call_response = self.tool_handler.parse_response(
+            response.content, mode="prompted", tool_names=tool_names
+        )
         cleaned_content = tool_call_response.content or ""
         return GenerateResponse(
             content=cleaned_content + results_text,
@@ -8771,6 +8819,47 @@ class BaseProvider(AbstractCoreInterface, ABC):
         """Rough estimation of token count for given text"""
         return super().estimate_tokens(text)
 
+    def _carries_native_audio(self) -> bool:
+        """Whether this provider delivers an audio attachment to the model itself. No provider
+        in AbstractCore does today (Ollama, LM Studio and the GGUF lane have no audio transport;
+        the MLX native lane takes image frames only): under `audio_policy='auto'` a model the
+        registry says hears is then served by the configured speech-to-text, like any other."""
+        return False
+
+    def _strips_stray_close_tag(self, thinking_off: bool, native_separated_reasoning: bool) -> bool:
+        """With thinking off, remove the one closing tag a model writes for a block it was never
+        given: only for a model whose registry entry declares that leak
+        (`thinking_off_leaks_close_tag`: LFM3-1.7B, LFM3-VL), never on a route that already
+        separates reasoning (LM Studio's native one); every other answer keeps every character."""
+        caps = self.model_capabilities if isinstance(getattr(self, "model_capabilities", None), dict) else {}
+        return bool(thinking_off and not native_separated_reasoning and caps.get("thinking_off_leaks_close_tag") is True)
+
+    def _media_not_delivered(self, media: Any, *, route: str, cause: Any) -> UnsupportedFeatureError:
+        """The error for an attachment this provider cannot deliver to the model.
+
+        Never a text-only request instead: a model asked about a picture or a recording
+        it never received answers anyway, and nobody can tell (finding 2026-11-30: the
+        OpenAI-compatible lane caught an encoding error, logged it and sent the text
+        alone). Names the model, the route and the kind of each attachment."""
+        items = media if isinstance(media, (list, tuple)) else [media]
+        described = []
+        for item in items:
+            kind = getattr(getattr(item, "media_type", None), "value", None) or getattr(item, "media_type", None)
+            path = getattr(item, "file_path", None)
+            if isinstance(item, dict):
+                kind = kind or item.get("media_type") or item.get("type")
+                path = path or item.get("file_path") or item.get("path")
+            if isinstance(item, str):
+                path = item
+            name = str(path).replace("\\", "/").rsplit("/", 1)[-1] if path else None
+            described.append(f"{kind or 'file'}" + (f" '{name}'" if name else ""))
+        what = ", ".join(described) or "file"
+        reason = f"{type(cause).__name__}: {cause}" if isinstance(cause, BaseException) else str(cause)
+        return UnsupportedFeatureError(
+            f"{self.__class__.__name__} cannot deliver the attached {what} to model '{self.model}' "
+            f"({route}): {reason}. The request was not sent without it."
+        )
+
     def _process_media_content(
         self,
         media: List[Union[str, Dict[str, Any], "MediaContent"]],
@@ -8823,10 +8912,9 @@ class BaseProvider(AbstractCoreInterface, ABC):
                     if result.success:
                         processed_media.append(result.media_content)
                     else:
-                        self.logger.warning(
-                            f"Failed to process media file {media_item}: {result.error_message}"
+                        raise self._media_not_delivered(
+                            media_item, route="reading the attachment", cause=result.error_message
                         )
-                        continue
 
                 elif hasattr(media_item, "media_type"):
                     # Already a MediaContent object
@@ -8876,8 +8964,8 @@ class BaseProvider(AbstractCoreInterface, ABC):
                                 media_content.mime_type = content_type.strip()
                             processed_media.append(media_content)
                         else:
-                            self.logger.warning(
-                                f"Failed to process media file {file_path_raw}: {result.error_message}"
+                            raise self._media_not_delivered(
+                                media_item, route="reading the attachment", cause=result.error_message
                             )
                         continue
 
@@ -8886,19 +8974,20 @@ class BaseProvider(AbstractCoreInterface, ABC):
                         media_content = MediaContent.from_dict(media_item)
                         processed_media.append(media_content)
                     except Exception as e:
-                        self.logger.warning(f"Failed to convert media dict at index {i}: {e}")
-                        continue
+                        raise self._media_not_delivered(
+                            media_item, route=f"reading attachment {i + 1}", cause=e
+                        ) from e
 
                 else:
-                    self.logger.warning(f"Unsupported media type at index {i}: {type(media_item)}")
-                    continue
+                    raise self._media_not_delivered(
+                        media_item, route=f"reading attachment {i + 1}",
+                        cause=f"unsupported attachment type {type(media_item).__name__}",
+                    )
 
+            except UnsupportedFeatureError:
+                raise
             except Exception as e:
-                self.logger.warning(f"Failed to process media item at index {i}: {e}")
-                continue
-
-        if not processed_media and media:
-            self.logger.warning("No media items were successfully processed")
+                raise self._media_not_delivered(media_item, route=f"reading attachment {i + 1}", cause=e) from e
 
         return processed_media
 
@@ -9200,7 +9289,7 @@ class BaseProvider(AbstractCoreInterface, ABC):
             return response
 
         try:
-            parsed = tool_handler.parse_response(content, mode="prompted")
+            parsed = tool_handler.parse_response(content, mode="prompted", tool_names=allowed_names)
         except Exception:
             return response
 
@@ -9285,7 +9374,7 @@ class BaseProvider(AbstractCoreInterface, ABC):
         for opener in self._TOOL_ENVELOPE_OPENER_RE.finditer(body):
             tail = body[opener.start():]
             try:
-                parsed = tool_handler.parse_response(tail, mode="prompted")
+                parsed = tool_handler.parse_response(tail, mode="prompted", tool_names=allowed_names)
             except Exception:
                 continue
             calls = getattr(parsed, "tool_calls", None)

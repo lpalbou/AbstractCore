@@ -80,7 +80,8 @@ from ..embeddings.models import (
     list_available_providers as _list_embedding_providers,
     list_direct_embedding_providers as _list_direct_embedding_providers,
 )
-from ..exceptions import AuthenticationError, DecisionModelError, EndpointUnreachableError, GenerationCancelledError, InvalidRequestError, ModelNotFoundError, ProviderAPIError, RateLimitError
+from ..exceptions import AuthenticationError, DecisionModelError, EndpointUnreachableError, GenerationCancelledError, InvalidRequestError, ModelNotFoundError, ProviderAPIError, RateLimitError, UnsupportedFeatureError
+from ..media.base import MediaProcessingError
 from ..providers.base import PromptCacheError
 from ..providers.model_capabilities import modalities_for_model
 from ..utils.structured_logging import get_logger, configure_logging
@@ -3195,13 +3196,16 @@ def generate_streaming_responses_response(
             cleanup_thread = threading.Thread(target=delayed_streaming_cleanup, daemon=True)
             cleanup_thread.start()
 
+    except GenerationCancelledError as e:
+        # A Stop (the client left, or the host cancelled): nobody is reading, not a failure.
+        logger.info("Stream cancelled", request_id=request_id, detail=str(e))
     except Exception as e:
         logger.error(
             "❌ Responses streaming failed",
             request_id=request_id,
             error=str(e),
         )
-        error_chunk = {"error": {"message": str(e), "type": "server_error"}}
+        error_chunk = _stream_error_event(e)
         yield f"data: {json.dumps(error_chunk)}\n\n"
         yield "data: [DONE]\n\n"
     finally:
@@ -5054,16 +5058,38 @@ def convert_to_abstractcore_messages(openai_messages: List[ChatMessage]) -> List
 
     return messages
 
-def create_syntax_rewriter(target_format: SyntaxFormat, model_name: str) -> ToolCallSyntaxRewriter:
-    """Create appropriate syntax rewriter for target format."""
+def create_syntax_rewriter(
+    target_format: SyntaxFormat, model_name: str, tools: Optional[List[Dict[str, Any]]] = None
+) -> ToolCallSyntaxRewriter:
+    """Create appropriate syntax rewriter for target format.
+
+    `tools`: the request's tools; the rewriter reads a JSON object as a tool call only
+    when it names one of them (no tools: no JSON object is a call)."""
     if target_format == SyntaxFormat.PASSTHROUGH:
-        return create_passthrough_rewriter()
+        rewriter = create_passthrough_rewriter()
     elif target_format == SyntaxFormat.CODEX:
-        return create_codex_rewriter(model_name)
+        rewriter = create_codex_rewriter(model_name)
     elif target_format == SyntaxFormat.OPENAI:
-        return create_openai_rewriter(model_name)
+        rewriter = create_openai_rewriter(model_name)
     else:
-        return ToolCallSyntaxRewriter(target_format, model_name=model_name)
+        rewriter = ToolCallSyntaxRewriter(target_format, model_name=model_name)
+    rewriter.tool_names = _request_tool_names(tools)
+    return rewriter
+
+
+def _request_tool_names(tools: Optional[List[Any]]) -> set:
+    """Tool names of an OpenAI-shaped `tools` list (`{"type": "function", "function": {"name": ...}}` or `{"name": ...}`)."""
+    names = set()
+    for tool in tools or []:
+        if hasattr(tool, "model_dump"):
+            tool = tool.model_dump()
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = function.get("name")
+        if isinstance(name, str) and name.strip():
+            names.add(name.strip())
+    return names
 
 
 def _normalize_model_residency_task(task: Optional[str]) -> str:
@@ -9247,6 +9273,32 @@ def _endpoint_unreachable_payload(exc: "EndpointUnreachableError") -> Dict[str, 
     }
 
 
+def _request_refusal_code(exc: BaseException) -> Optional[str]:
+    """The stable error code of a request this server refuses as the CALLER's (HTTP 400), or None.
+
+    `UnsupportedFeatureError`: the model or route cannot do what the request asks (an
+    attachment it cannot carry or read, a feature it lacks); `MediaProcessingError` is the
+    reader's own error when it reaches the server unwrapped. Both get the one code
+    `unsupported_feature`. Sending the same request again gives the same answer, so it must
+    never look like a server fault (a 5xx is retried by remote clients)."""
+    if isinstance(exc, (UnsupportedFeatureError, MediaProcessingError)):
+        return "unsupported_feature"
+    return None
+
+
+def _stream_error_event(exc: BaseException) -> Dict[str, Any]:
+    """The SSE error event for an error raised in a stream (the provider is called on the stream's
+    own thread, so a refusal arrives here): a request this server refuses keeps its type and code
+    (`invalid_request_error`, `unsupported_feature`), as a caller's own fault; anything else is the
+    `server_error` 2.41.0 sent."""
+    code = _request_refusal_code(exc)
+    if code:
+        return {"error": {"message": str(exc), "type": "invalid_request_error", "code": code}}
+    if isinstance(exc, InvalidRequestError):
+        return {"error": {"message": str(exc), "type": "invalid_request_error", "code": "invalid_request"}}
+    return {"error": {"message": str(exc), "type": "server_error"}}
+
+
 def _provider_exception_status(exc: Exception) -> int:
     if isinstance(exc, EndpointUnreachableError):
         return 503
@@ -9257,6 +9309,8 @@ def _provider_exception_status(exc: Exception) -> int:
     if isinstance(exc, ModelNotFoundError):
         return 404
     if isinstance(exc, InvalidRequestError):
+        return 400
+    if _request_refusal_code(exc):
         return 400
     if isinstance(exc, ProviderAPIError):
         return 502
@@ -10449,7 +10503,7 @@ async def process_chat_completion(
         messages = convert_to_abstractcore_messages(processed_messages)
 
         # Create syntax rewriter
-        syntax_rewriter = create_syntax_rewriter(target_format, f"{provider}/{model}")
+        syntax_rewriter = create_syntax_rewriter(target_format, f"{provider}/{model}", request.tools)
 
         # Prepare generation parameters
         gen_kwargs = {
@@ -10532,6 +10586,11 @@ async def process_chat_completion(
                     request_id=request_id, cancel_event=cancel_event, loaded_runtime=loaded_runtime,
                 )
             if request.stream:
+                # The stream opens at once and the provider is called on the stream's own thread,
+                # as on 2.41.0: a shared model that is busy (a lent resident instance serving a
+                # run) is waited for there, never on a shared pool thread before the response
+                # starts. A refusal raised by that call arrives as the stream's first event, typed
+                # `invalid_request_error` / `unsupported_feature` (`_stream_error_event`).
                 stream_content = (
                         generate_streaming_responses_response(
                             llm,
@@ -10670,6 +10729,11 @@ async def process_chat_completion(
         if isinstance(e, InvalidRequestError):
             return JSONResponse(status_code=400, content={"error": {
                 "message": str(e), "type": "invalid_request_error", "code": "invalid_request"}})
+        if _request_refusal_code(e):
+            # This route/model cannot carry the request (an attachment, a feature): the
+            # caller's 400 with a stable code, never a 500 a remote client retries.
+            return JSONResponse(status_code=400, content={"error": {
+                "message": str(e), "type": "invalid_request_error", "code": _request_refusal_code(e)}})
         if "llm" in locals() and supports_concurrent_generation(llm):
             return JSONResponse(status_code=getattr(e, "http_status", 500), content={"error": {
                 "message": str(e), "type": "native_runtime_error",
@@ -10983,13 +11047,16 @@ def generate_streaming_response(
             cleanup_thread = threading.Thread(target=delayed_streaming_cleanup, daemon=True)
             cleanup_thread.start()
 
+    except GenerationCancelledError as e:
+        # A Stop (the client left, or the host cancelled): nobody is reading, not a failure.
+        logger.info("Stream cancelled", request_id=request_id, detail=str(e))
     except Exception as e:
         logger.error(
             "❌ Streaming failed",
             request_id=request_id,
             error=str(e)
         )
-        error_chunk = {"error": {"message": str(e), "type": "server_error"}}
+        error_chunk = _stream_error_event(e)
         yield f"data: {json.dumps(error_chunk)}\n\n"
     finally:
         if "provider_chunks" in locals():

@@ -268,12 +268,19 @@ class LocalMediaHandler(BaseProviderMediaHandler):
         # Decision logic: require BOTH provider AND model support for structured format
         if provider_vision_support and model_vision_support:
             self.logger.debug(f"Using structured format for vision model '{self.model_name}' on provider '{self.provider_name}'")
+            from ..base import MediaProcessingError
+
             try:
                 return self._create_structured_message(text, media_contents)
+            except MediaProcessingError:
+                raise  # names the attachment that cannot go
             except Exception as e:
-                self.logger.error(f"Failed to create structured message for vision model: {e}")
-                self.logger.warning("Falling back to text-embedded format")
-                return self._create_text_embedded_message(text, media_contents)
+                # The model can see; an attachment we failed to encode must not turn into a
+                # text placeholder (or a caption from another model) without a word.
+                raise MediaProcessingError(
+                    f"could not build the {self.provider_name} message for vision model "
+                    f"{self.model_name!r}: {type(e).__name__}: {e}"
+                ) from e
 
         # Handle capability mismatches with detailed warnings
         if has_images and not model_vision_support and self.model_name:
@@ -399,11 +406,26 @@ class LocalMediaHandler(BaseProviderMediaHandler):
                     )
                     # Fallback to basic placeholder
                     other_parts.append(f"[Image {i+1}: {file_name} - vision processing unavailable]")
+            elif media_content.media_type in (MediaType.AUDIO, MediaType.VIDEO):
+                # Sound and moving pictures have no text form here: writing the file's
+                # path (or its bytes' repr) into the prompt is a placeholder the model
+                # would answer about as if it had heard or seen it.
+                from ..base import UnsupportedMediaTypeError
+
+                file_name = media_content.metadata.get('file_name', f'{media_content.media_type.value}_{i+1}')
+                raise UnsupportedMediaTypeError(
+                    f"{media_content.media_type.value} attachment '{file_name}' cannot be sent to "
+                    f"{self.model_name or 'this model'} as text; it needs a route that carries "
+                    f"{media_content.media_type.value}"
+                    + (
+                        ": pass audio_policy='speech_to_text' (or configure the input.voice default) to send a transcript"
+                        if media_content.media_type == MediaType.AUDIO
+                        else ": pass video_policy='frames_caption' or extracted frames as images"
+                    )
+                )
             else:
                 # Embed text/document content directly
-                content = str(media_content.content)
-                file_name = media_content.metadata.get('file_name', f'document_{i+1}')
-                other_parts.append(f"\n\n--- Content from {file_name} ---\n{content}\n--- End of {file_name} ---")
+                other_parts.append(self._document_text_block(media_content, i))
 
         message_parts: List[str] = []
 
@@ -430,7 +452,30 @@ class LocalMediaHandler(BaseProviderMediaHandler):
     def _create_structured_message(self, text: str, media_contents: List[MediaContent]) -> Dict[str, Any]:
         """
         Create a structured message for local providers using provider-specific format.
+
+        Every attachment must reach the message: the Ollama and LM Studio formats carry
+        base64 images, and a text or document attachment goes into the text as it does for a
+        text-only model; anything else (a file path, a kind this handler cannot encode)
+        raises, naming that attachment, instead of being left out.
         """
+        base64_images_only = self.provider_name in ("ollama", "lmstudio")
+        unsent = [
+            mc for mc in media_contents
+            if not self.can_handle_media(mc)
+            or (base64_images_only and not (
+                (mc.media_type == MediaType.IMAGE and mc.content_format == ContentFormat.BASE64)
+                or self._is_text_attachment(mc)))
+        ]
+        if unsent:
+            from ..base import MediaProcessingError
+
+            names = ", ".join(
+                f"{mc.media_type.value} '{mc.metadata.get('file_name') or mc.file_path or '?'}' ({mc.content_format.value})"
+                for mc in unsent
+            )
+            raise MediaProcessingError(
+                f"{self.provider_name} message for {self.model_name!r} cannot carry: {names}"
+            )
         if self.provider_name == "ollama":
             return self._create_ollama_message(text, media_contents)
         elif self.provider_name == "lmstudio":
@@ -447,7 +492,9 @@ class LocalMediaHandler(BaseProviderMediaHandler):
         """
         message = {
             "role": "user",
-            "content": text.strip() if text.strip() else "What's in this image?"
+            "content": (text.strip() if text.strip() else "What's in this image?") + "".join(
+                self._document_text_block(mc, i) for i, mc in enumerate(media_contents) if self._is_text_attachment(mc)
+            ),
         }
 
         # Extract base64 images for Ollama's images array
@@ -506,10 +553,28 @@ class LocalMediaHandler(BaseProviderMediaHandler):
                 else:
                     self.logger.warning(f"LMStudio requires base64 image format, got {media_content.content_format}")
 
+        for i, media_content in enumerate(media_contents):
+            if self._is_text_attachment(media_content):
+                content.append({"type": "text", "text": self._document_text_block(media_content, i)})
+
         return {
             "role": "user",
             "content": content
         }
+
+    @staticmethod
+    def _is_text_attachment(media_content: MediaContent) -> bool:
+        """A text or document attachment already read as text (it goes into the prompt)."""
+        return (
+            media_content.media_type in (MediaType.TEXT, MediaType.DOCUMENT)
+            and media_content.content_format == ContentFormat.TEXT
+        )
+
+    @staticmethod
+    def _document_text_block(media_content: MediaContent, index: int) -> str:
+        """The `--- Content from <name> ---` block a text attachment becomes in the prompt."""
+        file_name = media_content.metadata.get('file_name', f'document_{index+1}')
+        return f"\n\n--- Content from {file_name} ---\n{media_content.content}\n--- End of {file_name} ---"
 
     def _create_generic_structured_message(self, text: str, media_contents: List[MediaContent]) -> Dict[str, Any]:
         """

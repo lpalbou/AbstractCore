@@ -668,6 +668,17 @@ The body can also be `{"tool_calls": [...]}`, a list of calls, or the OpenAI
 text: a JSON answer, a block naming a tool the request did not offer, and every
 ```` ```json ```` block when the request has no tools.
 
+A tool call exists only when the request offered tools: without `tools`, any tool-call markup the
+model writes stays in `content`, streamed or not. A call written as a JSON object, fenced or not,
+counts only when it names one of the request's tools, for every model, streamed or not: a JSON
+answer such as `{"name": "Maria Lopez", "age": 34}` is the answer, with no warning. For models whose
+declared call syntax is a bare JSON object (JSON-format families such as Mistral, and unknown
+models), an object with a call's shape (`name` plus `arguments` or `parameters`) naming no offered
+tool is reported as a call to an unavailable tool (`metadata["tool_call_error"]`). One difference
+remains: without streaming, an envelope-less object naming an offered tool is also a call (the
+fenced block's text then stays in `content` beside it); streamed, only the fenced block is read,
+since holding back every `{` of an answer while tools are offered would stall streamed code.
+
 Native tool calls work the same way. OpenAI and OpenAI-compatible servers (vLLM, LM Studio,
 OpenRouter, Portkey) stream a call as a named first delta followed by fragments of its arguments.
 AbstractCore joins the fragments and delivers each call once, complete, on the chunk that carries
@@ -708,7 +719,8 @@ chunk.metadata["unparsed_tool_call"]
 GPT-OSS models write Harmony transcripts. When the backend passes the raw transcript through, the
 stream is split by channel as it arrives: `final` is text, `analysis` is reasoning
 (`chunk.metadata["reasoning_delta"]`), `commentary` without a recipient is text, and a message
-addressed `to=functions.NAME` is a tool call. The framing tokens (`<|channel|>`, `<|message|>`,
+addressed `to=functions.NAME` is a tool call when the request offered tools (without tools it is
+text: `to=functions.NAME {...}`). The framing tokens (`<|channel|>`, `<|message|>`,
 `<|end|>`, ...) never appear in the text. Ollama, LM Studio and vLLM usually split Harmony on the
 server, in which case the text and reasoning already arrive separately.
 

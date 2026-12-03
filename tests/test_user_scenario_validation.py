@@ -137,7 +137,8 @@ def test_no_rewriting_without_custom_tags():
     def test_stream():
         yield GenerateResponse(content=content, model="test-model")
 
-    results = list(processor.process_stream(test_stream()))
+    # The request offered the tool: a call exists only for an offered tool (2026-11-30).
+    results = list(processor.process_stream(test_stream(), [{"name": "test", "description": "", "parameters": {}}]))
     full_output = "".join([r.content for r in results if r.content])
 
     # Without custom tags, the streaming processor strips tool markup from `content`

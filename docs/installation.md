@@ -140,9 +140,14 @@ For Apple silicon Macs (macOS 14 or newer, Python 3.10 or newer; 3.11 or newer e
 local voice engine). Adds, on top of light:
 
 - **MLX provider**: text and image input for MLX checkpoints (mlx, mlx-lm, mlx-vlm), with
-  native structured output (outlines).
+  native structured output (outlines). LFM3 (the `model_type` `lfm3` in its `config.json`), which
+  mlx-lm does not ship, loads through mlx-vlm 0.7.12 or newer; with an older mlx-vlm the load says
+  so and what to install. Only the architectures the registry declares verified on that lane take
+  it (`mlx_vlm_model_types` in `architecture_formats.json`); any other one keeps mlx-lm's own error.
 - **HuggingFace provider**: transformers and GGUF models through llama.cpp, and local embedding
-  models (sentence-transformers) for `EmbeddingManager`.
+  models (sentence-transformers) for `EmbeddingManager`. A GGUF whose architecture the installed
+  llama.cpp does not know fails at load with the release that knows it (LFM3: llama-cpp-python
+  0.3.38 or newer).
 - **Local voice**: speech output and speech input engines (AbstractVoice's Apple engines,
   OmniVoice).
 - **Local image and video**: AbstractVision's Apple engines (MLX-Gen, Diffusers,

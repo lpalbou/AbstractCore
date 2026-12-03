@@ -5,10 +5,11 @@ This module handles the detection and parsing of tool calls from model
 responses based on their architecture.
 """
 
-import re
-import json
 import ast
-from typing import List, Optional, Dict, Any
+import functools
+import json
+import re
+from typing import Any, Dict, Iterable, List, Optional
 from enum import Enum
 
 from .core import ToolCall, ToolDefinition
@@ -158,13 +159,42 @@ def detect_unparsed_tool_intent(response: str) -> bool:
     return has_function and has_parameter
 
 
-def parse_tool_calls(response: str, model_name: Optional[str] = None) -> List[ToolCall]:
+def offered_tool_name(name: Any, tool_names: Optional[Iterable[str]]) -> Optional[str]:
+    """The offered tool `name` refers to (exact, wire alias or namespaced), or None.
+
+    The one rule for a tool call written as a JSON object (an envelope-less object
+    or a ```json block), streamed or not: it is a call only when it names a tool
+    offered on this request. Without that, a JSON ANSWER that happens to carry a
+    "name" key (`{"name": "Maria Lopez", ...}`) would become a call.
+    """
+    if not isinstance(name, str) or not name.strip() or not tool_names:
+        return None
+    name = name.strip()
+    names = [n for n in tool_names if isinstance(n, str) and n]
+    if name in names:
+        return name
+    from .wire_naming import map_namespaced_tool_name, resolve_wire_tool_name
+
+    return resolve_wire_tool_name(name, names) or map_namespaced_tool_name(name, names)
+
+
+def parse_tool_calls(
+    response: str,
+    model_name: Optional[str] = None,
+    tool_names: Optional[Iterable[str]] = None,
+) -> List[ToolCall]:
     """
     Parse tool calls from response.
 
     Args:
         response: Model response containing tool calls
         model_name: Optional model name for architecture detection
+        tool_names: Names of the tools offered on this request. A call written as
+            a JSON object (no tool-call envelope, or a ```json block) is kept only
+            when it names one of them; with an empty collection no JSON object is
+            a call. ``None`` means the caller does not know the offered tools:
+            JSON objects are then read as before (any name), and the caller must
+            check the names itself.
 
     Returns:
         List of parsed tool calls
@@ -186,11 +216,23 @@ def parse_tool_calls(response: str, model_name: Optional[str] = None) -> List[To
     }
 
     parser = parsers.get(tool_format, _parse_any_format)
-    calls = parser(response)
+    # JSON objects are read by `_parse_raw_json` alone (as the format's parser or
+    # in the generic fallback); it keeps only calls to an offered tool. Where a bare
+    # JSON object IS the declared call syntax (`json` families, unknown models), an
+    # object with the call's shape naming no offered tool is still returned, so the
+    # caller reports it as a call to an unavailable tool (`tool_call_error`) instead
+    # of taking it for the answer.
+    # With no tools offered nothing is a call: an empty roster keeps no call shape either.
+    json_declared = (tool_format == ToolFormat.RAW_JSON or not model_name) and bool(tool_names)
+    json_kwargs = {"tool_names": tool_names, "keep_call_shapes": json_declared}
+    if parser in (_parse_raw_json, _parse_any_format):
+        calls = parser(response, **json_kwargs)
+    else:
+        calls = parser(response)
     # Fallback: some models emit tool syntax that doesn't match their expected architecture format
     # (e.g., `tool: [name]: {...}` or partial tags). Try the generic parser when needed.
     if not calls and parser is not _parse_any_format:
-        calls = _parse_any_format(response)
+        calls = _parse_any_format(response, **json_kwargs)
     if calls:
         from .arg_canonicalizer import canonicalize_tool_arguments
 
@@ -1050,13 +1092,29 @@ def _parse_tool_code(response: str) -> List[ToolCall]:
     return tool_calls
 
 
-def _parse_raw_json(response: str) -> List[ToolCall]:
-    """Parse raw JSON tool calls."""
+def _parse_raw_json(
+    response: str, *, tool_names: Optional[Iterable[str]] = None, keep_call_shapes: bool = False
+) -> List[ToolCall]:
+    """Parse tool calls written as JSON objects (envelope-less, or in a ```json block).
+
+    With `tool_names` (the request's offered tools), an object is a call only when
+    it names one of them (`offered_tool_name`, the rule the stream applies to
+    ```json blocks); anything else is the model's answer. `None`: any name (a
+    caller that does not know the offered tools). `keep_call_shapes`: also keep an
+    object with the call's shape (`name` plus `arguments` or `parameters`) naming
+    no offered tool, for a model whose declared syntax is that object.
+    """
     tool_calls = []
+
+    def _offered(tool_data: Dict[str, Any]) -> bool:
+        if tool_names is None or offered_tool_name(tool_data.get("name"), tool_names) is not None:
+            return True
+        return keep_call_shapes and ("arguments" in tool_data or "parameters" in tool_data)
 
     # Try to find JSON objects that look like tool calls - handle nested objects
     json_pattern = r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*["\']name["\'][^{}]*(?:\{[^{}]*\}[^{}]*)*\}'
 
+    read_spans = []
     for match in re.finditer(json_pattern, response):
         try:
             json_str = match.group(0)
@@ -1064,13 +1122,14 @@ def _parse_raw_json(response: str) -> List[ToolCall]:
             if not isinstance(tool_data, dict):
                 continue
 
-            if "name" in tool_data:
+            if "name" in tool_data and _offered(tool_data):
                 tool_call = ToolCall(
                     name=tool_data.get("name", ""),
                     arguments=tool_data.get("arguments", tool_data.get("parameters", {})),
                     call_id=tool_data.get("id")
                 )
                 tool_calls.append(tool_call)
+                read_spans.append(match.span())
 
         except json.JSONDecodeError:
             continue
@@ -1078,13 +1137,16 @@ def _parse_raw_json(response: str) -> List[ToolCall]:
     # Also try to parse JSON from code blocks
     code_block_pattern = r'```(?:json|tool_code)?\s*\n(\{.*?\})\s*\n```'
     for match in re.finditer(code_block_pattern, response, re.DOTALL):
+        start, end = match.span(1)
+        if any(s <= start < e or start <= s < end for s, e in read_spans):
+            continue  # the object inside this block was read above: one block, one call
         try:
             json_str = match.group(1).strip()
             tool_data = _loads_dict_like(json_str)
             if not isinstance(tool_data, dict):
                 continue
 
-            if "name" in tool_data:
+            if "name" in tool_data and _offered(tool_data):
                 tool_call = ToolCall(
                     name=tool_data.get("name", ""),
                     arguments=tool_data.get("arguments", tool_data.get("parameters", {})),
@@ -1332,8 +1394,12 @@ def _parse_harmony_tool_prefix(response: str) -> List[ToolCall]:
     return tool_calls
 
 
-def _parse_any_format(response: str) -> List[ToolCall]:
-    """Try all parsing formats with comprehensive fallbacks."""
+def _parse_any_format(
+    response: str, *, tool_names: Optional[Iterable[str]] = None, keep_call_shapes: bool = False
+) -> List[ToolCall]:
+    """Try all parsing formats with comprehensive fallbacks.
+
+    `tool_names`: see `_parse_raw_json` (JSON objects naming no offered tool are not calls)."""
     # SANITIZE FIRST: Fix malformed tags before trying any parser
     response = _sanitize_tool_call_tags(response)
 
@@ -1347,7 +1413,7 @@ def _parse_any_format(response: str) -> List[ToolCall]:
         _parse_tool_code,
         _parse_harmony_tool_prefix,
         _parse_bracket_tool_prefix,
-        _parse_raw_json
+        functools.partial(_parse_raw_json, tool_names=tool_names, keep_call_shapes=keep_call_shapes),
     ]
 
     for parser in parsers:
@@ -1355,7 +1421,7 @@ def _parse_any_format(response: str) -> List[ToolCall]:
             found_calls = parser(response)
             tool_calls.extend(found_calls)
         except Exception as e:
-            logger.debug(f"Parser {parser.__name__} failed: {e}")
+            logger.debug(f"Parser {getattr(parser, '__name__', None) or getattr(parser, 'func', parser).__name__} failed: {e}")
 
     # Additional fallback: Look for Python code blocks with common tool names
     if not tool_calls:

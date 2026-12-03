@@ -269,10 +269,8 @@ class OpenAIProvider(BaseProvider):
                         api_messages[-1] = multimodal_message
                     else:
                         api_messages.append(multimodal_message)
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                if user_message_text and not replace_last_user:
-                    api_messages.append({"role": "user", "content": user_message_text})
+            except ImportError as e:
+                raise self._media_not_delivered(media, route="OpenAI chat API", cause=e) from e
             except Exception as e:
                 # Do not silently drop user-supplied media. Fail loudly so callers can
                 # choose an explicit fallback policy (e.g. audio_policy='speech_to_text').
@@ -513,10 +511,8 @@ class OpenAIProvider(BaseProvider):
                     else:
                         api_messages.append(multimodal_message)
 
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                if user_message_text and not replace_last_user:
-                    api_messages.append({"role": "user", "content": user_message_text})
+            except ImportError as e:
+                raise self._media_not_delivered(media, route="OpenAI chat API", cause=e) from e
             except Exception as e:
                 from ..exceptions import UnsupportedFeatureError
 

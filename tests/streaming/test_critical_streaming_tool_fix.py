@@ -438,7 +438,7 @@ class TestContentGating:
         ]
 
         stream = (GenerateResponse(content=c, model="test") for c in chunks)
-        results = list(processor.process_stream(stream))
+        results = list(processor.process_stream(stream, [{"name": "test", "description": "", "parameters": {}}]))
 
         all_content = "".join([r.content for r in results if r.content])
 
@@ -567,7 +567,7 @@ class TestEdgeCases:
         ]
 
         stream = (GenerateResponse(content=c, model="test") for c in chunks)
-        results = list(processor.process_stream(stream))
+        results = list(processor.process_stream(stream, [{"name": "read_file", "description": "", "parameters": {}}, {"name": "analyze", "description": "", "parameters": {}}]))
 
         all_content = "".join([r.content for r in results if r.content])
 

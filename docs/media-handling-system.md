@@ -195,7 +195,7 @@ except PDFProcessingError:
 - **Formats**: common `audio/*` types (WAV, MP3, M4A, …) as attachments via `media=[...]`
 - **Default behavior**: `audio_policy="native_only"` (fails loudly unless the model supports native audio input)
 - **Speech-to-text**: `audio_policy="speech_to_text"` runs STT via the capability plugin layer (`llm.audio.transcribe(...)`; typically install `abstractvoice`) and injects a transcript into the main request
-- **Auto**: `audio_policy="auto"` uses native audio when supported, otherwise STT when configured, otherwise errors
+- **Auto**: `audio_policy="auto"` uses native audio when the model hears AND the provider carries audio to it (no AbstractCore provider does today: Ollama, LM Studio, the GGUF lane and the MLX native lane have no audio transport), otherwise STT when configured, otherwise an error naming `input.voice` and `audio_policy="speech_to_text"`
 - **Reserved**: `audio_policy="caption"` is not configured in v0 (must error; non-speech audio analysis needs an explicit capability)
 
 Transparency:
@@ -288,6 +288,25 @@ resp.metadata["media_delivered"]
 - `media_dropped` names why a part was not carried, using stable reason literals such as
   `vision_family_unsupported`, `vision_multi_image_unsupported` or `media_processing_unavailable`.
 - Streamed responses carry the same record; read it from the final chunk as you would usage.
+
+An attachment a provider cannot carry to the model is an error, never a text-only request: the
+provider raises `UnsupportedFeatureError` naming the model, the route and each attachment's kind
+(a missing file, an encoding failure, audio on a route that takes none, an image on the GGUF
+lane, which loads no vision projector yet). MLX reports what it could not carry in
+`media_dropped` and tells the model, as described above.
+
+A file that cannot be read is refused the same way, with the reader's own cause, never sent as a
+`[Document: name]` placeholder: a corrupt PDF or DOCX ("Cannot read document file 'x.pdf': ..."), a
+PDF or Office file whose reader is not installed (the error says what to install), and a binary
+file of a type AbstractCore has no reader for (`.zip`, `.bin`...). Text files of any extension are
+read as text. Through AbstractCore's server a plain request with such a refusal gets HTTP 400
+`invalid_request_error` with the code `unsupported_feature`, so a client never retries it as a server
+fault. A streamed
+request opens at once; its refusal arrives as the stream's error event with the same type and
+code, and AbstractCore's OpenAI-compatible provider raises `UnsupportedFeatureError` for it.
+
+An Ollama or LM Studio vision model given a picture and a document receives both: the picture as
+an image, the document's text in the message, as for a text-only model.
 
 For a single answer, use the shared helper:
 
