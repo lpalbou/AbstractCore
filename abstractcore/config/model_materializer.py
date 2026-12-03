@@ -1241,27 +1241,30 @@ def _music_backend(pid: str) -> Optional[str]:
 
 
 def _music_declaration(pid: str, *, fresh: bool = False) -> Optional[Dict[str, Any]]:
-    """What the plugin says about the registered music backend `pid` selects
-    (`CapabilityRegistry.declared_models`: its models, whether it is a remote
-    service, which models it judges usable here); None when `pid` selects no
-    registered music backend or the plugin said nothing. The declarations are read
-    once per process; `fresh=True` re-reads them once per sweep, for `cached_models`
-    (which change as weights are downloaded)."""
+    """What the plugin says about the registered music backend `pid` selects: its
+    declaration at registration (`CapabilityRegistry.declared_models`: models, remote),
+    and with `fresh=True` its discovery record's judgement of which models are usable
+    here (`cached_models`, `reason`, from `music.provider_details()`, read once per sweep:
+    they change as weights are downloaded). None when `pid` selects no registered music
+    backend or the plugin declared nothing for it."""
 
     backend = _music_backend_id(pid)
     if not backend:
         return None
     try:
+        entry = dict(capability_view().declared_models("music").get(backend) or {})
+        if not entry:
+            return None
         if fresh:
-            declarations = _cached_listing(
-                "capabilities:music-declarations", lambda: capability_view().declared_models("music", refresh=True, with_discovery=True)
-            )
-        else:
-            declarations = capability_view().declared_models("music")
+            records = _cached_listing("capabilities:music-provider-details", lambda: capability_view().music.provider_details())
+            record = next((r for r in records if isinstance(r, dict) and r.get("backend_id") == backend), None) or {}
+            meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+            cached = meta.get("cached_models")
+            entry["cached_models"] = list(cached) if isinstance(cached, (list, tuple)) else None
+            entry["reason"] = meta.get("reason") or meta.get("detail")
     except Exception:  # a probe never raises; the generic Hugging Face reader answers instead
         return None
-    entry = declarations.get(backend)
-    return entry if isinstance(entry, dict) and not entry.get("error") else None
+    return entry
 
 
 def _scene3d_backend(pid: str) -> Optional[str]:

@@ -16,10 +16,10 @@ Nothing here ever answers with a backend other than the one named, and no
 static list decides what is accepted: a backend a plugin registers is
 selectable by its id and its short name the moment it is registered.
 
-A MODEL selects a backend by the same rule, against what the registered
-backends DECLARE (`resolve_model_backend`): the one backend that declares the
-model runs it; none, or more than one, is an error that names the model and
-the candidates.
+A MODEL selects a backend against what the registered backends DECLARE at
+registration (`CapabilityRegistry.declare_models`, `backends_declaring_model`):
+model ids compare case-insensitively, and two backends declaring the same id
+are an ambiguity.
 
 Dependency-light on purpose (no registry import), so the server and the
 config materializer can use it with whatever list of registered ids they hold.
@@ -87,17 +87,53 @@ class BackendSelectorError(ValueError):
         super().__init__(f"{message} {registered_backends_sentence(self.capability, self.registered)}")
 
 
-def refusal_attributes(error: BaseException) -> dict:
-    """`{"request_refused", "named_by", "named_by_source"}` of a selection refusal, to set on
-    a wrapper that re-raises it; {} for anything that is not a refusal."""
+def refusal_attributes(error: Optional[BaseException]) -> dict:
+    """THE reader of the refusal contract: `{"request_refused": True, "named_by",
+    "named_by_source"}` of the first exception on `error`'s EXPLICIT cause chain
+    (`raise ... from ...`) whose `request_refused` is exactly `True`; {} when none is
+    a refusal. Hosts (the server, AbstractRuntime) read refusals with this, never by
+    class name."""
 
-    if getattr(error, "request_refused", False) is not True:
-        return {}
-    return {
-        "request_refused": True,
-        "named_by": getattr(error, "named_by", None),
-        "named_by_source": getattr(error, "named_by_source", None),
-    }
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if getattr(error, "request_refused", False) is True:
+            return {
+                "request_refused": True,
+                "named_by": getattr(error, "named_by", None),
+                "named_by_source": getattr(error, "named_by_source", None),
+            }
+        error = error.__cause__
+    return {}
+
+
+def selection_refusal(
+    capability: str,
+    message: str,
+    *,
+    named_by: str,
+    named_by_source: Optional[str] = None,
+    cause: Optional[BaseException] = None,
+    details: Optional[dict] = None,
+) -> "CapabilityUnavailableError":
+    """THE way AbstractCore raises a selection refusal (`raise selection_refusal(...)`): a
+    `CapabilityUnavailableError` carrying the refusal contract, whose `__cause__` is the
+    selector error stating it (`cause`, else a `BackendSelectorError` built from
+    `message`, `named_by` and `named_by_source`)."""
+
+    from .errors import CapabilityUnavailableError
+
+    if cause is None:
+        cause = BackendSelectorError(
+            capability=capability, selector="", message=message, named_by=named_by, named_by_source=named_by_source
+        )
+    error = CapabilityUnavailableError(capability=capability, reason=message, details=details)
+    error.__cause__ = cause
+    error.__suppress_context__ = True
+    error.request_refused = True
+    error.named_by = getattr(cause, "named_by", named_by)
+    error.named_by_source = getattr(cause, "named_by_source", named_by_source)
+    return error
 
 
 def registered_backends_sentence(capability: str, registered: Iterable[str]) -> str:
@@ -140,6 +176,8 @@ def resolve_backend_selector(
     raw = selector.strip() if isinstance(selector, str) else ""
     if not raw:
         raise BackendSelectorError(capability=capability, selector=str(selector), registered=registered, named_by=named_by, named_by_source=named_by_source)
+    if raw in registered:
+        return raw  # an exact registered id always selects itself
 
     # Every registered id the selector can name: the ids equal to it after
     # normalization, and (for a name without ':') the ids whose name part equals
@@ -169,12 +207,12 @@ def resolve_backend_selector(
 
 
 class ModelSelectorError(ValueError):
-    """A selection refusal about a model: declared by no registered backend, by more than
-    one, or by another backend than the one named (`message`). Same refusal contract as
-    `BackendSelectorError` (`request_refused`, `named_by`, `named_by_source`).
+    """A selection refusal about a model: declared by no registered backend that could run
+    it, by more than one, or not runnable by the backend named (`message`). Same refusal
+    contract as `BackendSelectorError` (`request_refused`, `named_by`, `named_by_source`).
 
-    `declared` maps every backend that declared models to those models;
-    `candidates` is non-empty only when several backends declare the model.
+    `declared` maps every backend that declared models to those models; `candidates` is
+    non-empty only when several backends declare the model.
     """
 
     request_refused = True
@@ -186,7 +224,6 @@ class ModelSelectorError(ValueError):
         model: str,
         declared: Optional[Mapping[str, Sequence[str]]] = None,
         candidates: Sequence[str] = (),
-        problems: Optional[Mapping[str, str]] = None,
         message: Optional[str] = None,
         named_by: Optional[str] = None,
         named_by_source: Optional[str] = None,
@@ -195,7 +232,6 @@ class ModelSelectorError(ValueError):
         self.model = str(model)
         self.declared = {str(b): sorted(str(m) for m in models) for b, models in sorted((declared or {}).items())}
         self.candidates = sorted(str(b) for b in candidates)
-        self.problems = {str(b): str(p) for b, p in sorted((problems or {}).items())}
         self.named_by = named_by
         self.named_by_source = named_by_source
         if message:
@@ -209,59 +245,27 @@ class ModelSelectorError(ValueError):
             )
         else:
             message = f"No registered {self.capability} backend declares model {self.model!r}, and no other backend is used in its place."
-            listed = "; ".join(f"{b}: {', '.join(m) or '(none)'}" for b, m in self.declared.items())
+            listed = "; ".join(f"{b}: {', '.join(m) or '(any checkpoint)'}" for b, m in self.declared.items())
             message += f" Declared models: {listed}." if listed else f" No registered {self.capability} backend declares any model."
-            message += " To run a model no backend declares, name the backend that should load it (provider=...)."
-        if self.problems:
-            message += " Discovery failed for: " + "; ".join(f"{b} ({p})" for b, p in self.problems.items()) + "."
+            message += " To run a checkpoint no backend declares, name a backend that runs any checkpoint (provider=...)."
         super().__init__(message)
 
 
+def normalize_model_id(value: Any) -> Optional[str]:
+    """`" MiniMaxAI/MiniMax-Music3 "` -> `"minimaxai/minimax-music3"` (Hugging Face ids are
+    case-insensitive); None when empty or not a string."""
+
+    return value.strip().casefold() if isinstance(value, str) and value.strip() else None
+
+
 def backends_declaring_model(model: Any, declared: Mapping[str, Iterable[str]]) -> List[str]:
-    """The backend ids in `declared` ({backend_id: [model ids]}) that declare `model`, sorted.
+    """The backend ids in `declared` ({backend_id: [model ids]}) that declare `model`
+    (compared case-insensitively), sorted. Empty for an empty `model`."""
 
-    Exact id matches; only when there is none, case-insensitive ones (Hugging
-    Face repo ids are case-insensitive). Empty for an empty `model`.
-    """
-
-    text = model.strip() if isinstance(model, str) else ""
-    if not text:
+    wanted = normalize_model_id(model)
+    if not wanted:
         return []
-    table = {str(b): [str(m) for m in (models or ()) if isinstance(m, str)] for b, models in declared.items()}
-    exact = sorted(b for b, models in table.items() if text in models)
-    if exact:
-        return exact
-    folded = text.lower()
-    return sorted(b for b, models in table.items() if any(m.lower() == folded for m in models))
-
-
-def resolve_model_backend(
-    capability: str,
-    model: Any,
-    declared: Mapping[str, Iterable[str]],
-    *,
-    problems: Optional[Mapping[str, str]] = None,
-    named_by: Optional[str] = None,
-    named_by_source: Optional[str] = None,
-) -> str:
-    """The ONE backend id in `declared` ({backend_id: [model ids]}) that declares `model`.
-
-    An exact id match first; only when there is none, a case-insensitive one
-    (Hugging Face repo ids are case-insensitive). None or several:
-    `ModelSelectorError`, naming the model and the declared models or the
-    candidates. `problems` ({backend_id: reason}) names backends whose
-    declarations could not be read, so a refusal says so.
-    """
-
-    text = model.strip() if isinstance(model, str) else ""
-    table = {str(b): [str(m) for m in (models or ()) if isinstance(m, str) and m.strip()] for b, models in declared.items()}
-    if text:
-        exact = backends_declaring_model(text, table)
-        if len(exact) == 1:
-            return exact[0]
-        if len(exact) > 1:
-            raise ModelSelectorError(capability=capability, model=text, declared=table, candidates=exact, problems=problems, named_by=named_by, named_by_source=named_by_source)
-    raise ModelSelectorError(capability=capability, model=str(model), declared=table, problems=problems, named_by=named_by, named_by_source=named_by_source)
+    return sorted(b for b, models in declared.items() if any(normalize_model_id(m) == wanted for m in (models or ())))
 
 
 __all__ = [
@@ -269,11 +273,12 @@ __all__ = [
     "NAMED_BY_REQUEST",
     "NAMED_BY_STORED_ROUTE",
     "refusal_attributes",
+    "selection_refusal",
     "BackendSelectorError",
     "ModelSelectorError",
     "backends_declaring_model",
     "normalize_backend_selector",
+    "normalize_model_id",
     "registered_backends_sentence",
     "resolve_backend_selector",
-    "resolve_model_backend",
 ]

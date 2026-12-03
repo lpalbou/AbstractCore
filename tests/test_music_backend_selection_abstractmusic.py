@@ -49,39 +49,12 @@ _BACKEND_CLASSES = {
 }
 
 
-# What AbstractMusic declares at registration (`CapabilityRegistry.declare_models`), as its next
-# release will: the generic Diffusers backend declares no model (it runs any checkpoint).
-STATIC_DECLARATIONS = {
-    ACESTEP: (
-        ["ACE-Step/acestep-v15-xl-turbo-diffusers", "ACE-Step/acestep-v15-xl-base-diffusers", "ACE-Step/acestep-v15-xl-sft-diffusers"],
-        None,
-    ),
-    MINIMAX: (["AbstractFramework/minimax-music3-8bit", "AbstractFramework/minimax-music3-4bit", "MiniMaxAI/MiniMax-Music3"], None),
-    "abstractmusic:stable-audio-3": (
-        ["stabilityai/stable-audio-3-small-music", "stabilityai/stable-audio-3-small-sfx", "stabilityai/stable-audio-3-medium"],
-        None,
-    ),
-    "abstractmusic:stable-audio": (["stabilityai/stable-audio-open-small"], None),
-    "abstractmusic:elevenlabs-music": (["elevenlabs/music_v1"], True),
-    "abstractmusic:acemusic": (["acemusic/ace-step-api"], True),
-    # Declared EMPTY, not left undeclared: an undeclared backend is asked through discovery.
-    "abstractmusic:diffusers": ([], None),
-}
-
-
-def _register_and_declare(registry):
-    plugin.register(registry)
-    if callable(getattr(registry, "declare_models", None)):
-        for backend_id, (models, remote) in STATIC_DECLARATIONS.items():
-            registry.declare_models("music", backend_id, models, remote=remote)
-
-
 class _EntryPoint:
     name = "abstractmusic"
     value = "abstractmusic.integrations.abstractcore_plugin:register"
 
     def load(self):
-        return _register_and_declare
+        return plugin.register  # AbstractMusic >= 0.2.2 declares its models itself
 
 
 class _EntryPoints:
@@ -281,13 +254,13 @@ def test_a_named_backend_and_a_model_it_does_not_run_are_refused(ran, selector, 
     _refused(ran)
 
 
-def test_the_plugins_own_refusal_of_a_model_reaches_the_caller_unmasked(ran):
-    """A checkpoint no backend declares goes to the named backend, which decides: Stable
-    Audio Open runs its one model and refuses another with its own error."""
+def test_a_named_backend_and_a_checkpoint_it_does_not_declare_are_refused_by_core(ran):
+    """Stable Audio Open declares the models it runs: a request naming it and another
+    checkpoint is refused as asked, before the backend runs."""
     reg = CapabilityRegistry(_Owner())
-    with pytest.raises(Exception) as e:
+    with pytest.raises(CapabilityUnavailableError) as e:
         reg.music.generate("a door slam", provider="stable-audio", model="org/custom-checkpoint")
-    assert type(e.value).__module__.startswith("abstractmusic"), type(e.value)
+    assert (e.value.request_refused, e.value.named_by, e.value.named_by_source) == (True, "request", "model")
     assert "org/custom-checkpoint" in str(e.value)
     _refused(ran)
 
@@ -305,7 +278,7 @@ def test_a_request_model_wins_over_a_host_preference_given_by_short_name(ran):
     host = _Host(model="dummy", music_backend="acestep")
     host.music.generate("a calm song", model=MINIMAX_8BIT, duration_s=10)
     _ran_on(ran, MINIMAX)
-    assert host.config["music_backend"] == ACESTEP
+    assert host.config["music_backend"] == "acestep"  # the host's config is never rewritten
 
 
 def test_a_request_provider_wins_over_a_short_name_host_preference_with_a_true_outcome(ran):

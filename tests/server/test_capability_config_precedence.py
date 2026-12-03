@@ -134,11 +134,13 @@ def test_route_options_pass_through_as_plugin_kwargs(clean_env, monkeypatch):
     assert cfg["voice_tts_delivery_mode"] == "stream", "route options must reach the plugin kwargs"
 
 
-def test_music_route_maps_backend_and_model(clean_env, monkeypatch):
+def test_music_route_is_not_copied_into_host_keys(clean_env, monkeypatch):
+    """The output.music route is applied once, by the capability registry, as the stored-route
+    level (`CapabilityRegistry.select`); copying it into `music_backend` / `music_model_id`
+    made it a host setting that refused every request naming another backend."""
     _patch_config_routes(monkeypatch, {"output.music": {"provider": "acemusic", "model": "ace-v15"}})
     cfg = ae._capability_config()
-    assert cfg["music_backend"] == "acemusic"
-    assert cfg["music_model_id"] == "ace-v15"
+    assert "music_backend" not in cfg and "music_model_id" not in cfg
 
 
 def test_config_read_failure_degrades_to_env(clean_env, monkeypatch):

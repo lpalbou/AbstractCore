@@ -40,12 +40,9 @@ def _make_fake_music_plugin_ep(calls=None, *, declares=None):
                     calls.append({"prompt": prompt, **kwargs})
                 return b"wav-bytes"
 
-        class _DeclaringMusic(_Music):
-            def provider_details(self, task=None):
-                return [{"provider_id": "fake", "backend_id": "fake-music", "metadata": {"models": list(declares)}}]
-
-        cls = _Music if declares is None else _DeclaringMusic
-        registry.register_music_backend(backend_id="fake-music", factory=lambda _owner: cls(), priority=0)
+        registry.register_music_backend(backend_id="fake-music", factory=lambda _owner: _Music(), priority=0)
+        if declares is not None:
+            registry.declare_models("music", "fake-music", list(declares))
 
     return _FakeEntryPoint(name="fake", value="tests.fake_music:register", obj=register)
 
@@ -204,7 +201,7 @@ def test_audio_music_backend_is_a_synonym_of_provider_and_music_backend_is_refus
     assert resp.status_code == 400 and "two music backends" in resp.text
 
     resp = client.post("/v1/audio/music", json={"prompt": "hello", "music_backend": "acemusic", "format": "wav"})
-    assert resp.status_code == 422
+    assert resp.status_code == 400  # refused as asked (`request_refused`), by the music facade
     body = resp.json()
     message = body.get("detail") or (body.get("error") or {}).get("message") or ""
     assert "provider" in message and "music_backend" in message
@@ -431,7 +428,7 @@ def test_a_selected_backend_that_is_not_registered_never_falls_back(client, monk
     # The request names a backend this install does not register: the request is refused
     # as asked (`request_refused`, 400), with the install hint in the message.
     assert resp.status_code == 400, resp.text[:200]
-    assert "pip install -U abstractcore" in resp.text
+    assert resp.json()["error"]["request_refused"] is True
     assert calls == []
 
 

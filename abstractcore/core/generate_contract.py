@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..capabilities.backend_selectors import BackendSelectorError
+from ..capabilities.errors import CapabilityUnavailableError
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -118,10 +118,10 @@ def _media_type(item: Any, *, fallback: Optional[str] = None) -> Optional[str]:
     return fallback
 
 
-#: Output modalities whose capability tells a stored route's backend/model apart from the
-#: request's (`apply_to_output_spec` marks the route-supplied fields under this key).
-ROUTE_LEVEL_MODALITIES = frozenset({"music", "scene3d"})
-ROUTE_SUPPLIED_KEY = "_route_supplied"
+#: Output modalities whose runner hands the stored route to the capability registry
+#: BESIDE the request (`CapabilityRegistry.select`: request > host > stored route), so the
+#: route's provider/model are never written into the request's spec.
+REGISTRY_ROUTED_MODALITIES = frozenset({"music", "scene3d"})
 
 
 @dataclass
@@ -166,20 +166,16 @@ class ResolvedGenerateRouteEntry:
 
     def apply_to_output_spec(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         routed = dict(spec)
-        supplied: list[str] = []
+        identity = ("provider", "model", "base_url")
+        if str(routed.get("modality") or "").strip().lower() in REGISTRY_ROUTED_MODALITIES:
+            identity = ("base_url",)
         for key, value in (
             ("provider", self.provider),
             ("model", self.model),
             ("base_url", self.base_url),
         ):
-            if key not in routed and isinstance(value, str) and value.strip():
+            if key in identity and key not in routed and isinstance(value, str) and value.strip():
                 routed[key] = value.strip()
-                supplied.append(key)
-        if supplied and str(routed.get("modality") or "").strip().lower() in ROUTE_LEVEL_MODALITIES:
-            # Which identity fields came from the stored route, not the request: the
-            # capability then applies them only to what the request and the host leave
-            # unnamed (`CapabilityRegistry.select_backend_id`). Never sent to a plugin.
-            routed[ROUTE_SUPPLIED_KEY] = supplied
         for key, value in self.options.items():
             if isinstance(key, str) and key.strip() and key not in routed and value is not None:
                 routed[key.strip()] = value
@@ -294,12 +290,13 @@ def _refuse_malformed_route_selector(value: Any, route_key: str) -> None:
     for field_name in ("provider", "model"):
         selector = value.get(field_name)
         if selector is not None and not isinstance(selector, str):
-            from ..capabilities.backend_selectors import NAMED_BY_STORED_ROUTE, BackendSelectorError
+            from ..capabilities.backend_selectors import NAMED_BY_STORED_ROUTE, selection_refusal
 
-            raise BackendSelectorError(
-                capability=route_key, selector=repr(selector), named_by=NAMED_BY_STORED_ROUTE,
+            raise selection_refusal(
+                route_key,
+                f"The configured {route_key} route's {field_name} must be a string; got {type(selector).__name__} {selector!r}.",
+                named_by=NAMED_BY_STORED_ROUTE,
                 named_by_source=f"{route_key} route",
-                message=f"The configured {route_key} route's {field_name} must be a string; got {type(selector).__name__} {selector!r}.",
             )
 
 
@@ -416,8 +413,8 @@ def resolve_capability_default_route(
         if normalized is not None:
             normalized.setdefault("key", normalized_key)
             return normalized
-    except BackendSelectorError:
-        raise
+    except CapabilityUnavailableError:
+        raise  # a refused stored selector (`_refuse_malformed_route_selector`)
     except Exception:
         return None
 

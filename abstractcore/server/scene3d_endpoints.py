@@ -31,7 +31,7 @@ from ..utils.structured_logging import get_logger
 # Shared server-capability helpers (same host object the music route uses;
 # app.py already imports these cross-module — see `_get_capability_core`
 # usage at app.py's residency routes).
-from .audio_endpoints import _get_capability_core, _plugin_exception_status, refusal_status, requested_backend
+from .audio_endpoints import _get_capability_core, _plugin_exception_status, refusal_http_exception, requested_backend
 
 logger = get_logger(__name__)
 
@@ -179,6 +179,38 @@ def _reject_unknown_fields(payload: Dict[str, Any]) -> None:
         )
 
 
+def _scene3d_failure(e: Exception) -> HTTPException:
+    """The HTTP answer to a scene3d plugin failure that is not a refusal."""
+    # Request-class refusals from the plugin must surface as 4xx, not 500.
+    # abstract3d marks them with a STABLE machine-readable `error_class`
+    # (its InvalidRequestError/CapabilityNotSupportedError are RuntimeError
+    # subclasses, invisible to abstractcore's exception taxonomy):
+    # - license_acknowledgment_required -> 403 (policy gate, not a bug);
+    #   the message phrase "license acknowledgment" stays as a fallback
+    #   (abstract3d contracts to keep it).
+    # - invalid_request / capability_not_supported -> 422 (the caller sent
+    #   an option or task the selected backend rejects, e.g. `seed` on the
+    #   feed-forward triposr backend).
+    # A source image that decodes but is not an image (PIL
+    # UnidentifiedImageError, an OSError) is also the caller's input.
+    error_class = getattr(e, "error_class", None)
+    if (
+        error_class == "license_acknowledgment_required"
+        or "license acknowledgment" in str(e).lower()
+    ):
+        return HTTPException(status_code=403, detail=f"Scene3D generation refused: {e}")
+    if error_class in {"invalid_request", "capability_not_supported"}:
+        return HTTPException(status_code=422, detail=f"Scene3D generation rejected: {e}")
+    if type(e).__name__ == "UnidentifiedImageError":
+        return HTTPException(
+            status_code=422,
+            detail="image_b64 decoded but is not a readable image file.",
+        )
+    return HTTPException(
+        status_code=_plugin_exception_status(e), detail=f"Scene3D generation failed: {e}"
+    )
+
+
 def _scene3d_generations_impl(
     payload: Scene3DGenerationRequest,
     *,
@@ -262,44 +294,18 @@ def _scene3d_generations_impl(
         content_type = getattr(scene_item, "content_type", None)
         backend_id = getattr(scene_item, "backend_id", None)
         model_id = getattr(scene_item, "model", None)
-    except CapabilityUnavailableError as e:
-        raise HTTPException(status_code=refusal_status(e) or 501, detail=str(e)) from e
     except HTTPException:
         raise
-    except ValueError as e:
-        if refusal_status(e):
-            raise HTTPException(status_code=refusal_status(e), detail=f"Scene3D generation rejected: {e}") from e
-        raise HTTPException(status_code=422, detail=f"Scene3D generation rejected: {e}") from e
     except Exception as e:
-        # Request-class refusals from the plugin must surface as 4xx, not 500.
-        # abstract3d marks them with a STABLE machine-readable `error_class`
-        # (its InvalidRequestError/CapabilityNotSupportedError are RuntimeError
-        # subclasses, invisible to abstractcore's exception taxonomy):
-        # - license_acknowledgment_required -> 403 (policy gate, not a bug);
-        #   the message phrase "license acknowledgment" stays as a fallback
-        #   (abstract3d contracts to keep it).
-        # - invalid_request / capability_not_supported -> 422 (the caller sent
-        #   an option or task the selected backend rejects, e.g. `seed` on the
-        #   feed-forward triposr backend).
-        # A source image that decodes but is not an image (PIL
-        # UnidentifiedImageError, an OSError) is also the caller's input.
-        error_class = getattr(e, "error_class", None)
-        if (
-            error_class == "license_acknowledgment_required"
-            or "license acknowledgment" in str(e).lower()
-        ):
-            raise HTTPException(status_code=403, detail=f"Scene3D generation refused: {e}") from e
-        if error_class in {"invalid_request", "capability_not_supported"}:
-            raise HTTPException(status_code=422, detail=f"Scene3D generation rejected: {e}") from e
-        if type(e).__name__ == "UnidentifiedImageError":
-            raise HTTPException(
-                status_code=422,
-                detail="image_b64 decoded but is not a readable image file.",
-            ) from e
-        raise HTTPException(
-            status_code=_plugin_exception_status(e), detail=f"Scene3D generation failed: {e}"
-        ) from e
-
+        refused = refusal_http_exception(e, str(e))
+        if refused is not None:
+            raise refused from e
+        if isinstance(e, CapabilityUnavailableError):
+            raise HTTPException(status_code=501, detail=str(e)) from e
+        if not isinstance(e, ValueError):
+            raise _scene3d_failure(e) from e
+        raise HTTPException(status_code=422, detail=f"Scene3D generation rejected: {e}") from e
+        raise HTTPException(status_code=422, detail=f"Scene3D generation rejected: {e}") from e
     if not isinstance(model_bytes, (bytes, bytearray)):
         raise HTTPException(
             status_code=500,

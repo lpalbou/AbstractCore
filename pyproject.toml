@@ -100,7 +100,7 @@ dependencies = [
     "cryptography>=41.0.0",
     "abstractvoice>=0.21.1",
     "abstractvision>=0.3.39",
-    "abstractmusic>=0.1.17; python_version >= '3.10'",
+    "abstractmusic>=0.2.2; python_version >= '3.10'",
     "abstract3d>=0.3.2; python_version >= '3.10'",
 ]
 
@@ -173,7 +173,7 @@ apple = [
     "abstractvoice[all-apple]>=0.21.1",
     "omnivoice>=0.1.5",
     "abstractvision[all-apple]>=0.3.39",  # 0.3.39: MLX-Gen 0.40.4 (with 0.40.3 and earlier no Bonsai image generation completes); mlx>=0.32.4 on macOS as before
-    "abstractmusic[all-apple]>=0.1.17",
+    "abstractmusic[all-apple]>=0.2.2",
     # Headless-browser rendering (`browser_probe`, JS rendering in fetch_url). Kept out of light
     # (a browser is never a base-install cost); the browser binary is a one-time step:
     # python -m playwright install --only-shell chromium
@@ -204,7 +204,7 @@ gpu = [
     "abstractvoice[all-gpu]>=0.21.1",
     "omnivoice>=0.1.5",
     "abstractvision[all-gpu]>=0.3.39",  # 0.3.32: no MLX-Gen; stable-diffusion.cpp marked out on Windows; 0.3.33: sequential CPU offload when model offload does not fit; 0.3.37: memory_mode, MiniMax-H3 sound; 0.3.39: the same floor as `apple` (its changes are for MLX-Gen, which `all-gpu` does not install)
-    "abstractmusic[all-gpu]>=0.1.17",
+    "abstractmusic[all-gpu]>=0.2.2",
     # Headless-browser rendering (`browser_probe`, JS rendering in fetch_url). Kept out of light
     # (a browser is never a base-install cost); the browser binary is a one-time step:
     # python -m playwright install --only-shell chromium

@@ -101,8 +101,9 @@ def _plugin(group: str, log: Dict[str, List[Any]]):
                 self._discovery("list_models")
                 return [{"model_id": spec[1], "backend_id": bid} for bid, spec in members.items()]
 
-        for bid, (priority, _model, _group) in members.items():
+        for bid, (priority, model, _group) in members.items():
             registry.register_music_backend(backend_id=bid, factory=lambda _owner, b=bid: _Music(b), priority=priority)
+            registry.declare_models("music", bid, [model])
 
     return _EntryPoint(group, register)
 
@@ -233,3 +234,11 @@ def test_discovery_lists_every_registered_music_backend_asking_each_plugin_once(
     assert models == {("pkga:one", "a/one-model"), ("pkga:two", "a/two-model"), ("pkgb:three", "b/three-model")}
     asked = {bid for bid, what in log["discovery"] if what != "provider_details"}
     assert asked == {"pkga:one", "pkgb:three"}  # pkga:two is answered for by pkga:one
+
+
+@pytest.mark.basic
+def test_the_servers_capability_core_offers_plugins_no_text_service(log):
+    """Item 14 (round 2): its text "generation" only echoes the prompt."""
+    from abstractcore.server.capability_generation import create_capability_generation_core
+
+    assert create_capability_generation_core().capability_host_context.text is None

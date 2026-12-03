@@ -141,3 +141,37 @@
 - **A table of model families in the music facade** (`capabilities/registry.py`): the hard-coded Stable Audio /
   Stable Audio 3 mismatch check is replaced by the declaration rule (a named backend and a model another
   registered backend declares are refused).
+
+### Changed (second review)
+
+- **One decider for the backend and the model** (`capabilities/registry.py`). `CapabilityRegistry.select(...)`
+  returns `BackendSelection(backend_id, model)`; the music and scene3d facades hand the backend that model only.
+  The model handed over is the highest-level one the backend can run (one it declares, or any when its
+  declaration is empty or absent): a host `music_model_id` of another backend never refuses a request naming its
+  backend. A model declared by none goes to the host's preference, else the route's backend, only when that
+  backend runs any checkpoint. A request naming a backend and a model it cannot run is refused.
+- **The stored route is applied once, beside the request** (`core/generate_contract.py`, `providers/base.py`,
+  `server/audio_endpoints.py`). The server no longer copies `output.music` into `music_backend` /
+  `music_model_id` (a route with a model refused every request naming another backend); the route is no longer
+  written into the request's spec (`_route_supplied` removed); the runners pass it as `stored_route=StoredRoute(...)`.
+- **Declarations only from registration** (`capabilities/registry.py`). The discovery fallback that built every
+  undeclared backend with an empty owner is removed: a backend that declares nothing is never selected by a model.
+  `declare_models` replaces on a second call; an exact registered id always selects itself.
+- **One way to raise a refusal, one reader** (`capabilities/backend_selectors.py`): `selection_refusal(...)`
+  raises, `refusal_attributes(error)` reads (explicit cause chain, `request_refused is True`). The server's refusal
+  body is `{"error": {"message", "type": "request_refused", "code", "request_refused": true, "named_by",
+  "named_by_source"}}`.
+- **Preferences are checked when used** (`capabilities/registry.py`, `core/interface.py`). No fixed list of
+  capability families: a preference for a capability a plugin registers is valid; one for a capability nothing
+  registers is listed as `unused_preferences` in `status()`. The host's config keys are never rewritten (the
+  write-back for AbstractMusic 0.2.1 is removed; the floor is `abstractmusic>=0.2.2`).
+- **Discovery asks one backend per registering plugin** for every capability (no per-family special case).
+- **The server reuses its backends** (`server/audio_endpoints.py`): a request naming a backend or a model uses the
+  shared core (its backend built once); per-request cores only for load-time options (`device`, `torch_dtype`,
+  `pipeline_class`, `revision`, `text_planner`) or a caller key; the configuration fingerprint compares values (a
+  list-valued option no longer rebuilds the core on every call). Its capability core offers no host text service.
+- **Result headers are bounded and sanitized**: printable ASCII (non-ASCII percent-encoded), Backend and Model at
+  most 1 KiB, Metadata at most 4 KiB (left out when larger), the content type `type/subtype` or
+  `application/octet-stream`; a reporting problem never fails a finished generation. `model` is what the backend
+  reported, never the request's model echoed (that one is `metadata["requested_model"]`).
+

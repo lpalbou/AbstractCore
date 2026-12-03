@@ -54,86 +54,94 @@ synonym of `provider` everywhere (`llm.music.generate(...)`, `output={"modality"
 ...}`, the `/v1/audio/music` body; two that name different backends are refused), and
 `music_backend` is refused as a request field (it is the host's configuration key).
 
-One rule picks the backend of every call (`CapabilityRegistry.select_backend_id`): what
-the REQUEST names, then what the HOST was constructed with, then a stored route or the
-default; a lower level never overrides a higher one. In order: the request's `provider`
-/ `backend`; the request's `model`, which selects the one registered backend that
-declares it (several: the host's preference among them, else the route's); the host's
-backend preference (`music_backend=`, `capabilities_preferred_backends`,
-`set_preferred_backend`); the host's `music_model_id`, which selects its declaring
-backend (`create_llm(..., music_model_id="AbstractFramework/minimax-music3-8bit")`
-selects `abstractmusic:minimax-music3`); the configured `output.<modality>` route
-(music and scene3d: its provider, then its model, which goes along only to the route's
-own backend); the highest-priority registered backend. A name at the level that decides
-and selects nothing is refused by name, so a stale route never breaks a request that
-names its own backend. What a backend declares is read from its plugin's discovery
-records (`provider_details`, else `list_models`), which list models whose weights are
-not downloaded yet: such a model reaches its own backend and fails there with that
-backend's missing-weights error. A model no registered backend declares (and no host or
-route backend to receive it), or that several declare, raises `CapabilityUnavailableError`
-naming the model and the declared models or the candidates; a request that names a
-backend and a model another backend declares is refused. A selector that is not a string,
-or is blank, is refused (an empty string is "not named"); so are `backend_id`,
-`provider_id` and `engine`, and on the server a selector in the query string or a
-miscased field (`Provider`). A preference of None or "" means "no preference"; a
-non-string preference or an unknown capability key (`"Music"`) raises `ValueError`.
-`llm.capabilities.declared_models("music")` returns the declarations,
-`llm.capabilities.select_backend_id("music", backend=..., model=...)` the backend a
-call would use, and `llm.capabilities.selection_problem("music")` why there is none.
-Discovery (`available_providers`, `list_models`, `list_operations`, the server's
-discovery routes) keeps answering with what is registered when a preference selects
-nothing, and reports it (`selection_error` in the server payloads); only generation
-refuses. Music behaviour is never read from the environment: `ABSTRACTMUSIC_BACKEND`,
-`ABSTRACTMUSIC_MODEL_ID` and their siblings are ignored and listed as
-`ignored_environment` in the server's music discovery payloads. The server's shared
-capability host is rebuilt when its configuration changes, so a route changed or
-removed while the server runs applies at once. `/{provider}/v1/scene3d/generations`
-follows the music route's rule: an unknown prefix is refused (400), and a prefix and a
-body `provider` that disagree are refused.
+One method decides the backend AND the model of every call
+(`CapabilityRegistry.select(capability, backend=, model=, route_backend=, route_model=)`,
+returning `BackendSelection(backend_id, model)`; `select_backend_id` returns its backend):
+what the REQUEST names, then what the HOST was constructed with, then the stored
+`output.<modality>` route, then the default; a lower level never overrides a higher one.
+
+- Backend: the request's `provider` / `backend`; else the request's `model` selects it;
+  else the host's preference (`music_backend=`, `capabilities_preferred_backends`,
+  `set_preferred_backend`); else the host's `music_model_id` selects it; else the route's
+  provider; else the route's model selects it; else the highest-priority backend.
+- A model selects the ONE registered backend that declares it (ids compared
+  case-insensitively). Declared by several: the host's preference if it is one of them,
+  else refused naming them. Declared by none: the host's preference, else the route's
+  backend, receives it ONLY IF that backend's declaration is empty or absent (it runs
+  any checkpoint, e.g. Diffusers); else refused naming the model.
+- The model handed to the backend is the highest-level model it can run: one it
+  declares, or any when its declaration is empty or absent. A lower-level model it
+  cannot run is not handed over (a host `music_model_id` of another backend never
+  refuses a request that names its backend). A request naming a backend and a model
+  that backend cannot run is refused.
+- The route is read once, by the music and scene3d runners, and handed to the registry
+  BESIDE the request (`stored_route=StoredRoute(...)`); it is never written into the
+  request nor into the host's keys, so a stored route never refuses a request that
+  names another backend, and a stale route breaks nothing it does not decide.
+- A name at the deciding level that selects nothing is refused by name. A selector that
+  is not a string, or is blank, is refused (an empty string is "not named"); so are
+  `backend_id`, `provider_id`, `engine`, `music_backend` as a request field, a miscased
+  `Provider`, and on the server a selector in the query string. A preference of None or
+  "" means "no preference"; a preference is checked against what is REGISTERED, and by
+  type, when the capability is used; a preference for a capability nothing registers is
+  listed as `unused_preferences` in `status()`. The host's config is never rewritten.
+
+`llm.capabilities.declared_models("music")` returns the declarations, `select(...)` what
+a call would use, and `selection_problem("music")` why there is none. Discovery
+(`available_providers`, `list_models`, `list_operations`, the server's discovery routes)
+keeps answering with what is registered when a host preference selects nothing, and
+reports it (`selection_error`); only generation refuses. Discovery asks the selected
+backend, then the highest-priority backend of every other plugin that registered
+backends for the capability. Music behaviour is never read from the environment
+(`ABSTRACTMUSIC_*` are ignored and listed as `ignored_environment`). The server's shared
+capability host is built once per configuration and reused (its backends with it); a
+changed configuration rebuilds it. `/{provider}/v1/scene3d/generations` follows the
+music route's rule (an unknown prefix, or a prefix and a body `provider` that disagree,
+are refused).
 
 **Declaring models: for plugin authors.** A plugin states which models each of its
 backends runs at registration, right after registering the backend:
 `registry.declare_models("music", "abstractmusic:minimax-music3", ["AbstractFramework/minimax-music3-8bit", ...], remote=False)`
-(`remote=True` for a remote service). Include models whose weights are not downloaded
-yet: such a model still selects its backend, which then reports the missing weights.
-A backend that runs any checkpoint it is given declares an empty list, so a model alone
-never selects it. Declaring for a backend that is not registered raises `ValueError`. A
-declared backend is never built or asked to answer `declared_models()`: routing a request
-by its model builds only the selected backend and opens no connection. A backend that
-declares nothing is asked through its discovery records (`provider_details`, else
-`list_models`), as older plugins are.
+(`remote=True` for a remote service; feature-detect the method on older AbstractCore
+releases). Include models whose weights are not downloaded yet: such a model still
+selects its backend, which then reports the missing weights. A backend that runs any
+checkpoint it is given declares an empty list: a model alone never selects it, and it
+receives any model it is sent. A backend that declares nothing is never selected by a
+model. Declaring again replaces; declaring for a backend that is not registered raises
+`ValueError`. Routing by model reads only declarations: it builds no backend but the
+selected one and opens no connection.
 
 **Refusals: a contract for plugin authors and hosts.** An exception that refuses the
 request as asked (the caller must change it; a host answers 4xx and never retries it)
-carries the attribute `request_refused = True`, and may carry `named_by` (`"request"`,
-`"host"` or `"stored_route"`: who named the refused value) and `named_by_source` (the
-argument or setting, when known: `provider`, `music_backend`,
-`preferred_backends['music']`, `output.music route`). In AbstractCore every selection
-refusal is a `BackendSelectorError` or a `ModelSelectorError`
-(`abstractcore.capabilities.backend_selectors`; both are `ValueError`s): an unknown or
-ambiguous name, a model no backend (or another backend) declares, two backends in
-disagreement, a non-string or blank selector, an unknown capability key. A wrapper that
-re-raises one (a `CapabilityUnavailableError`) carries the same three attributes and
-keeps it as `__cause__`. "No plugin installed" and "backend failed to initialize" are not
-refusals: they carry no `request_refused`. A plugin marks its own refusal classes with
-the same class attribute; AbstractCore reads the attribute, never a plugin's class names.
-The server answers a refusal with 400 when the request named the value, 409 when the
-server's own configuration did (`named_by` `host` or `stored_route`), and the message
-unchanged; anything else from generation is 5xx.
+carries `request_refused = True`, and may carry `named_by` (`"request"`, `"host"` or
+`"stored_route"`: who named the refused value) and `named_by_source` (the argument or
+setting: `provider`, `model`, `music_backend`, `preferred_backends['music']`,
+`output.music route`). AbstractCore raises every selection refusal one way
+(`backend_selectors.selection_refusal`): a `CapabilityUnavailableError` carrying the
+three attributes whose `__cause__` is the `BackendSelectorError` or `ModelSelectorError`
+stating it. ONE reader, `backend_selectors.refusal_attributes(error)`, walks the
+explicit cause chain (`raise ... from ...`) and returns the attributes of the first link
+whose `request_refused` is exactly `True`; hosts use it, never class names. "No plugin
+installed" and "backend failed to initialize" are not refusals. A plugin marks its own
+refusal classes with the same attributes. The server answers a refusal with 400 when the
+request named the value, 409 when the server's configuration did (`named_by` `host` or
+`stored_route`), in its error envelope:
+`{"error": {"message", "type": "request_refused", "code", "request_refused": true, "named_by", "named_by_source"}}`.
 
-What ran reaches the caller. A music result reports the backend that ran (never the
-default one) and keeps the backend's own report of the run in `GeneratedItem.metadata`
+What ran reaches the caller. A music result reports the backend the registry SELECTED
+(never a plugin's claim) as `backend_id`, the model the backend REPORTED it ran as
+`model` (absent when it reported none; the model it was handed is
+`metadata["requested_model"]`), and the backend's own report in `GeneratedItem.metadata`
 (AbstractMusic: `model_id`, `model_id_source`, `backend`, `runtime`, `settings_sources`),
-whether it returned bytes or stored an artifact itself. `/v1/audio/music` still answers
-the audio bytes, with the headers `X-AbstractCore-Music-Backend`,
-`X-AbstractCore-Music-Model` and `X-AbstractCore-Music-Metadata` (the backend's report
-as compact ASCII JSON, left out above 8 KiB). With no `format` named, none is sent: the
-backend's own default applies (ElevenLabs Music writes MP3 only) and the reported MIME
-type is the result's. Music discovery (`available_providers`, `list_models`,
-`provider_details`) lists every registered music backend, a second plugin's included.
-The media-only capability host (`create_capability_host`) offers plugins no host text
-service, so AbstractMusic plans with its own deterministic planner there instead of
-failing on a text model the host does not have.
+whether it returned bytes or stored an artifact itself. `/v1/audio/music` answers the
+audio bytes with the headers `X-AbstractCore-Music-Backend`, `X-AbstractCore-Music-Model`
+(each printable ASCII, non-ASCII percent-encoded, at most 1 KiB) and
+`X-AbstractCore-Music-Metadata` (the report as compact ASCII JSON, at most 4 KiB); a
+value over its cap is left out, and a reporting problem never fails a finished
+generation; the `Content-Type` is the result's when it is a valid `type/subtype`, else
+`application/octet-stream`. With no `format` named, none is sent. A host without a text
+model (`create_capability_host()`, the server's capability core) offers plugins no host
+text service, so AbstractMusic plans with its own deterministic planner.
 
 `abstractvoice` 0.11.0+ can install its base AbstractCore plugin path on
 Python 3.9 without OmniVoice, torch, or torchaudio. Python 3.10+ is

@@ -325,8 +325,10 @@ def test_text_to_audio_route_maps_to_output_sound() -> None:
     )
 
     assert route.output_routes[0].route_key == "output.sound"
-    assert route.output_specs[0]["provider"] == "stable-audio"
-    assert route.output_specs[0]["model"] == "stable-sfx"
+    assert (route.output_routes[0].provider, route.output_routes[0].model) == ("stable-audio", "stable-sfx")
+    # The route's identity is not written into the music request: the music runner hands it
+    # to the capability registry beside the request (`CapabilityRegistry.select`).
+    assert "provider" not in route.output_specs[0] and "model" not in route.output_specs[0]
 
 
 def test_transcription_spec_takes_the_input_voice_route() -> None:

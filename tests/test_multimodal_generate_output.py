@@ -204,10 +204,6 @@ def _make_plugin_ep():
                 self.owner.plugin_calls.append(("t2m", prompt, lyrics, format, kwargs))
                 return b"music-bytes"
 
-            def provider_details(self, task=None):
-                # The model a request names selects the backend that declares it.
-                return [{"provider_id": "fake", "backend_id": self.backend_id,
-                         "metadata": {"models": ["ACE-Step/acestep-v15-xl-turbo-diffusers"]}}]
 
         class _Scene3d:
             backend_id = "fake-scene3d"
@@ -239,6 +235,8 @@ def _make_plugin_ep():
         registry.register_music_backend(
             backend_id="fake-music", factory=lambda owner: _Music(owner)
         )
+        # The model a request names selects the backend that declares it.
+        registry.declare_models("music", "fake-music", ["ACE-Step/acestep-v15-xl-turbo-diffusers"])
         registry.register_scene3d_backend(
             backend_id="fake-scene3d", factory=lambda owner: _Scene3d(owner)
         )
@@ -280,16 +278,13 @@ def _make_multi_music_plugin_ep():
             priority=0,
         )
 
-        class _DeclaringMusic(_Music):
-            def provider_details(self, task=None):
-                return [{"provider_id": "stable-audio-3", "backend_id": "abstractmusic:stable-audio-3",
-                         "metadata": {"models": ["stabilityai/stable-audio-3-small-music"]}}]
-
         registry.register_music_backend(
             backend_id="abstractmusic:stable-audio-3",
-            factory=lambda owner: _DeclaringMusic(owner, "abstractmusic:stable-audio-3"),
+            factory=lambda owner: _Music(owner, "abstractmusic:stable-audio-3"),
             priority=-1,
         )
+        registry.declare_models("music", "abstractmusic:stable-audio", ["stabilityai/stable-audio-open-small"])
+        registry.declare_models("music", "abstractmusic:stable-audio-3", ["stabilityai/stable-audio-3-small-music"])
 
     return _FakeEntryPoint(register)
 
@@ -959,7 +954,9 @@ def test_output_music_backend_is_a_synonym_of_provider_and_music_backend_is_refu
     resp = llm.generate(text="ambient pads", output={"modality": "music", "backend": "stable-audio", "format": "wav"})
     assert resp.outputs["music"][0].backend_id == "abstractmusic:stable-audio"
 
-    with pytest.raises(ValueError, match="music_backend"):
+    from abstractcore.capabilities.errors import CapabilityUnavailableError
+
+    with pytest.raises(CapabilityUnavailableError, match="music_backend"):
         llm.generate(text="ambient pads", output={"modality": "music", "music_backend": "stable-audio"})
 
 
