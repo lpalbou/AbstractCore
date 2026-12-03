@@ -234,7 +234,9 @@ def test_minimax_music3_weights_are_judged_by_abstractmusic_and_never_downloaded
     some weights is not a usable one, and only the plugin can tell. AbstractCore asks
     it (`cached_models`) and never starts the download (28.6 GB) itself."""
 
-    pytest.importorskip("abstractmusic.integrations.abstractcore_plugin")
+    plugin = pytest.importorskip("abstractmusic.integrations.abstractcore_plugin")
+    # The verdict under test is about the weights: the same on a machine without the model runtime.
+    monkeypatch.setattr(plugin, "_runtime_installed", lambda extra: True)
     repo = "MiniMaxAI/MiniMax-Music3"
     _hf_repo(offline["cache"], repo, files=("model.safetensors",))
 
