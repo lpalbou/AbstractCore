@@ -8048,6 +8048,19 @@ def _discovery_caller_key_target(cap: Optional[str], provider: Optional[str], co
     return {}
 
 
+def _guard_capability_discovery(
+    http_request: Request, cap: Optional[str], *, explicit: bool, config: Dict[str, Any]
+) -> None:
+    """The credential rule of every capability discovery route (`credentials`): unauthenticated,
+    refused (401) while the server holds a key the capability could spend."""
+    from .credentials import guard_catalog_credentials, guard_music_credentials
+
+    if cap in (None, "music"):
+        guard_music_credentials(request=http_request, explicit_provider_key=explicit, config=config)
+    if cap != "music":
+        guard_catalog_credentials(request=http_request, explicit_provider_key=explicit, surface=cap or "capability")
+
+
 def _server_capability_registry(
     http_request: Request, capability: Optional[str], provider: Optional[str] = None
 ) -> CapabilityRegistry:
@@ -8065,7 +8078,6 @@ def _server_capability_registry(
     single provider is refused (400), never handed to every provider checked.
     """
     from .audio_endpoints import _capability_config, _get_capability_core
-    from .credentials import guard_catalog_credentials, guard_music_credentials
 
     cap = str(capability or "").strip().lower() or None
     caller_key = _provider_api_key_from_request(http_request)
@@ -8081,10 +8093,7 @@ def _server_capability_registry(
             ),
         )
     explicit = bool(target)
-    if cap in (None, "music"):
-        guard_music_credentials(request=http_request, explicit_provider_key=explicit, config=config)
-    if cap != "music":
-        guard_catalog_credentials(request=http_request, explicit_provider_key=explicit, surface=cap or "capability")
+    _guard_capability_discovery(http_request, cap, explicit=explicit, config=config)
     try:
         if explicit:
             from .capability_generation import create_capability_generation_core
@@ -8304,14 +8313,41 @@ def clear_task_capability_default(
 def list_capability_plugins(http_request: Request):
     registry = _server_capability_registry(http_request, None)
     try:
+        status = registry.status()
         return {
             "ok": True,
             "operation": "capabilities",
-            "status": registry.status(),
+            "status": status,
             "backends": [info.to_dict() for info in registry.list_backend_infos()],
+            # What each registered backend declared at registration: the models a request's
+            # `model` selects it by, and (`downloads`) what an explicit download of each fetches.
+            "declared_models": {cap: _declared(registry, "declared_models", cap) for cap in status.get("capabilities") or {}},
         }
     except Exception as e:
         return _capability_error_response(e, operation="capabilities")
+
+
+def _declared(registry: Any, method: str, capability: str) -> Dict[str, Any]:
+    """`registry.<method>(capability)` (`declared_models`), or {} for a registry without it."""
+    reader = getattr(registry, method, None)
+    return dict(reader(capability)) if callable(reader) else {}
+
+
+def _resolve_listing_provider(registry: Any, capability: str, provider: Optional[str]) -> Optional[str]:
+    """The registered music backend a listing's `provider` names, or None when none is given.
+    A name that selects no registered backend is the typed refusal (400), never an empty
+    listing that reads as "no models"."""
+    if capability != "music" or not (isinstance(provider, str) and provider.strip()):
+        return None
+    from .audio_endpoints import refusal_http_exception
+
+    try:
+        return registry.resolve_backend_id(capability, provider, named_by_source="provider")
+    except CapabilityUnavailableError as e:
+        refused = refusal_http_exception(e, str(e))
+        if refused is not None:
+            raise refused from e
+        raise HTTPException(status_code=501, detail=str(e)) from e
 
 
 def _selection_report(registry: Any, capability: str) -> Dict[str, Any]:
@@ -8323,6 +8359,7 @@ def _selection_report(registry: Any, capability: str) -> Dict[str, Any]:
     problem = registry.selection_problem(capability) if hasattr(registry, "selection_problem") else None
     if problem:
         out["selection_error"] = problem
+    out["declared_models"] = _declared(registry, "declared_models", capability)
     if capability == "music":
         from .audio_endpoints import ignored_music_environment
 
@@ -8370,6 +8407,7 @@ def list_capability_models(
     provider: Optional[str] = Query(None, description="Optional provider filter."),
 ):
     registry = _server_capability_registry(http_request, capability, provider)
+    _resolve_listing_provider(registry, capability, provider)
     try:
         return {
             "ok": True,
@@ -8382,6 +8420,78 @@ def list_capability_models(
         }
     except Exception as e:
         return _capability_error_response(e, operation="capability_models")
+
+
+@app.get(
+    "/v1/capabilities/{capability}/selection",
+    tags=["capabilities"],
+    summary="Resolve a Capability Selection",
+    description=(
+        "What the names given select, as the capability registry decides it (`CapabilityRegistry.select`): "
+        "`provider` / `model` are a request's, `route_backend` / `route_model` a stored output route's. "
+        "Reads registrations and model declarations only: no backend is built, nothing is probed. "
+        "The server's own preferences are not consulted. Names that select nothing are the typed refusal "
+        "(400, or 409 when the route's names are refused)."
+    ),
+)
+def resolve_capability_selection(
+    http_request: Request,
+    capability: str = FastAPIPath(..., description="Capability id such as music or scene3d."),
+    provider: Optional[str] = Query(None, description="A request's backend (full id or short name)."),
+    model: Optional[str] = Query(None, description="A request's model id."),
+    route_backend: Optional[str] = Query(None, description="A stored output route's backend."),
+    route_model: Optional[str] = Query(None, description="A stored output route's model."),
+):
+    from ..capabilities.backend_selectors import backends_declaring_model
+    from ..config.model_materializer import capability_view
+    from .audio_endpoints import refusal_http_exception
+
+    cap = str(capability or "").strip()
+    from .audio_endpoints import _capability_config
+
+    # The same credential rule as the neighbouring discovery routes (it answers which backends
+    # are registered); a caller key is never needed here, so none is accepted as a pass.
+    _guard_capability_discovery(http_request, cap.lower() or None, explicit=False, config=_capability_config())
+    names = {
+        key: (value.strip() if isinstance(value, str) and value.strip() else None)
+        for key, value in (("provider", provider), ("model", model), ("route_backend", route_backend), ("route_model", route_model))
+    }
+    if all(value is None for value in names.values()):
+        raise HTTPException(
+            status_code=400,
+            detail="Give `provider` and/or `model` (a request's), or `route_backend` / `route_model` (a stored route's).",
+        )
+    # The configuration-free registry (built once per process): registrations and declarations only.
+    registry = capability_view()
+    deciding_model = names["model"] if names["model"] is not None else names["route_model"]
+    declared = registry.declared_models(cap)
+    try:
+        selection = registry.select(
+            cap,
+            backend=names["provider"],
+            model=names["model"],
+            route_backend=names["route_backend"],
+            route_model=names["route_model"],
+        )
+    except CapabilityUnavailableError as e:
+        refused = refusal_http_exception(e, str(e))
+        if refused is not None:
+            raise refused from e
+        raise HTTPException(status_code=501, detail=str(e)) from e
+    return {
+        "ok": True,
+        "operation": "capability_selection",
+        "capability": cap,
+        **names,
+        "backend_id": selection.backend_id,
+        "selected_model": selection.model,
+        "declaring_backends": (
+            backends_declaring_model(deciding_model, {bid: entry.get("models") or [] for bid, entry in declared.items()})
+            if deciding_model is not None
+            else []
+        ),
+        "registered_backends": [info.to_dict() for info in registry.list_backend_infos(cap)],
+    }
 
 
 @app.get(
@@ -8419,6 +8529,7 @@ def list_music_models(
     provider: Optional[str] = Query(None, description="Optional provider filter."),
 ):
     registry = _server_capability_registry(http_request, "music", provider)
+    _resolve_listing_provider(registry, "music", provider)
     try:
         return {
             "ok": True,
@@ -8445,16 +8556,25 @@ def list_music_models(
     ),
 )
 def list_music_provider_details(
-    http_request: Request, task: Optional[str] = Query("text_to_music", description="Optional music task filter.")
+    http_request: Request,
+    task: Optional[str] = Query("text_to_music", description="Optional music task filter."),
+    provider: Optional[str] = Query(
+        None, description="Optional backend (full id or short name): only its record. One that selects no registered backend is refused (400)."
+    ),
 ):
-    registry = _server_capability_registry(http_request, "music")
+    registry = _server_capability_registry(http_request, "music", provider)
+    backend_id = _resolve_listing_provider(registry, "music", provider)
     try:
+        details = registry.music.provider_details(task=task)
+        if backend_id is not None:
+            details = [record for record in details if isinstance(record, dict) and record.get("backend_id") == backend_id]
         return {
             "ok": True,
             "operation": "music_provider_details",
             "capability": "music",
             "task": task,
-            "provider_details": registry.music.provider_details(task=task),
+            "provider": provider,
+            "provider_details": details,
             **_selection_report(registry, "music"),
         }
     except Exception as e:

@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.42.0
+Package version: 2.43.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -95,6 +95,8 @@ The linked source pages are canonical. Fenced examples retain their source forma
 
 Unified LLM Interface
 > Write once, run everywhere
+
+What's new in 2.43.0: a capability plugin states in its model declaration what an explicit download of each model fetches, so `abstractcore models download minimax-music3 AbstractFramework/minimax-music3-8bit` (and the gateway's download) works for a plugin's models, with the size before it starts; a delete follows the same declaration, blocked while the model is loaded or another model needs its repository. Model listings say which models can run now (`usable`, `cached`), an interrupted download is never reported installed, and a saved music default no longer breaks music requests (a capability-default row's annotations never become request options; 2.42.0 is affected). The server reports model declarations and resolves a selection (`GET /v1/capabilities/{capability}/selection`), and music model residency works through AbstractCore. Requires `abstractmusic>=0.3.0`. See [CHANGELOG.md](CHANGELOG.md#2430---2026-12-04).
 
 What's new in 2.42.0: a music or 3D backend is chosen by the name its plugin registers (full id or short name), per host or per request, and a model named alone selects the backend that declares it, in one order of precedence: the request, then the host, then the configured route. A name that selects nothing is refused with the registered names, never replaced by another backend; refusals carry `request_refused` and who named the value, and the server answers them 400 or 409. Music results report the backend and model that ran. Music settings no longer come from `ABSTRACTMUSIC_*` environment variables. Requires `abstractmusic>=0.2.2`. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -17763,8 +17765,8 @@ Route `output.music` (text to music).
 
 | Machine | Recommended model | Engine, device | Download | Memory need | Fit |
 |---|---|---|---|---|---|
-| Apple silicon Mac, 8 GB | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and macOS's GPU memory limit on this Mac is about 6.0 GiB, about 4.0 GiB of it left for a model after working buffers; use a computer with more memory, or a cloud music backend (acemusic or elevenlabs-music, with its API key) | | | | |
-| Apple silicon Mac, 16 GB | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and macOS's GPU memory limit on this Mac is about 12.0 GiB, about 10.0 GiB of it left for a model after working buffers; use a computer with more memory, or a cloud music backend (acemusic or elevenlabs-music, with its API key) | | | | |
+| Apple silicon Mac, 8 GB | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and macOS's GPU memory limit on this Mac is about 6.0 GiB, about 4.0 GiB of it left for a model after working buffers; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
+| Apple silicon Mac, 16 GB | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and macOS's GPU memory limit on this Mac is about 12.0 GiB, about 10.0 GiB of it left for a model after working buffers; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
 | Apple silicon Mac, 18 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits, tightly |
 | Apple silicon Mac, 24 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
 | Apple silicon Mac, 32 GB, 36 GB, 48 GB, 64 GB or 96 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
@@ -17772,8 +17774,8 @@ Route `output.music` (text to music).
 | Apple silicon Mac, 192 GB, 256 GB or 512 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
 | Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), NVIDIA GPU (CUDA) | 10.3 GiB | 10.9 GiB | fits |
 | Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together) | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), NVIDIA GPU (CUDA) | 10.3 GiB | 10.9 GiB | fits |
-| Linux or Windows, processor only | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and this computer can give a model about 10.0 GiB; use a computer with more memory, or a cloud music backend (acemusic or elevenlabs-music, with its API key) | | | | |
-| Intel Mac | Not available: ACE-Step music generation runs on PyTorch, and current PyTorch builds for macOS require Apple Silicon (arm64); the last Intel-Mac build is 2.2.2; set output.music to a cloud music backend (acemusic or elevenlabs-music, with its API key) | | | | |
+| Linux or Windows, processor only | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and this computer can give a model about 10.0 GiB; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
+| Intel Mac | Not available: ACE-Step music generation runs on PyTorch, and current PyTorch builds for macOS require Apple Silicon (arm64); the last Intel-Mac build is 2.2.2; set output.music to a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
 
 ### Text embeddings
 
@@ -18144,6 +18146,15 @@ not written for you:
 | Linux, Windows (x86_64, arm64), no NVIDIA GPU | `lmstudio/qwen/qwen3.5-9b` | `supertonic/supertonic-3` | `faster-whisper/base` (processor); unset on Windows arm64 | unset | unset |
 | Intel Mac (LM Studio has no build) | `ollama/qwen3.5:9b` | `supertonic/supertonic-3` | `faster-whisper/base` (processor) | unset | unset |
 | anything else (FreeBSD, 32-bit ARM, RISC-V) | unset | unset | unset | unset | unset |
+
+A route's options live under `options`. In a stored route, a top-level field that is neither a
+route field (`provider`, `model`, `base_url`, `reasoning`, `options`) nor a row annotation is
+read as an option too (`{"provider": "piper", "voice": "amy"}` keeps `voice`). The rows
+AbstractCore returns (`list_capability_defaults()`, `get_capability_default()`, the weights
+grid) add annotations such as `configured`, `derived_from`, `covered_by`, `route_unavailable`
+or `availability`; they are listed in one place
+(`capability_defaults.CAPABILITY_ROW_ANNOTATIONS`) and never become options, so a host that
+hands its grid rows back as scoped routes sends a backend exactly the stored options.
 
 Speech input (`input.voice`) runs AbstractVoice's faster-whisper engine
 (`abstractvoice[stt]`, included in `abstractcore[apple]` and `abstractcore[gpu]`),
@@ -18763,6 +18774,24 @@ anything is actually short of). The consoles read `gaps`.
 
 Supported providers: `lmstudio`, `ollama`, `supertonic`, and the Hugging
 Face-backed engines (`mlx-gen`, `mlx`, `mlx-vlm`, `huggingface`, `diffusers`).
+
+**Capability plugin backends.** A music backend a plugin registers is downloaded
+exactly as its plugin states (`CapabilityRegistry.declare_models` downloads, see
+[Capabilities](docs/capabilities.md)): the repository, the files of it the backend
+reads and the approximate size. AbstractMusic states them for its local backends,
+for example:
+
+```bash
+abstractcore config set-default output.music --provider minimax-music3 --model AbstractFramework/minimax-music3-8bit
+abstractcore models status output.music                                   # the plugin's verdict on the weights
+abstractcore models download minimax-music3 MiniMaxAI/MiniMax-Music3 --dry-run  # only its component folders, about 28.6 GB
+abstractcore models download minimax-music3 AbstractFramework/minimax-music3-8bit
+```
+
+A model whose plugin states no download is refused with the plugin's own
+instruction. Whether downloaded weights are usable is the plugin's verdict
+(`provider_details`), before and after the download; whether the backend's runtime
+is installed is the plugin's verdict too (`engine_missing` on the route).
 
 ### Interrupted downloads
 
@@ -19968,7 +19997,9 @@ discovery routes) asks the selected backend, then the highest-priority backend o
 other plugin that registered backends for the capability. When the host's preference,
 or the configured route, selects nothing, discovery still lists what is registered and
 reports the problem
-(`registry.selection_problem(...)`, `selection_error` in the server payloads; a
+(`registry.selection_problem(...)`, `selection_error` in the server payloads and in
+`status()` / `GET /v1/capabilities`, whose `selected_backend` is the backend a call that
+names nothing gets, configured route included; a
 preference for a capability nothing registers is listed as `unused_preferences` in
 `status()`); only generation refuses. Music behaviour is never read from the environment
 (`ABSTRACTMUSIC_*` and `ABSTRACTCORE_MUSIC_BACKEND` are ignored and listed as
@@ -19991,6 +20022,49 @@ reused with its backends; a changed configuration rebuilds it.
   Declaring again replaces; declaring for a backend that is not registered raises
   `ValueError`. Routing by model reads only declarations: it builds no backend but the
   selected one and opens no connection.
+- *Downloads, in the same declaration.* `models` may be a mapping that also states what an
+  EXPLICIT download of a model of a local backend fetches:
+  `registry.declare_models("music", backend_id, {model_id: None | {"download": {"repo_id":
+  ..., "allow_patterns": [...] | None, "revision": ..., "size_bytes": ..., "requires":
+  [{"repo_id", "allow_patterns", "revision", "size_bytes"}]}}}, remote=...)`. `repo_id`
+  defaults to the model id and is checked with Hugging Face's own repo-id rule;
+  `allow_patterns` None is the whole repository (a pattern may not leave it: no `..`, no
+  leading `/`); `revision` None is the default branch; `size_bytes` is approximate, shown
+  before the download starts; `requires` names other repositories the model loads, fetched
+  by the same download. Every field is checked and an unknown one refused (`ValueError`,
+  nothing stored). AbstractCore 2.42.0 reads such a mapping as its model ids and downloads
+  none of them. Downloads are read only by an explicit download (`abstractcore models
+  download <backend> <model>`, `model_materializer.download`, the host download jobs above
+  it); nothing is fetched at registration, selection or probe, and a model with no download
+  is never downloaded by AbstractCore. `registry.declared_models(capability)` returns them
+  per backend (`downloads`). After a download, the plugin's own discovery record
+  (`metadata.cached_models`) still decides whether the model is usable: files it does not
+  accept make the download `failed`, not `completed`. One download job runs per backend and
+  declared model, whatever spelling asked for it.
+- *Listings.* A model record a plugin returns from `list_models` may state `usable` (the
+  model can run on this machine now) and `cached` (its weights are here; None for a remote
+  service); AbstractCore keeps both on its normalized record (`CapabilityModelInfo.usable`,
+  `.cached`, in `to_dict()` when stated). A plugin that lists every model it declares states
+  them, so a consumer keeps `usable` records for "what can run now". Absent means what it
+  always meant: the listed model can run. A plugin's listing answers "the files are present";
+  whether a download is unfinished is AbstractCore's own marker, which governs the weights
+  probe and the download job.
+- *Deletes follow the declaration.* `abstractcore models delete <backend> <model>` (and
+  `model_materializer.delete_artifact` / `delete_blockers`, the host delete jobs, `POST
+  /acore/models/delete`) resolves a registered backend's declared model to the Hugging Face
+  cache folder of its declared repository and removes only that. Blocked (409, `delete_blockers`)
+  while a registry in this process holds the model loaded (`loaded`, the backend's own residency
+  records; `loaded_state_unknown:<backend>` with the error when a backend cannot list them; a
+  model loaded in ANOTHER process is not seen here, the host that runs it owns that check) or
+  while another declared model or backend states the same repository
+  (`shared_repository:<backend>/<model>`; `required_by:<backend>/<model>` when another model
+  `requires` it), unless forced. The generic verb (`abstractcore models delete huggingface
+  <repo>`) applies the same blockers to a repository a backend declares. A model the backend declares no
+  download for is refused (`no_declared_download`), as is a remote backend's model
+  (`remote_engine`).
+- *Ownership.* Only the plugin that registered a backend declares for it, and another plugin
+  cannot register the same backend id again (`ValueError`, recorded in `status()`
+  `plugin_errors`).
 - *Refusals.* An exception that refuses the request as asked (the caller must change it;
   a host answers 4xx and never retries it) carries `request_refused = True`, and may carry
   `named_by` (`"request"`, `"host"` or `"stored_route"`: who named the refused value) and
@@ -20272,6 +20346,7 @@ The server exposes the same deep catalogs through:
 - `GET /v1/capabilities`
 - `GET /v1/capabilities/{capability}/providers`
 - `GET /v1/capabilities/{capability}/models`
+- `GET /v1/capabilities/{capability}/selection` (`provider`, `model`, `route_backend`, `route_model`)
 - `POST /v1/audio/music`
 - `POST /{provider}/v1/audio/music`
 - `GET /v1/audio/music/providers`
@@ -20291,6 +20366,26 @@ remote ACE Music API path (`provider="acemusic"` or `/acemusic/v1/audio/music`).
 Set `ACEMUSIC_API_KEY` in the server or Python environment. The server music
 route accepts `wav`, `mp3`, and `flac`; individual backends may support fewer
 formats.
+
+Every capability discovery payload carries what the registered backends declared:
+`declared_models` (`{backend_id: {"models", "remote", "downloads"}}`); `GET /v1/capabilities`
+carries it per capability.
+`GET /v1/capabilities/{capability}/selection` answers what names select, as
+`CapabilityRegistry.select` decides it (`provider` / `model`: a request's; `route_backend` /
+`route_model`: a stored route's; the server's own preferences are not consulted):
+`{"backend_id", "selected_model", "declaring_backends", "registered_backends", ...}`, or the
+typed refusal (400; 409 for the route's names). It builds no backend and probes nothing, and
+applies the discovery routes' credential rule (401 unauthenticated while the server holds a key). A
+music listing's `provider` (`/v1/audio/music/models`, `/v1/capabilities/music/models`,
+`/v1/audio/music/provider-details`, which keeps that backend's record) that selects no
+registered backend is the typed refusal (400), never an empty list.
+
+Music residency goes through the same selection: `llm.music.load_resident_model({"provider",
+"model", ...})`, `unload_resident_model(...)` and `list_loaded_models(filters)` /
+`list_resident_models(filters)` reach the backend the request names (by backend or model, then
+the host and the configured route), and return its record as given: a load names the model to
+load, and an unload or a model switch during a generation answers `error.code: "in_use"`. A
+listing with no names covers the backends built so far (listing builds none).
 
 `/v1/audio/music/providers` lists only providers that are runnable right now
 (installed, weights cached, API answering). `/v1/audio/music/provider-details`

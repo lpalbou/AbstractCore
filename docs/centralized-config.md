@@ -137,6 +137,15 @@ not written for you:
 | Intel Mac (LM Studio has no build) | `ollama/qwen3.5:9b` | `supertonic/supertonic-3` | `faster-whisper/base` (processor) | unset | unset |
 | anything else (FreeBSD, 32-bit ARM, RISC-V) | unset | unset | unset | unset | unset |
 
+A route's options live under `options`. In a stored route, a top-level field that is neither a
+route field (`provider`, `model`, `base_url`, `reasoning`, `options`) nor a row annotation is
+read as an option too (`{"provider": "piper", "voice": "amy"}` keeps `voice`). The rows
+AbstractCore returns (`list_capability_defaults()`, `get_capability_default()`, the weights
+grid) add annotations such as `configured`, `derived_from`, `covered_by`, `route_unavailable`
+or `availability`; they are listed in one place
+(`capability_defaults.CAPABILITY_ROW_ANNOTATIONS`) and never become options, so a host that
+hands its grid rows back as scoped routes sends a backend exactly the stored options.
+
 Speech input (`input.voice`) runs AbstractVoice's faster-whisper engine
 (`abstractvoice[stt]`, included in `abstractcore[apple]` and `abstractcore[gpu]`),
 so transcription works without a cloud key. A store written by an earlier
@@ -755,6 +764,24 @@ anything is actually short of). The consoles read `gaps`.
 
 Supported providers: `lmstudio`, `ollama`, `supertonic`, and the Hugging
 Face-backed engines (`mlx-gen`, `mlx`, `mlx-vlm`, `huggingface`, `diffusers`).
+
+**Capability plugin backends.** A music backend a plugin registers is downloaded
+exactly as its plugin states (`CapabilityRegistry.declare_models` downloads, see
+[Capabilities](capabilities.md)): the repository, the files of it the backend
+reads and the approximate size. AbstractMusic states them for its local backends,
+for example:
+
+```bash
+abstractcore config set-default output.music --provider minimax-music3 --model AbstractFramework/minimax-music3-8bit
+abstractcore models status output.music                                   # the plugin's verdict on the weights
+abstractcore models download minimax-music3 MiniMaxAI/MiniMax-Music3 --dry-run  # only its component folders, about 28.6 GB
+abstractcore models download minimax-music3 AbstractFramework/minimax-music3-8bit
+```
+
+A model whose plugin states no download is refused with the plugin's own
+instruction. Whether downloaded weights are usable is the plugin's verdict
+(`provider_details`), before and after the download; whether the backend's runtime
+is installed is the plugin's verdict too (`engine_missing` on the route).
 
 ### Interrupted downloads
 

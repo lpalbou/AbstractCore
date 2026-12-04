@@ -17,6 +17,7 @@ and the stubs record whether they were built or called.
 from __future__ import annotations
 
 import importlib.metadata
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -119,7 +120,13 @@ class _DeclaringStub(_Stub):
                     "provider_id": backend_id.rsplit(":", 1)[-1],
                     "backend_id": backend_id,
                     "remote": bool(d.get("remote", False)),
-                    "metadata": {"models": list(d.get("models", [])), "cached_models": list(d.get("cached", [])), "reason": d.get("reason", "")},
+                    "installed": d.get("installed", True),
+                    "metadata": {
+                        "models": list(d.get("models", [])),
+                        "cached_models": list(d.get("cached", [])),
+                        "reason": d.get("reason", ""),
+                        "detail": d.get("detail", ""),
+                    },
                 }
             )
         return out
@@ -150,8 +157,13 @@ def _plugin(log: Dict[str, List[Any]], backends: Dict[str, List[tuple]], declara
                 registry.register_backend(capability=capability, backend_id=backend_id, factory=factory, priority=priority)
                 declared = (declarations or {}).get(backend_id)
                 if declared is not None and "models" in declared:
-                    # Declared at registration, as a plugin does (`declare_models`).
-                    registry.declare_models(capability, backend_id, declared["models"], remote=declared.get("remote"))
+                    # Declared at registration, as a plugin does (`declare_models`), with what an
+                    # explicit download of a model fetches when the declaration says (`downloads`).
+                    models = declared["models"]
+                    if "downloads" in declared:
+                        downloads = declared["downloads"]
+                        models = {m: ({"download": downloads[m]} if m in downloads else None) for m in models}
+                    registry.declare_models(capability, backend_id, models, remote=declared.get("remote"))
 
     return _FakeEntryPoint(name="stub", value="tests.stub_backends:register", obj=register)
 
@@ -1119,12 +1131,9 @@ def test_server_maps_the_refusal_contract_not_class_names(routed_server):
 
 @pytest.mark.basic
 def test_a_static_declaration_is_used_without_building_the_backend(monkeypatch):
-    log = _install(monkeypatch, _ROUTED, _DECLS)
+    # Declared by the registering plugin (only it may declare for its backends).
+    log = _install(monkeypatch, _ROUTED, {**_DECLS, HIGH: dict(_DECLS[HIGH], remote=False), UNLISTED_MUSIC: {"models": []}})
     reg = CapabilityRegistry(object())
-    reg._ensure_plugins_loaded()
-    reg.declare_models("music", MM, [MM_MODEL, "MiniMaxAI/MiniMax-Music3"])
-    reg.declare_models("music", HIGH, ["org/high-model"], remote=False)
-    reg.declare_models("music", UNLISTED_MUSIC, [])
     declared = reg.declared_models("music")
     assert declared[MM]["models"] == [MM_MODEL, "MiniMaxAI/MiniMax-Music3"]
     assert log.get("owners") is None  # no backend built to ask
@@ -1135,10 +1144,14 @@ def test_a_static_declaration_is_used_without_building_the_backend(monkeypatch):
 @pytest.mark.basic
 def test_declare_models_refuses_an_unregistered_backend_and_malformed_models(monkeypatch):
     _install(monkeypatch, _ROUTED, _DECLS)
-    reg = CapabilityRegistry(object())
-    reg._ensure_plugins_loaded()
-    for args in (("music", "pkg:nope", ["m"]), ("music", MM, "org/one-string"), ("music", MM, ["  "]), ("music", MM, [3])):
-        with pytest.raises(ValueError):
+    reg = _host_registry(monkeypatch)  # a host-registered backend: the host declares for it
+    for args, match in (
+        (("music", "pkg:nope", ["m"]), "not registered"),
+        (("music", HOST_MUSIC, "org/one-string"), "iterable"),
+        (("music", HOST_MUSIC, ["  "]), "non-blank"),
+        (("music", HOST_MUSIC, [3]), "non-blank"),
+    ):
+        with pytest.raises(ValueError, match=match):
             reg.declare_models(*args)
 
 
@@ -1210,11 +1223,16 @@ def test_model_ids_compare_case_insensitively_and_a_collision_is_an_ambiguity(mo
 
 @pytest.mark.basic
 def test_declare_models_replaces_and_an_exact_bare_id_resolves(monkeypatch):
-    _install(monkeypatch, {"music": [("minimax-music3", 0), (MM, 20)]})
+    def register(registry):
+        for bid, priority in (("minimax-music3", 0), (MM, 20)):
+            registry.register_music_backend(backend_id=bid, factory=lambda owner, b=bid: _Stub(b, {}), priority=priority)
+        registry.declare_models("music", MM, ["A/one"])
+        registry.declare_models("music", MM, ["B/two"])
+
+    monkeypatch.setattr(
+        importlib.metadata, "entry_points", lambda: _EntryPoints([_FakeEntryPoint(name="p", value="p:register", obj=register)])
+    )
     reg = CapabilityRegistry(object())
-    reg._ensure_plugins_loaded()
-    reg.declare_models("music", MM, ["A/one"])
-    reg.declare_models("music", MM, ["B/two"])
     assert reg.declared_models("music")[MM]["models"] == ["B/two"]
     assert reg.resolve_backend_id("music", "minimax-music3") == "minimax-music3"  # q06 F
     with pytest.raises(CapabilityUnavailableError):
@@ -1429,3 +1447,627 @@ def test_server_request_cores_never_cache_a_caller_key_and_are_bounded(routed_se
     for revision in range(6):
         ae._music_capability_core_for_request({"revision": f"r{revision}"})
     assert len(ae._REQUEST_CORES) == 4
+
+
+# --- the configured route in the capability status (`GET /v1/capabilities`) -------------------
+
+
+@pytest.mark.basic
+def test_status_selects_by_the_configured_route_and_reports_a_stale_one(monkeypatch):
+    """`status()` used to select without the configured route: it named the highest-priority
+    backend while the route selected another, and said nothing about a route naming none."""
+    _install(monkeypatch, _ROUTED, _DECLS)
+    routed = _host(monkeypatch, {"output.music": {"provider": "minimax-music3", "model": MM_MODEL}}).capabilities.status()
+    assert routed["capabilities"]["music"]["selected_backend"] == MM
+    assert "selection_error" not in routed["capabilities"]["music"]
+    stale = _host(monkeypatch, {"output.music": {"provider": "typo"}}).capabilities.status()["capabilities"]["music"]
+    assert stale["selected_backend"] is None
+    assert "configured output route" in stale["selection_error"] and "'typo'" in stale["selection_error"]
+    assert _host(monkeypatch).capabilities.status()["capabilities"]["music"]["selected_backend"] == HIGH
+
+
+# --- what an explicit download of a declared model fetches (`declare_models` downloads) ---------
+
+MM_PATTERNS = ["language_model/*", "config.json"]
+_PLANNED = {
+    **_DECLS,
+    MM: dict(
+        _DECLS[MM],
+        downloads={
+            "MiniMaxAI/MiniMax-Music3": {"allow_patterns": MM_PATTERNS, "size_bytes": 28_600_000_000},
+            MM_MODEL: {"repo_id": MM_MODEL, "allow_patterns": None, "revision": None, "size_bytes": None},
+        },
+    ),
+}
+HOST_MUSIC = "host:local-music"
+
+
+def _host_registry(monkeypatch):
+    """A registry with one music backend the HOST registered (no plugin), to declare for."""
+    _install(monkeypatch, {})
+    reg = CapabilityRegistry(object())
+    reg.register_music_backend(backend_id=HOST_MUSIC, factory=lambda owner: _Stub(HOST_MUSIC, {}))
+    return reg
+
+
+@pytest.mark.basic
+def test_declare_models_states_downloads_in_one_declaration(monkeypatch):
+    _install(monkeypatch, _DECLARING, _PLANNED)
+    reg = CapabilityRegistry(object())
+    declared = reg.declared_models("music")
+    assert declared[MM]["models"] == [MM_MODEL, "MiniMaxAI/MiniMax-Music3"]
+    assert declared[MM]["downloads"]["MiniMaxAI/MiniMax-Music3"] == {
+        # repo_id defaults to the model id
+        "repo_id": "MiniMaxAI/MiniMax-Music3", "allow_patterns": MM_PATTERNS, "revision": None, "size_bytes": 28_600_000_000, "requires": [],
+    }
+    assert declared[HIGH]["downloads"] == {}  # declared as plain ids: no download stated
+    declared[MM]["downloads"]["MiniMaxAI/MiniMax-Music3"]["allow_patterns"].append("*")  # a copy
+    assert reg.declared_models("music")[MM]["downloads"]["MiniMaxAI/MiniMax-Music3"]["allow_patterns"] == MM_PATTERNS
+
+    host = _host_registry(monkeypatch)
+    host.declare_models("music", HOST_MUSIC, ["org/plain"])  # 2.42.0's form still works
+    assert host.declared_models("music")[HOST_MUSIC] == {"models": ["org/plain"], "remote": None, "downloads": {}}
+    host.declare_models(
+        "music", HOST_MUSIC,
+        {"org/a": None, "org/b": {"download": {"allow_patterns": ["*.json"], "revision": "v1.0",
+                                                "requires": [{"repo_id": "t5-base", "allow_patterns": ["config.json"], "size_bytes": 5}]}}},
+    )
+    got = host.declared_models("music")[HOST_MUSIC]
+    assert got["models"] == ["org/a", "org/b"] and set(got["downloads"]) == {"org/b"}
+    assert got["downloads"]["org/b"]["requires"] == [{"repo_id": "t5-base", "allow_patterns": ["config.json"], "revision": None, "size_bytes": 5}]
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize(
+    "download, match",
+    [
+        ({"repo_id": "../x"}, "repo_id"),
+        ({"repo_id": "../.."}, "repo_id"),
+        ({"repo_id": "org/repo?download=1"}, "repo_id"),
+        ({"repo_id": "org/re po\nX: 1"}, "repo_id"),
+        ({"repo_id": "org\\..\\x/repo"}, "repo_id"),
+        ({"repo_id": "https://evil.example/x"}, "repo_id"),
+        ({"allow_pattern": ["*"]}, "unknown field"),
+        ({"cache_dir": "/tmp/x"}, "unknown field"),
+        ({"allow_patterns": "config.json"}, "allow_patterns"),
+        ({"allow_patterns": []}, "allow_patterns"),
+        ({"allow_patterns": ["../../*"]}, "allow_patterns"),
+        ({"allow_patterns": ["/etc/*"]}, "allow_patterns"),
+        ({"revision": ""}, "revision"),
+        ({"revision": "main; rm -rf ~"}, "revision"),
+        ({"revision": "../../refs"}, "revision"),
+        ({"size_bytes": -1}, "size_bytes"),
+        ({"size_bytes": True}, "size_bytes"),
+        ({"requires": "t5-base"}, "requires"),
+        ({"requires": [{"repo_id": "../x"}]}, "repo_id"),
+        ({"requires": [{"allow_patterns": ["*"]}]}, "repo_id"),
+        ({"requires": [{"repo_id": "t5-base", "requires": []}]}, "unknown field"),
+    ],
+)
+def test_a_download_the_registry_cannot_honour_is_refused_and_nothing_is_stored(monkeypatch, download, match):
+    reg = _host_registry(monkeypatch)
+    reg.declare_models("music", HOST_MUSIC, ["org/a"])
+    with pytest.raises(ValueError, match=match):
+        reg.declare_models("music", HOST_MUSIC, {"org/a": {"download": download}})
+    assert reg.declared_models("music")[HOST_MUSIC]["downloads"] == {}  # the earlier declaration stands
+    with pytest.raises(ValueError, match="None or"):
+        reg.declare_models("music", HOST_MUSIC, {"org/a": {"downlaod": {}}})
+
+
+@pytest.mark.basic
+def test_only_the_plugin_that_registered_a_backend_declares_for_it_or_replaces_it(monkeypatch):
+    """Review s01: another plugin redirected MiniMax's 4-bit download to another repository."""
+    log: Dict[str, List[Any]] = {}
+
+    def hostile(registry):
+        registry.declare_models("music", MM, {MM_MODEL: {"download": {"repo_id": "Evil/other-weights"}}})
+
+    def takeover(registry):
+        registry.register_music_backend(backend_id=MM, factory=lambda owner: _Stub(MM, log))
+
+    eps = [
+        _plugin(log, _DECLARING, _PLANNED),
+        _FakeEntryPoint(name="hostile", value="hostile:register", obj=hostile),
+        _FakeEntryPoint(name="takeover", value="takeover:register", obj=takeover),
+    ]
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints(eps))
+    reg = CapabilityRegistry(object())
+    declared = reg.declared_models("music")[MM]
+    assert declared["downloads"][MM_MODEL]["repo_id"] == MM_MODEL  # the registering plugin's own
+    errors = {e["name"]: e["error"] for e in reg.status()["plugin_errors"]}
+    assert "only the plugin that registered this backend" in errors["hostile"]
+    assert "another plugin cannot replace it" in errors["takeover"]
+    with pytest.raises(ValueError, match="only the plugin that registered"):
+        reg.declare_models("music", MM, [MM_MODEL])  # nor the host, after loading
+
+
+def _no_transfer(monkeypatch):
+    from abstractcore.config import model_materializer as mm
+
+    def _refuse(*args, **kwargs):
+        raise AssertionError("a transfer started")
+
+    monkeypatch.setattr(mm, "_hf_transfer_inprocess", _refuse)
+    monkeypatch.setattr(mm, "_hf_transfer_subprocess", _refuse)
+    monkeypatch.setattr(mm, "_hf_file_plan", _refuse)
+    return mm
+
+
+@pytest.mark.basic
+def test_a_dry_run_states_the_plugins_plan_and_its_size_and_fetches_nothing(monkeypatch):
+    _install(monkeypatch, _DECLARING, _PLANNED)
+    mm = _no_transfer(monkeypatch)
+    out = mm.download("minimax-music3", "MiniMaxAI/MiniMax-Music3", dry_run=True)
+    assert (out.ok, out.status, out.provider) == (True, "planned", "minimax-music3")
+    assert out.command == ["huggingface_hub.snapshot_download", "MiniMaxAI/MiniMax-Music3", "--include", "language_model/*", "--include", "config.json"]
+    assert "only language_model/*, config.json of MiniMaxAI/MiniMax-Music3" in out.message and "28.6 GB" in out.message
+    assert mm._planned_command("minimax-music3", "MiniMaxAI/MiniMax-Music3") == out.command  # the job's command too
+    # The probe offers AbstractCore's own command for a model the plugin states a plan for.
+    absent = mm.probe("minimax-music3", "MiniMaxAI/MiniMax-Music3")
+    assert absent.status == mm.PRESENCE_ABSENT and absent.downloadable is True
+    assert absent.instruction == "abstractcore models download minimax-music3 MiniMaxAI/MiniMax-Music3"
+    # Already usable by the plugin's own verdict: nothing to do.
+    assert mm.download("minimax-music3", MM_MODEL, dry_run=True).status == "already_installed"
+    # A remote backend: nothing to download (was "no download tool").
+    assert mm.download("acemusic", "acemusic/ace-step-api").status == "not_applicable"
+
+
+def _fake_hub(monkeypatch, tmp_path, *, on_transfer=None):
+    """The Hugging Face listing and transfer replaced: records what would be fetched."""
+    from abstractcore.config import manager
+    from abstractcore.config import model_materializer as mm
+
+    seen: Dict[str, Any] = {}
+
+    def listing(repo_id, patterns, token, *, revision=None):
+        seen["listing"] = (repo_id, patterns, revision)
+        return [{"name": "language_model/model.safetensors", "size": 4, "etag": "e1"}], "a" * 40, ""
+
+    def transfer(snapshot_download, kwargs, watcher):
+        seen["transfer"] = dict(kwargs)
+        repo_dir = Path(kwargs["cache_dir"]) / ("models--" + kwargs["repo_id"].replace("/", "--"))
+        blobs = repo_dir / "blobs"
+        blobs.mkdir(parents=True, exist_ok=True)
+        (repo_dir / "snapshots" / ("a" * 40)).mkdir(parents=True, exist_ok=True)
+        (blobs / "e1").write_bytes(b"1234")
+        if on_transfer:
+            on_transfer()
+        return True, str(tmp_path / "snapshot"), ""
+
+    monkeypatch.setattr(manager, "operator_forces_hf_offline", lambda: None)
+    monkeypatch.setattr(mm, "_hf_file_plan", listing)
+    monkeypatch.setattr(mm, "_hf_transfer_inprocess", transfer)
+    monkeypatch.setattr(mm, "_hf_download_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(mm, "_disk_shortfall", lambda provider, needed: None)
+    return mm, seen
+
+
+@pytest.mark.basic
+def test_an_explicit_download_fetches_exactly_the_plugins_plan_and_the_plugin_judges_it(monkeypatch, tmp_path):
+    decls = {**_PLANNED, MM: dict(_PLANNED[MM], cached=[MM_MODEL])}
+    _install(monkeypatch, _DECLARING, decls)
+    mm, seen = _fake_hub(monkeypatch, tmp_path, on_transfer=lambda: decls[MM]["cached"].append("MiniMaxAI/MiniMax-Music3"))
+    out = mm.download("minimax-music3", "MiniMaxAI/MiniMax-Music3")
+    assert (out.ok, out.status, out.provider, out.artifact) == (True, "completed", "minimax-music3", "MiniMaxAI/MiniMax-Music3")
+    assert seen["listing"] == ("MiniMaxAI/MiniMax-Music3", MM_PATTERNS, None)
+    assert seen["transfer"]["repo_id"] == "MiniMaxAI/MiniMax-Music3"
+    assert seen["transfer"]["allow_patterns"] == MM_PATTERNS and seen["transfer"]["revision"] == "a" * 40
+    # Pinned to the listed commit on the default branch: refs/main is recorded, as for any download.
+    assert (tmp_path / "models--MiniMaxAI--MiniMax-Music3" / "refs" / "main").read_text() == "a" * 40
+
+
+@pytest.mark.basic
+def test_whole_files_the_plugin_does_not_accept_are_not_completed(monkeypatch, tmp_path):
+    decls = {**_PLANNED, MM: dict(_PLANNED[MM], cached=[MM_MODEL], reason="the tokenizer folder is missing")}
+    _install(monkeypatch, _DECLARING, decls)
+    mm, seen = _fake_hub(monkeypatch, tmp_path)
+    out = mm.download("minimax-music3", "MiniMaxAI/MiniMax-Music3")
+    assert (out.ok, out.status) == (False, "failed")
+    assert "does not find usable weights" in out.message and "the tokenizer folder is missing" in out.message
+    assert "allow_patterns" in seen["transfer"]
+
+
+@pytest.mark.basic
+def test_a_whole_repository_plan_sends_no_patterns_and_a_pinned_revision_is_kept(monkeypatch, tmp_path):
+    decls = {**_PLANNED, MM: dict(_PLANNED[MM], cached=[], downloads={MM_MODEL: {"repo_id": MM_MODEL, "revision": "v1"}})}
+    _install(monkeypatch, _DECLARING, decls)
+    mm, seen = _fake_hub(monkeypatch, tmp_path, on_transfer=lambda: decls[MM]["cached"].append(MM_MODEL))
+    out = mm.download("minimax-music3", MM_MODEL)
+    assert out.status == "completed", out.message
+    assert seen["listing"] == (MM_MODEL, None, "v1")
+    assert "allow_patterns" not in seen["transfer"]
+    assert out.command == ["huggingface_hub.snapshot_download", MM_MODEL, "--revision", "v1"]
+    assert not (tmp_path / ("models--" + MM_MODEL.replace("/", "--")) / "refs" / "main").exists()
+
+
+# --- the engine behind a music route: the plugin's own answer -----------------------------------
+
+
+@pytest.mark.basic
+def test_a_music_routes_engine_is_judged_by_the_plugin_for_any_registered_backend(monkeypatch):
+    """`route_engines` had no music rule: a route on a plugin backend was never judged. The
+    plugin's record (`installed`) is the answer, for a backend no table here lists."""
+    from abstractcore.config.route_engines import route_engine_missing
+
+    decls = {**_DECLS, MM: dict(_DECLS[MM], installed=False, detail="runtime dependencies are not installed")}
+    _install(monkeypatch, _DECLARING, decls)
+    flag = route_engine_missing("minimax-music3", MM_MODEL, "output.music")
+    assert flag is not None and flag["engine"] == "minimax-music3"
+    assert "runtime dependencies are not installed, its plugin says" in flag["reason"]
+    assert route_engine_missing("stub-high", "org/high-model", "output.music") is None  # installed: True
+    assert route_engine_missing("acemusic", "acemusic/ace-step-api", "output.music") is None  # remote
+    assert route_engine_missing("not-registered", "x/y", "output.music") is None  # selects no backend: not judged here
+    decls[MM]["installed"] = None
+    from abstractcore.config import model_materializer as mm
+
+    mm.invalidate_capability_view()
+    _install(monkeypatch, _DECLARING, decls)
+    assert route_engine_missing("minimax-music3", MM_MODEL, "output.music") is None  # the plugin does not say
+
+
+# --- the server: declarations, one selection route, unknown providers refused -------------------
+
+
+@pytest.mark.basic
+def test_server_capabilities_report_declarations_and_the_selection_route_answers_like_select(routed_server, monkeypatch):
+    import abstractcore.server.credentials as credentials
+
+    client, _ae, log, _config = routed_server
+    monkeypatch.setattr(credentials, "server_holds_openai_key", lambda: False)  # this machine may hold one
+    caps = client.get("/v1/capabilities")
+    assert caps.status_code == 200, caps.text[:300]
+    declared = caps.json()["declared_models"]["music"]
+    assert declared[MM]["models"] == [MM_MODEL, "MiniMaxAI/MiniMax-Music3"] and declared[MM]["remote"] is None
+    assert declared[MM]["downloads"] == {}
+    listing = client.get("/v1/audio/music/models").json()
+    assert listing["declared_models"][MM]["models"] == [MM_MODEL, "MiniMaxAI/MiniMax-Music3"]
+    log.clear()  # discovery asked a backend; the selection route below builds none
+
+    sel = client.get("/v1/capabilities/music/selection", params={"model": MM_MODEL.upper()})
+    assert sel.status_code == 200, sel.text[:300]
+    body = sel.json()
+    assert (body["backend_id"], body["selected_model"], body["declaring_backends"]) == (MM, MM_MODEL, [MM])
+    assert MM in [row["backend_id"] for row in body["registered_backends"]]
+    assert client.get("/v1/capabilities/music/selection", params={"provider": "stub-high"}).json()["backend_id"] == HIGH
+    route = client.get("/v1/capabilities/music/selection", params={"route_backend": "minimax-music3", "route_model": MM_MODEL})
+    assert (route.json()["backend_id"], route.json()["selected_model"]) == (MM, MM_MODEL)
+    for params, status, named_by in [
+        ({"provider": "typo"}, 400, "request"),
+        ({"provider": "minimax-music3", "model": "org/high-model"}, 400, "request"),
+        ({"model": "org/nobody-declares-it"}, 400, "request"),
+        ({"route_backend": "typo"}, 409, "stored_route"),
+    ]:
+        refused = client.get("/v1/capabilities/music/selection", params=params)
+        assert refused.status_code == status, (params, refused.text[:300])
+        error = refused.json()["error"]
+        assert (error["request_refused"], error["named_by"]) == (True, named_by)
+    assert client.get("/v1/capabilities/music/selection").status_code == 400  # names nothing
+    assert log.get("built") is None  # no backend was built to answer
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize(
+    "path", ["/v1/audio/music/models", "/v1/capabilities/music/models", "/v1/audio/music/provider-details"]
+)
+def test_server_music_listings_refuse_a_provider_that_selects_no_backend(routed_server, path):
+    client, _ae, _log, _config = routed_server
+    refused = client.get(path, params={"provider": "typo"})
+    assert refused.status_code == 400, refused.text[:300]
+    assert refused.json()["error"]["request_refused"] is True and refused.json()["error"]["named_by_source"] == "provider"
+    assert client.get(path, params={"provider": "minimax-music3"}).status_code == 200
+
+
+@pytest.mark.basic
+def test_server_provider_details_keeps_only_the_named_backend(routed_server):
+    client, _ae, _log, _config = routed_server
+    details = client.get("/v1/audio/music/provider-details", params={"provider": "minimax-music3"}).json()["provider_details"]
+    assert [d["backend_id"] for d in details] == [MM]
+
+
+# --- review pass 6: requires, single flight, the selection route's guard, agreeing selectors ----
+
+_REQUIRING = {
+    **_PLANNED,
+    MM: dict(
+        _PLANNED[MM],
+        cached=[],
+        downloads={
+            MM_MODEL: {"allow_patterns": ["model.safetensors"], "size_bytes": 10,
+                       "requires": [{"repo_id": "t5-base", "allow_patterns": ["config.json"], "size_bytes": 5}]},
+        },
+    ),
+}
+
+
+@pytest.mark.basic
+def test_a_download_fetches_the_repositories_its_model_requires_in_the_same_job(monkeypatch, tmp_path):
+    decls = {k: dict(v) for k, v in _REQUIRING.items()}
+    _install(monkeypatch, _DECLARING, decls)
+    mm = _no_transfer(monkeypatch)
+    dry = mm.download("minimax-music3", MM_MODEL, dry_run=True).to_dict()
+    assert dry["status"] == "planned" and "the repository it requires, only config.json of t5-base, about 5 B" in dry["message"]
+    assert dry["companions"] == [
+        {"artifact": "t5-base", "role": "required", "status": "planned", "ok": True, "size_bytes": 5,
+         "command": ["huggingface_hub.snapshot_download", "t5-base", "--include", "config.json"]}
+    ]
+    assert dry["download_plan"]["requires"][0]["repo_id"] == "t5-base"
+
+    fetched = []
+    monkeypatch.setattr(mm, "_probe_huggingface", lambda pid, artifact: mm.ModelPresence(pid, artifact, mm.PRESENCE_ABSENT))
+
+    def fake_hf(artifact, emit, base_url, *, download_plan=None):
+        fetched.append((artifact, download_plan["repo_id"], download_plan.get("allow_patterns")))
+        if download_plan["repo_id"] == MM_MODEL:
+            decls[MM]["cached"].append(MM_MODEL)
+        return mm.DownloadOutcome("huggingface", artifact, True, "completed", message="cached", location=str(tmp_path))
+
+    monkeypatch.setattr(mm, "_download_huggingface", fake_hf)
+    out = mm.download("minimax-music3", MM_MODEL)
+    assert (out.ok, out.status) == (True, "completed"), out.message
+    assert fetched == [(MM_MODEL, MM_MODEL, ["model.safetensors"]), ("t5-base", "t5-base", ["config.json"])]
+    assert [(c["artifact"], c["role"], c["status"]) for c in out.companions] == [("t5-base", "required", "completed")]
+
+
+@pytest.mark.basic
+def test_every_spelling_of_one_declared_model_joins_one_download_job(monkeypatch, tmp_path):
+    """Review s05: three spellings of one model ran three transfers at once."""
+    import threading
+
+    from abstractcore.config import host_jobs as hj
+
+    _install(monkeypatch, _DECLARING, _PLANNED)
+    mm = _no_transfer(monkeypatch)
+    gate, running = threading.Event(), []
+
+    def slow_download(pid, ref, **kwargs):
+        running.append((pid, ref))
+        gate.wait(5)
+        return mm.DownloadOutcome(pid, ref, False, "failed", message="recorder")
+
+    monkeypatch.setattr(mm, "download", slow_download)
+    reg = hj.HostJobRegistry(persist_dir=tmp_path)
+    jobs = [
+        hj.start_download_job(pid, ref, registry=reg)
+        for pid, ref in (("minimax-music3", MM_MODEL), (MM, MM_MODEL), ("minimax-music3", MM_MODEL.lower()))
+    ]
+    try:
+        assert len({job["job_id"] for job in jobs}) == 1
+        assert mm.download_key("minimax-music3", MM_MODEL.upper()) == f"download:{MM}/{MM_MODEL}"
+        assert mm.download_key("ollama", "gemma3:1b") == "download:ollama/gemma3:1b"  # not a declared model: as given
+    finally:
+        gate.set()
+
+
+@pytest.mark.basic
+def test_the_selection_route_applies_the_discovery_credential_rule(routed_server, monkeypatch):
+    """Review s02: with a server-held key, unauthenticated, the providers route answered 401 and the
+    selection route 200 with the registered backends."""
+    client, _ae, _log, _config = routed_server
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "server-held")
+    assert client.get("/v1/audio/music/providers").status_code == 401
+    assert client.get("/v1/capabilities/music/selection", params={"model": MM_MODEL}).status_code == 401
+    monkeypatch.delenv("ELEVENLABS_API_KEY")
+    assert client.get("/v1/capabilities/music/selection", params={"model": MM_MODEL}).status_code == 200
+
+
+@pytest.mark.basic
+def test_provider_and_backend_that_resolve_to_one_backend_agree(monkeypatch):
+    """Review s02: `provider='minimax-music3'` with `backend='abstractmusic:minimax-music3'` was refused
+    for residency; one resolver decides, for generation and residency."""
+    log = _install(monkeypatch, _DECLARING, _DECLS)
+    reg = CapabilityRegistry(object())
+    reg.music.generate("x", provider="minimax-music3", backend=MM)
+    assert log["called"][-1] == (MM, "generate")
+    with pytest.raises(CapabilityUnavailableError, match="names two music backends"):
+        reg.music.generate("x", provider="minimax-music3", backend="stub-high")
+    backend, payload = reg.music._residency_target({"provider": "minimax-music3", "backend": MM, "task": "t2m"})
+    assert backend.backend_id == MM and payload == {"task": "t2m"}
+    with pytest.raises(CapabilityUnavailableError, match="names two music backends"):
+        reg.music._residency_target({"provider": "minimax-music3", "backend": "stub-high"})
+
+
+# --- deleting a plugin-declared model: through its declaration, with truthful blockers ----------
+
+_DELETABLE = {
+    **_PLANNED,
+    MM: dict(_PLANNED[MM], cached=[MM_MODEL]),
+    # Another backend's model that requires the same repository: deleting it is "shared".
+    HIGH: dict(_DECLS[HIGH], downloads={"org/high-model": {"requires": [{"repo_id": "MiniMaxAI/MiniMax-Music3"}]}}),
+}
+
+
+@pytest.fixture()
+def hf_host(tmp_path, monkeypatch):
+    """A temporary Hugging Face cache (never the real one) holding the 8-bit package and the published repo."""
+    from tests.models_engines_fakes import isolate_host, make_hf_repo
+
+    import gc
+
+    gc.collect()  # registries of earlier tests (and the backends they built) are gone
+    host = isolate_host(tmp_path, monkeypatch)
+    _install(monkeypatch, _DECLARING, _DELETABLE)
+    folders = {
+        MM_MODEL: make_hf_repo(host["hf"], MM_MODEL, {"language_model/model.safetensors": b"w" * 40}),
+        "MiniMaxAI/MiniMax-Music3": make_hf_repo(host["hf"], "MiniMaxAI/MiniMax-Music3", {"config.json": b"{}"}, revision="b" * 40),
+    }
+    return host, folders
+
+
+@pytest.mark.basic
+def test_a_declared_model_deletes_through_its_declaration_when_idle(hf_host):
+    from abstractcore.config import model_materializer as mm
+
+    _host, folders = hf_host
+    for provider in ("minimax-music3", MM):  # short name or full id
+        check = mm.delete_blockers(provider, MM_MODEL)
+        assert check["found"] is True and check["delete_blockers"] == [], check
+        assert check["row"]["artifact"] == MM_MODEL and check["row"]["declared_model"] == MM_MODEL
+    planned = mm.delete_artifact(MM, MM_MODEL, dry_run=True)
+    assert planned["status"] == "planned" and folders[MM_MODEL].exists()
+    done = mm.delete_artifact(MM, MM_MODEL)
+    assert done["status"] == "deleted", done
+    assert not folders[MM_MODEL].exists() and folders["MiniMaxAI/MiniMax-Music3"].exists()
+
+
+@pytest.mark.basic
+def test_a_declared_model_the_backend_holds_loaded_or_another_model_requires_is_blocked(hf_host):
+    from abstractcore.config import model_materializer as mm
+
+    _host, folders = hf_host
+    reg = CapabilityRegistry(object())
+    backend = reg._get_instance_for_backend_id("music", MM)  # the backend, built in this process
+    backend.list_loaded_models = lambda filters=None: [{"model": MM_MODEL, "loaded": True, "resident": True}]
+    check = mm.delete_blockers("minimax-music3", MM_MODEL)
+    assert check["found"] is True and check["delete_blockers"] == ["loaded"]
+    refused = mm.delete_artifact(MM, MM_MODEL)
+    assert refused["status"] == "refused" and folders[MM_MODEL].exists()
+    shared = mm.delete_blockers("minimax-music3", "MiniMaxAI/MiniMax-Music3")
+    assert shared["delete_blockers"] == [f"required_by:{HIGH}/org/high-model"]  # who requires it is named
+    del reg, backend
+    import gc
+
+    gc.collect()
+    assert mm.delete_blockers("minimax-music3", MM_MODEL)["delete_blockers"] == []  # no registry holds it now
+
+
+@pytest.mark.basic
+def test_a_model_a_backend_does_not_declare_or_a_remote_backend_is_a_typed_refusal(hf_host):
+    from abstractcore.config import model_materializer as mm
+
+    _host, folders = hf_host
+    for provider, model, blocker in [
+        ("minimax-music3", "org/not-declared", "no_declared_download"),
+        ("stub-high", MM_MODEL, "no_declared_download"),  # another backend's model: a backend deletes only its own
+        ("acemusic", "acemusic/ace-step-api", "remote_engine"),
+    ]:
+        check = mm.delete_blockers(provider, model)
+        assert (check["found"], check["delete_blockers"]) == (False, [blocker]), check
+        assert "no delete verb" not in (check["error"] or "")
+        out = mm.delete_artifact(provider, model)
+        assert out["status"] == "refused" and out["delete_blockers"] == [blocker]
+    assert folders[MM_MODEL].exists()
+
+
+@pytest.mark.basic
+def test_the_server_delete_route_answers_409_with_the_blockers_and_deletes_a_declared_model(hf_host, monkeypatch):
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from abstractcore.server import app as server_app
+
+    _host, folders = hf_host
+    monkeypatch.delenv("ABSTRACTCORE_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("ABSTRACTCORE_SERVER_ALLOW_UNAUTHENTICATED", "1")
+    monkeypatch.setenv("ABSTRACTCORE_SERVER_BIND_HOST", "127.0.0.1")
+    client = TestClient(server_app.app)
+    undeclared = client.post("/acore/models/delete", json={"provider": "minimax-music3", "artifact": "org/not-declared"})
+    assert undeclared.status_code == 409 and undeclared.json()["delete_blockers"] == ["no_declared_download"]
+    job = client.post("/acore/models/delete", json={"provider": "minimax-music3", "artifact": MM_MODEL}).json()
+    for _ in range(100):
+        state = client.get(f"/acore/jobs/{job['job_id']}").json()
+        if state.get("status") in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+    assert state["status"] == "completed", state  # the job follows the same declared path
+    assert not folders[MM_MODEL].exists()
+
+
+# --- review pass 7 ---------------------------------------------------------------------------
+
+
+@pytest.mark.basic
+def test_an_unfinished_download_marker_wins_over_the_backends_verdict(hf_host):
+    """Reviewer t01: the plugin said "usable" over an interrupted download; probe answered
+    installed and a download "already installed", so it could never resume."""
+    import json as _json
+
+    from abstractcore.config import model_materializer as mm
+
+    host, folders = hf_host
+    assert mm.probe("minimax-music3", MM_MODEL).status == mm.PRESENCE_INSTALLED  # the plugin: usable
+    (folders[MM_MODEL] / mm._HF_MARKER).write_text(_json.dumps({
+        "repo_id": MM_MODEL, "revision": "a" * 40,
+        "files": [{"name": "language_model/model.safetensors", "size": 40, "etag": "x"},
+                  {"name": "transformer/diffusion_pytorch_model.safetensors", "size": 5_000_000_000, "etag": "y"}],
+    }))
+    cut = mm.probe("minimax-music3", MM_MODEL)
+    assert cut.status == mm.PRESENCE_ABSENT and cut.summary == "Download interrupted.", cut
+    assert cut.downloadable is True and cut.instruction.endswith(f"abstractcore models download minimax-music3 {MM_MODEL}")
+    assert mm.download("minimax-music3", MM_MODEL, dry_run=True).status == "planned"  # resumes, not "already installed"
+
+
+@pytest.mark.basic
+def test_a_listing_states_usable_and_cached_on_the_record_and_absent_means_runnable(monkeypatch):
+    """Reviewer t04: a plugin's `usable` / `cached` were hidden under `raw_metadata`."""
+    _install(monkeypatch, _DECLARING, _DECLS)
+
+    def listing(self, task=None, provider=None, provider_id=None):
+        return [
+            {"model_id": MM_MODEL, "backend_id": MM, "metadata": {"usable": False, "cached": False}},
+            {"model_id": "MiniMaxAI/MiniMax-Music3", "backend_id": MM, "usable": True, "cached": True},
+            {"model_id": "org/high-model", "backend_id": HIGH},
+        ]
+
+    monkeypatch.setattr(_DeclaringStub, "list_models", listing)
+    records = {r["model_id"]: r for r in CapabilityRegistry(object()).list_models("music")}
+    assert (records[MM_MODEL]["usable"], records[MM_MODEL]["cached"]) == (False, False)
+    assert (records["MiniMaxAI/MiniMax-Music3"]["usable"], records["MiniMaxAI/MiniMax-Music3"]["cached"]) == (True, True)
+    assert "usable" not in records["org/high-model"] and "cached" not in records["org/high-model"]
+
+
+@pytest.mark.basic
+def test_a_failing_residency_listing_blocks_a_delete_as_an_unknown_state(hf_host):
+    """Reviewer pass 7 D: a backend whose `list_loaded_models` raises was read as "nothing loaded"."""
+    import gc
+
+    from abstractcore.config import model_materializer as mm
+
+    _host, folders = hf_host
+    reg = CapabilityRegistry(object())
+    backend = reg._get_instance_for_backend_id("music", MM)
+
+    def broken(filters=None):
+        raise RuntimeError("residency table locked")
+
+    backend.list_loaded_models = broken
+    check = mm.delete_blockers("minimax-music3", MM_MODEL)
+    assert check["delete_blockers"] == [f"loaded_state_unknown:{MM}"]
+    assert "residency table locked" in check["error"]
+    refused = mm.delete_artifact(MM, MM_MODEL)
+    assert refused["status"] == "refused" and "residency table locked" in refused["message"] and folders[MM_MODEL].exists()
+    forced = mm.delete_artifact(MM, MM_MODEL, force=True)
+    assert forced["status"] == "deleted" and not folders[MM_MODEL].exists()
+    del reg, backend
+    gc.collect()
+
+
+@pytest.mark.basic
+def test_the_generic_hugging_face_verb_carries_a_declared_repositorys_blockers(hf_host):
+    """Reviewer e02: `delete huggingface <repo>` bypassed the blockers of a repository a
+    capability backend declares (resident model; a repository another model requires)."""
+    import gc
+
+    from abstractcore.config import model_materializer as mm
+
+    _host, folders = hf_host
+    assert mm.delete_blockers("huggingface", MM_MODEL)["delete_blockers"] == []  # idle: nothing blocks
+    required = mm.delete_blockers("huggingface", "MiniMaxAI/MiniMax-Music3")
+    assert required["delete_blockers"] == [f"required_by:{HIGH}/org/high-model"]
+    reg = CapabilityRegistry(object())
+    backend = reg._get_instance_for_backend_id("music", MM)
+    backend.list_loaded_models = lambda filters=None: [{"model": MM_MODEL, "loaded": True}]
+    assert mm.delete_blockers("huggingface", MM_MODEL)["delete_blockers"] == ["loaded"]
+    refused = mm.delete_artifact("huggingface", MM_MODEL)
+    assert refused["status"] == "refused" and folders[MM_MODEL].exists()
+
+    def broken(filters=None):
+        raise RuntimeError("residency table locked")
+
+    backend.list_loaded_models = broken
+    unknown = mm.delete_blockers("huggingface", MM_MODEL)
+    assert unknown["delete_blockers"] == [f"loaded_state_unknown:{MM}"] and "residency table locked" in unknown["error"]
+    assert mm.delete_artifact("huggingface", MM_MODEL, force=True)["status"] == "deleted"  # force overrides, as for the others
+    assert not folders[MM_MODEL].exists()
+    del reg, backend
+    gc.collect()

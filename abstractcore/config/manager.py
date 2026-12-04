@@ -1963,6 +1963,9 @@ class ConfigurationManager:
         # an install seeded before the host-aware recommendation still holds
         # `output.image: mlx-gen/...` on Linux, and it must not read as fine.
         unavailable = recommended_unavailable_routes()
+        # Every key this grid adds to a row is a ROW ANNOTATION, listed in
+        # `capability_defaults.CAPABILITY_ROW_ANNOTATIONS` (a key missing there would become a
+        # route option when a host reads a row back as a route; a test checks every state).
         rows: list[Dict[str, Any]] = []
         for spec in iter_capability_default_specs():
             route = self.get_capability_default(spec.key)

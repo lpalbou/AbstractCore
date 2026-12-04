@@ -10,6 +10,91 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
+## [2.43.0] - 2026-12-04
+
+Requires `abstractmusic>=0.3.0` (the `apple` and `gpu` settings: `abstractmusic[all-apple]` /
+`[all-gpu]>=0.3.0`).
+
+### Added
+
+- **Download a model a capability plugin declares** (`abstractcore models download <backend> <model>`,
+  `model_materializer.download`, the host download jobs and the gateway route above them), for example
+  `abstractcore models download minimax-music3 AbstractFramework/minimax-music3-8bit` (the whole package) or
+  `... MiniMaxAI/MiniMax-Music3` (only the component folders the backend reads). A plugin states what an explicit
+  download fetches in its model declaration: `CapabilityRegistry.declare_models(capability, backend_id, {model_id:
+  None | {"download": {"repo_id", "allow_patterns", "revision", "size_bytes", "requires"}}}, remote=...)`, read
+  back in `declared_models(capability)[backend_id]["downloads"]`. `repo_id` defaults to the model id; it, the patterns
+  and the revision are checked at declaration (Hugging Face's own repo-id rule; a pattern cannot leave the
+  repository), and nothing is created in the cache for an invalid one. `requires` names other repositories the model
+  loads, fetched by the same job. Only the plugin that registered a backend declares for it, and another plugin
+  cannot register the same backend id again. A dry run states the repository, the files, the size, the repositories
+  it requires and the exact calls; the probe and the outcome carry `download_plan`; every spelling of one declared
+  model joins one download job. A model whose plugin states no download is refused with the plugin's own
+  instruction, and nothing is downloaded unasked. After the download the plugin's verdict (`provider_details`,
+  `metadata.cached_models`) decides: files it does not accept make the download `failed`, naming its reason.
+  **Migration:** a plain iterable of model ids keeps working; AbstractCore 2.42.0 reads such a mapping as its model
+  ids and downloads none of them. Hosts read downloads from `declared_models`.
+- **Delete a model a capability plugin declares** (`abstractcore models delete <backend> <model>`,
+  `delete_artifact` / `delete_blockers`, the delete jobs, `POST /acore/models/delete`): the delete resolves the
+  model through its declaration to the Hugging Face cache folder of the declared repository and removes only that.
+  Blocked (409 with `delete_blockers`, overridable with `force`) while a registry in this process holds the model
+  loaded (`loaded`), while a backend cannot list what it holds loaded (`loaded_state_unknown:<backend>`, with the
+  error text), while another declared model downloads the same repository (`shared_repository:<backend>/<model>`)
+  or requires it (`required_by:<backend>/<model>`). The generic `abstractcore models delete huggingface <repo>`
+  applies the same blockers to a repository a backend declares. A model the backend declares no download for is
+  refused (`no_declared_download`), as is a remote backend's model (`remote_engine`). A model loaded in another
+  process is not seen here; the host that runs it owns that check.
+- **The server reports model declarations and resolves a selection.** Every capability discovery payload carries
+  `declared_models` (with `downloads`; `GET /v1/capabilities`: per capability), and
+  `GET /v1/capabilities/{capability}/selection?provider=&model=&route_backend=&route_model=` answers what
+  `CapabilityRegistry.select` answers for those names (`backend_id`, `selected_model`, `declaring_backends`,
+  `registered_backends`) or the typed refusal (400; 409 for a route's names), building no backend, under the
+  discovery routes' credential rule.
+- **Music model residency through AbstractCore** (`llm.music.load_resident_model`, `unload_resident_model`,
+  `list_loaded_models`, `list_resident_models`): a call reaches the backend its `provider` (or `backend`) and
+  `model` select, then the host's and the configured route's, as a generation does; a name that selects nothing is
+  refused. The backend's record is returned as given (`error.code: "in_use"` while a generation runs on it); a
+  backend that loaded another model than the one named is an error. `provider` and `backend` that resolve to the
+  same backend agree, for residency and for a generation.
+
+### Changed
+
+- **A model listing says what can run now**: `CapabilityModelInfo.usable` and `.cached` (in
+  `registry.list_models(...)` records and the server's model listings) when the plugin states them; a plugin that
+  lists every model it declares (AbstractMusic 0.3.0) marks each one. **Migration:** a consumer that read a listing
+  as "what can run now" keeps the records whose `usable` is not false; a record without `usable` keeps its old
+  meaning (it can run).
+- **The engine behind a music route is judged by its plugin** (`route_engines.route_engine_missing` on
+  `output.music` / `output.sound`): for any registered local music backend, the plugin's `provider_details` record
+  (`installed: false`, its detail) gives `engine_missing`, with this machine's install setting.
+
+### Fixed
+
+- **A capability-default row read back as a route no longer sends its annotations to the backend**
+  (`clean_capability_route_default`). The rows AbstractCore returns (`list_capability_defaults()`,
+  `get_capability_default()`, `annotate_route_availability`) carry annotations (`configured`, `derived_from`,
+  `covered_by`, `route_unavailable`, `availability` ...); a host that handed those rows back as its scoped routes
+  (the gateway, after saving a default) had them turned into route options, so a saved `output.music` default made
+  every music request carry `configured=True` and a backend that refuses unknown fields answered 400. 2.42.0 is
+  affected. The annotations are one statement (`CAPABILITY_ROW_ANNOTATIONS`, beside `CAPABILITY_ROUTE_FIELDS`)
+  shared by the row builders and the cleaner; a top-level plugin field in stored data (`{"provider": "piper",
+  "voice": "amy"}`) still becomes an option.
+- **An interrupted download is never reported installed**: AbstractCore's own evidence of an unfinished download
+  (its download marker, or `.incomplete` blobs) wins over a backend's verdict in the weights probe, so
+  `models status` says "Download interrupted." and `models download` resumes it instead of answering
+  `already_installed`.
+- **`GET /v1/capabilities` and `registry.status()` follow the configured route**: `selected_backend` is what a call
+  that names nothing gets, the `output.music` / `output.scene3d` route included, and a route naming no registered
+  backend is reported in `selection_error`, as by the other discovery routes. Discovery asks the backend the route
+  selects first.
+- **A music listing's unknown `provider` is refused** (`GET /v1/audio/music/models`,
+  `/v1/capabilities/music/models`, and `/v1/audio/music/provider-details`, which now takes `provider` and keeps that
+  backend's record): 400 with `request_refused`, where it answered an empty list.
+- **A download asked for a remote music backend answers `not_applicable`**, as its probe does.
+- **The recommendations no longer advise the retired hosted ACE Music service**: a host that cannot run the
+  recommended music model is pointed at `elevenlabs-music`, or `acemusic` with a self-hosted ACE-Step API server
+  (`docs/recommended-models.md` regenerated).
+
 ## [2.42.0] - 2026-12-03
 
 ### Added

@@ -1516,7 +1516,7 @@ def start_download_job(
 
     return reg.start(
         kind="download",
-        key=f"download:{pid}/{ref}",
+        key=mm.download_key(pid, ref),
         runner=runner,
         provider=pid,
         artifact=ref,
