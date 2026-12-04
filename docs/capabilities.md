@@ -83,7 +83,9 @@ discovery routes) asks the selected backend, then the highest-priority backend o
 other plugin that registered backends for the capability. When the host's preference,
 or the configured route, selects nothing, discovery still lists what is registered and
 reports the problem
-(`registry.selection_problem(...)`, `selection_error` in the server payloads; a
+(`registry.selection_problem(...)`, `selection_error` in the server payloads and in
+`status()` / `GET /v1/capabilities`, whose `selected_backend` is the backend a call that
+names nothing gets, configured route included; a
 preference for a capability nothing registers is listed as `unused_preferences` in
 `status()`); only generation refuses. Music behaviour is never read from the environment
 (`ABSTRACTMUSIC_*` and `ABSTRACTCORE_MUSIC_BACKEND` are ignored and listed as
@@ -106,6 +108,49 @@ reused with its backends; a changed configuration rebuilds it.
   Declaring again replaces; declaring for a backend that is not registered raises
   `ValueError`. Routing by model reads only declarations: it builds no backend but the
   selected one and opens no connection.
+- *Downloads, in the same declaration.* `models` may be a mapping that also states what an
+  EXPLICIT download of a model of a local backend fetches:
+  `registry.declare_models("music", backend_id, {model_id: None | {"download": {"repo_id":
+  ..., "allow_patterns": [...] | None, "revision": ..., "size_bytes": ..., "requires":
+  [{"repo_id", "allow_patterns", "revision", "size_bytes"}]}}}, remote=...)`. `repo_id`
+  defaults to the model id and is checked with Hugging Face's own repo-id rule;
+  `allow_patterns` None is the whole repository (a pattern may not leave it: no `..`, no
+  leading `/`); `revision` None is the default branch; `size_bytes` is approximate, shown
+  before the download starts; `requires` names other repositories the model loads, fetched
+  by the same download. Every field is checked and an unknown one refused (`ValueError`,
+  nothing stored). AbstractCore 2.42.0 reads such a mapping as its model ids and downloads
+  none of them. Downloads are read only by an explicit download (`abstractcore models
+  download <backend> <model>`, `model_materializer.download`, the host download jobs above
+  it); nothing is fetched at registration, selection or probe, and a model with no download
+  is never downloaded by AbstractCore. `registry.declared_models(capability)` returns them
+  per backend (`downloads`). After a download, the plugin's own discovery record
+  (`metadata.cached_models`) still decides whether the model is usable: files it does not
+  accept make the download `failed`, not `completed`. One download job runs per backend and
+  declared model, whatever spelling asked for it.
+- *Listings.* A model record a plugin returns from `list_models` may state `usable` (the
+  model can run on this machine now) and `cached` (its weights are here; None for a remote
+  service); AbstractCore keeps both on its normalized record (`CapabilityModelInfo.usable`,
+  `.cached`, in `to_dict()` when stated). A plugin that lists every model it declares states
+  them, so a consumer keeps `usable` records for "what can run now". Absent means what it
+  always meant: the listed model can run. A plugin's listing answers "the files are present";
+  whether a download is unfinished is AbstractCore's own marker, which governs the weights
+  probe and the download job.
+- *Deletes follow the declaration.* `abstractcore models delete <backend> <model>` (and
+  `model_materializer.delete_artifact` / `delete_blockers`, the host delete jobs, `POST
+  /acore/models/delete`) resolves a registered backend's declared model to the Hugging Face
+  cache folder of its declared repository and removes only that. Blocked (409, `delete_blockers`)
+  while a registry in this process holds the model loaded (`loaded`, the backend's own residency
+  records; `loaded_state_unknown:<backend>` with the error when a backend cannot list them; a
+  model loaded in ANOTHER process is not seen here, the host that runs it owns that check) or
+  while another declared model or backend states the same repository
+  (`shared_repository:<backend>/<model>`; `required_by:<backend>/<model>` when another model
+  `requires` it), unless forced. The generic verb (`abstractcore models delete huggingface
+  <repo>`) applies the same blockers to a repository a backend declares. A model the backend declares no
+  download for is refused (`no_declared_download`), as is a remote backend's model
+  (`remote_engine`).
+- *Ownership.* Only the plugin that registered a backend declares for it, and another plugin
+  cannot register the same backend id again (`ValueError`, recorded in `status()`
+  `plugin_errors`).
 - *Refusals.* An exception that refuses the request as asked (the caller must change it;
   a host answers 4xx and never retries it) carries `request_refused = True`, and may carry
   `named_by` (`"request"`, `"host"` or `"stored_route"`: who named the refused value) and
@@ -387,6 +432,7 @@ The server exposes the same deep catalogs through:
 - `GET /v1/capabilities`
 - `GET /v1/capabilities/{capability}/providers`
 - `GET /v1/capabilities/{capability}/models`
+- `GET /v1/capabilities/{capability}/selection` (`provider`, `model`, `route_backend`, `route_model`)
 - `POST /v1/audio/music`
 - `POST /{provider}/v1/audio/music`
 - `GET /v1/audio/music/providers`
@@ -406,6 +452,26 @@ remote ACE Music API path (`provider="acemusic"` or `/acemusic/v1/audio/music`).
 Set `ACEMUSIC_API_KEY` in the server or Python environment. The server music
 route accepts `wav`, `mp3`, and `flac`; individual backends may support fewer
 formats.
+
+Every capability discovery payload carries what the registered backends declared:
+`declared_models` (`{backend_id: {"models", "remote", "downloads"}}`); `GET /v1/capabilities`
+carries it per capability.
+`GET /v1/capabilities/{capability}/selection` answers what names select, as
+`CapabilityRegistry.select` decides it (`provider` / `model`: a request's; `route_backend` /
+`route_model`: a stored route's; the server's own preferences are not consulted):
+`{"backend_id", "selected_model", "declaring_backends", "registered_backends", ...}`, or the
+typed refusal (400; 409 for the route's names). It builds no backend and probes nothing, and
+applies the discovery routes' credential rule (401 unauthenticated while the server holds a key). A
+music listing's `provider` (`/v1/audio/music/models`, `/v1/capabilities/music/models`,
+`/v1/audio/music/provider-details`, which keeps that backend's record) that selects no
+registered backend is the typed refusal (400), never an empty list.
+
+Music residency goes through the same selection: `llm.music.load_resident_model({"provider",
+"model", ...})`, `unload_resident_model(...)` and `list_loaded_models(filters)` /
+`list_resident_models(filters)` reach the backend the request names (by backend or model, then
+the host and the configured route), and return its record as given: a load names the model to
+load, and an unload or a model switch during a generation answers `error.code: "in_use"`. A
+listing with no names covers the backends built so far (listing builds none).
 
 `/v1/audio/music/providers` lists only providers that are runnable right now
 (installed, weights cached, API answering). `/v1/audio/music/provider-details`

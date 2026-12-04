@@ -39,3 +39,10 @@ downloaded unasked; no backend or model name is hard-coded in AbstractCore. Abst
 
 - Materializer refusal for `minimax-music3` and the generic "no whole-repository row" rule: this worktree,
   branch `music-stack/backend-selection` (2026-12-02/03).
+- Implemented (2026-12-03, branch `fix/music-exposure`; reworked after review pass 6): downloads are part of
+  `CapabilityRegistry.declare_models` (`{model_id: None | {"download": {...}}}`, read back in `declared_models`),
+  repo ids checked with huggingface_hub's validator, `requires` for other repositories, ownership by the registering
+  plugin, one job per backend and declared model; the materializer's plan path (`_download`, `_download_plan_parts`,
+  `_download_huggingface(download_plan=)`), the plugin's verdict after the download (`_music_plan_outcome`);
+  AbstractMusic `abstractcore_plugin.declared_model_downloads()`. Tests: `tests/test_capabilities_registry_backend_selection.py`,
+  `tests/test_music_backend_selection_abstractmusic.py`. Move to completed when released.

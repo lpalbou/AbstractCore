@@ -42,6 +42,9 @@ class _Registry:
     def list_backend_infos(self) -> List[Any]:
         return []
 
+    def resolve_backend_id(self, capability: str, selector: Any, **kwargs: Any) -> str:
+        return f"abstractmusic:{selector}"  # a music listing resolves its `provider` first
+
 
 @pytest.fixture()
 def built(monkeypatch) -> List[Dict[str, Any]]:

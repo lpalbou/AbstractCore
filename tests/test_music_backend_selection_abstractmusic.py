@@ -418,3 +418,257 @@ def test_routing_by_model_builds_only_the_selected_backend_even_with_remote_cred
     reg.music.generate("a calm song", model=MINIMAX_8BIT, duration_s=10)
     assert built == [MINIMAX]
     _ran_on(ran, MINIMAX)
+
+
+# --- explicit downloads: what the plugin states it fetches (`declare_models` downloads) ---------
+
+_plans = pytest.mark.skipif(
+    not hasattr(plugin, "declared_model_downloads"), reason="this AbstractMusic states no downloads (0.2.2): the refusal stays"
+)
+
+
+@_plans
+def test_the_plugin_states_what_a_download_of_each_local_model_fetches(ran):
+    from abstractmusic.runtimes.minimax_music3.contract import SNAPSHOT_ALLOW_PATTERNS
+
+    declared = CapabilityRegistry(_Owner()).declared_models("music")
+    plans = {bid: entry["downloads"] for bid, entry in declared.items() if entry["downloads"]}
+    assert set(plans) == {MINIMAX, ACESTEP, "abstractmusic:stable-audio-3", "abstractmusic:stable-audio"}  # local ones only
+    sao = plans["abstractmusic:stable-audio"]["stabilityai/stable-audio-open-small"]
+    assert [r["repo_id"] for r in sao["requires"]] == ["t5-base"]  # its text encoder, fetched by the same download
+    minimax = plans[MINIMAX]
+    assert minimax["MiniMaxAI/MiniMax-Music3"]["allow_patterns"] == list(SNAPSHOT_ALLOW_PATTERNS)
+    for package in (MINIMAX_8BIT, "AbstractFramework/minimax-music3-4bit"):
+        assert minimax[package]["allow_patterns"] is None and minimax[package]["repo_id"] == package
+    assert minimax[MINIMAX_8BIT]["size_bytes"] == 12_600_000_000
+    assert plans[ACESTEP][ACESTEP_MODEL]["allow_patterns"] is None
+
+
+@_plans
+def test_a_dry_run_of_the_published_minimax_weights_fetches_only_the_component_folders(ran, monkeypatch):
+    from abstractcore.config import model_materializer as mm
+
+    monkeypatch.setattr(mm, "_CAPABILITY_VIEW", None)
+    for name in ("_hf_transfer_inprocess", "_hf_transfer_subprocess", "_hf_file_plan"):
+        monkeypatch.setattr(mm, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("a transfer started")))
+    monkeypatch.setattr(mm, "_probe_huggingface", lambda pid, artifact: mm.ModelPresence(pid, artifact, mm.PRESENCE_ABSENT))
+    monkeypatch.setattr(mm, "_music_declaration", lambda pid, fresh=False: {"models": [], "remote": False, "cached_models": []})
+    out = mm.download("minimax-music3", "MiniMaxAI/MiniMax-Music3", dry_run=True)
+    assert out.status == "planned", out.message
+    assert "--include" in out.command and "language_model/*" in out.command and "28.6 GB" in out.message
+    package = mm.download("minimax-music3", "AbstractFramework/minimax-music3-4bit", dry_run=True)
+    assert package.command == ["huggingface_hub.snapshot_download", "AbstractFramework/minimax-music3-4bit"]
+
+
+@_plans
+@pytest.mark.parametrize("complete", [True, False])
+def test_after_an_explicit_download_the_plugin_says_whether_the_model_is_usable(ran, monkeypatch, tmp_path, complete):
+    """The real path with only the Hugging Face listing and transfer replaced (they write a
+    small snapshot into a scratch cache): AbstractMusic's own check of the files decides."""
+    from pathlib import Path
+
+    from abstractcore.config import manager
+    from abstractcore.config import model_materializer as mm
+
+    package = "AbstractFramework/minimax-music3-4bit"
+    sha = "b" * 40
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))  # where both AbstractMusic and this test look
+    monkeypatch.setattr(mm, "_CAPABILITY_VIEW", None)
+    monkeypatch.setattr(manager, "operator_forces_hf_offline", lambda: None)
+    monkeypatch.setattr(mm, "_hf_download_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(mm, "_disk_shortfall", lambda provider, needed: None)
+    monkeypatch.setattr(mm, "_hf_file_plan", lambda repo_id, patterns, token, revision=None: ([], sha, ""))
+    seen = {}
+
+    def transfer(snapshot_download, kwargs, watcher):
+        seen.update(kwargs)
+        snap = Path(kwargs["cache_dir"]) / "models--AbstractFramework--minimax-music3-4bit" / "snapshots" / sha
+        for component, weights in (
+            ("language_model", "model.safetensors"),
+            ("rvq_depth_decoder", "diffusion_pytorch_model.safetensors"),
+            ("condition_encoder", "diffusion_pytorch_model.safetensors"),
+            ("transformer", "diffusion_pytorch_model.safetensors"),
+            ("vocoder", "diffusion_pytorch_model.safetensors"),
+        ):
+            (snap / component).mkdir(parents=True, exist_ok=True)
+            (snap / component / "config.json").write_text("{}")
+            if complete or component != "vocoder":
+                (snap / component / weights).write_bytes(b"x")
+        (snap / "tokenizer").mkdir(parents=True, exist_ok=True)
+        (snap / "tokenizer" / "tokenizer.json").write_text("{}")
+        return True, str(snap), ""
+
+    monkeypatch.setattr(mm, "_hf_transfer_inprocess", transfer)
+    assert mm.probe("minimax-music3", package).status == mm.PRESENCE_ABSENT
+    out = mm.download("minimax-music3", package)
+    assert seen["repo_id"] == package and "allow_patterns" not in seen  # a package: its whole repository
+    if complete:
+        assert (out.ok, out.status) == (True, "completed"), out.message
+        assert mm.probe("minimax-music3", package).status == mm.PRESENCE_INSTALLED
+    else:
+        assert (out.ok, out.status) == (False, "failed")
+        assert "does not find usable weights" in out.message
+
+
+@pytest.mark.skipif(
+    not hasattr(importlib.import_module("abstractmusic.errors"), "ModelWeightsMissingError"),
+    reason="this AbstractMusic reports missing weights as a failed generation (0.2.2)",
+)
+def test_a_generation_without_the_weights_is_a_refusal_the_server_answers_409(monkeypatch, tmp_path):
+    """No recorder here: MiniMax-Music3 runs until it looks for its weights in an empty cache.
+    The plugin's refusal (`request_refused`, `named_by = "host"`) is answered 409, not retried as a 500."""
+    import socket
+
+    from fastapi.testclient import TestClient
+
+    import abstractcore.config.manager as config_manager_module
+    import abstractcore.server.audio_endpoints as ae
+    from abstractcore.server.app import app
+
+    def _no_network(*args, **kwargs):
+        raise AssertionError(f"network attempt: {args[:1]!r}")
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints())
+    monkeypatch.setattr(urllib.request, "urlopen", _no_network)
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    for name in ("ELEVENLABS_API_KEY", "ACEMUSIC_API_KEY", "ABSTRACTCORE_AUTH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        config_manager_module,
+        "get_config_manager",
+        lambda: SimpleNamespace(config=SimpleNamespace(audio=SimpleNamespace(stt_backend_id=None))),
+    )
+    monkeypatch.setattr(ae, "_CORE", None)
+    monkeypatch.setattr(ae, "_capability_config", lambda: {})
+    # The case is missing WEIGHTS with the engine installed: whether torch or mlx is installed
+    # varies by machine (CI installs neither), so only the backend's engine check is replaced.
+    from abstractmusic.backends.minimax_music3 import MiniMaxMusic3Backend
+
+    monkeypatch.setattr(MiniMaxMusic3Backend, "_check_runtime_installed", lambda self: None)
+    resp = TestClient(app).post(
+        "/v1/audio/music",
+        json={"prompt": "a calm song", "duration_s": 10, "provider": "minimax-music3", "model": MINIMAX_8BIT, "planning": False},
+    )
+    assert resp.status_code == 409, resp.text[:400]
+    error = resp.json()["error"]
+    assert (error["request_refused"], error["named_by"]) == (True, "host")
+    assert "not complete on this machine" in error["message"] and "abstractcore models download minimax-music3" in error["message"]
+
+
+# --- residency: load / list / unload through the music facade, routed like a generation ---------
+
+
+@pytest.fixture()
+def residency(ran, monkeypatch):
+    """Preload/unload of the real backend classes replaced by recorders (no weights load)."""
+    import importlib
+
+    log: List[Any] = []
+    held: set = set()  # the backends a recorder "loaded": what their loaded_state() reports
+    for module_name, class_name in (("abstractmusic.backends.minimax_music3", "MiniMaxMusic3Backend"), ("abstractmusic.backends.acestep", "AceStepBackend")):
+        cls = getattr(importlib.import_module(module_name), class_name)
+
+        def _model(self):
+            return getattr(getattr(self, "config", None), "model_id", None) or getattr(getattr(self, "_config", None), "model_id", None)
+
+        def _preload(self, _n=class_name, _m=_model):
+            log.append(("preload", _n, _m(self)))
+            held.add(id(self))
+
+        def _unload(self, _n=class_name, _m=_model):
+            log.append(("unload", _n, _m(self)))
+            held.discard(id(self))
+
+        monkeypatch.setattr(cls, "preload", _preload, raising=False)
+        monkeypatch.setattr(cls, "unload", _unload, raising=False)
+        monkeypatch.setattr(cls, "loaded_state", lambda self, _m=_model: {"model": _m(self)} if id(self) in held else None, raising=False)
+    return CapabilityRegistry(_Owner()), log
+
+
+_loads_the_named_model = pytest.mark.skipif(
+    not hasattr(plugin._AbstractMusicCapabilityBase, "_preload_own"),
+    reason="this AbstractMusic (0.2.2) loads its own model whatever a residency request names",
+)
+
+
+@_loads_the_named_model
+def test_music_residency_loads_lists_and_unloads_the_backend_and_model_a_request_names(residency):
+    reg, log = residency
+    package = "AbstractFramework/minimax-music3-4bit"
+    loaded = reg.music.load_resident_model({"provider": "minimax-music3", "model": package.lower()})
+    assert (loaded["model"], loaded["resident"], loaded["error"]) == (package, True, None)  # the model named, not the default
+    # The named package is loaded; the previous backend is released once nothing can refuse the
+    # load (these recorders take no before-load callback, so after their preload).
+    assert log[-2] == ("preload", "MiniMaxMusic3Backend", package)
+    assert log[-1][:2] == ("unload", "MiniMaxMusic3Backend") and log[-1][2] != package  # the default model's backend
+    assert not any(entry[0] == "preload" and entry[2] != package for entry in log)
+    by_model = reg.music.load_resident_model({"model": ACESTEP_MODEL})  # a model alone selects its backend
+    assert by_model["provider"] == "acestep" and by_model["model"] == ACESTEP_MODEL
+    listed = reg.music.list_loaded_models()
+    assert {(r["provider"], r["model"]) for r in listed} == {("minimax-music3", package), ("acestep", ACESTEP_MODEL)}
+    assert [r["model"] for r in reg.music.list_resident_models({"provider": "abstractmusic:minimax-music3"})] == [package]
+    unloaded = reg.music.unload_resident_model({"provider": "abstractmusic:minimax-music3"})
+    assert (unloaded["state"], unloaded["model"]) == ("unloaded", package)
+    assert [r["provider"] for r in reg.music.list_loaded_models()] == ["acestep"]
+    with pytest.raises(CapabilityUnavailableError) as e:
+        reg.music.load_resident_model({"provider": "minimax"})
+    assert e.value.request_refused is True and e.value.named_by == "request"
+    with pytest.raises(CapabilityUnavailableError):
+        reg.music.load_resident_model({"provider": "acestep", "model": MINIMAX_8BIT})  # not a model acestep runs
+    assert ("preload", "AceStepBackend", MINIMAX_8BIT) not in log
+
+
+@_loads_the_named_model
+def test_music_residency_answers_in_use_while_a_generation_holds_the_backend(residency):
+    import threading
+
+    reg, _log = residency
+    reg.music.load_resident_model({"provider": "minimax-music3"})
+    capability = reg._get_instance_for_backend_id("music", MINIMAX)
+    held, release = threading.Event(), threading.Event()
+
+    def generation():
+        with capability._model_use_lock:
+            held.set()
+            release.wait(5)
+
+    worker = threading.Thread(target=generation)
+    worker.start()
+    held.wait(5)
+    try:
+        out = reg.music.unload_resident_model({"provider": "minimax-music3"})
+        assert out["error"]["code"] == "in_use" and out["loaded"] is True  # the plugin's answer, unchanged
+        switch = reg.music.load_resident_model({"provider": "minimax-music3", "model": "AbstractFramework/minimax-music3-4bit"})
+        assert switch["error"]["code"] == "in_use"
+    finally:
+        release.set()
+        worker.join(5)
+    assert reg.music.unload_resident_model({"provider": "minimax-music3"})["state"] == "unloaded"
+
+
+def test_a_backend_that_loads_another_model_than_the_one_named_is_not_reported_as_loaded(residency, monkeypatch):
+    """An older plugin loaded its own model whatever the request named: core says so."""
+    reg, _log = residency
+    capability = reg._get_instance_for_backend_id("music", MINIMAX)
+    monkeypatch.setattr(type(capability), "load_resident_model", lambda self, request: {"model": MINIMAX_8BIT, "resident": True})
+    with pytest.raises(CapabilityUnavailableError, match="loaded 'AbstractFramework/minimax-music3-8bit'"):
+        reg.music.load_resident_model({"provider": "minimax-music3", "model": "AbstractFramework/minimax-music3-4bit"})
+    assert reg.music.load_resident_model({"provider": "minimax-music3", "model": MINIMAX_8BIT})["model"] == MINIMAX_8BIT
+
+
+def test_server_selection_route_and_listings_with_the_real_plugin(server, monkeypatch):
+    from abstractcore.config import model_materializer as mm
+
+    monkeypatch.setattr(mm, "_CAPABILITY_VIEW", None)
+    client, log = server
+    sel = client.get("/v1/capabilities/music/selection", params={"model": MINIMAX_8BIT})
+    assert sel.status_code == 200, sel.text[:300]
+    assert (sel.json()["backend_id"], sel.json()["selected_model"], sel.json()["declaring_backends"]) == (MINIMAX, MINIMAX_8BIT, [MINIMAX])
+    refused = client.get("/v1/capabilities/music/selection", params={"provider": "acestep", "model": MINIMAX_8BIT})
+    assert refused.status_code == 400 and refused.json()["error"]["named_by_source"] == "model"
+    assert client.get("/v1/audio/music/models", params={"provider": "minimax"}).status_code == 400  # not a registered name
+    details = client.get("/v1/audio/music/provider-details", params={"provider": "minimax-music3"}).json()
+    assert [d["backend_id"] for d in details["provider_details"]] == [MINIMAX]
+    assert MINIMAX_8BIT in details["declared_models"][MINIMAX]["models"]
+    assert log["calls"] == [] and log["network"] == []

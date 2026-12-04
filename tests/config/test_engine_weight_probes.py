@@ -123,7 +123,16 @@ def test_an_engine_model_id_is_probed_in_the_repo_the_engine_loads(offline, prov
     assert absent.instruction and absent.instruction.endswith(f" {model}"), "the fix names the route's own model id"
     assert absent.downloadable is True
 
-    _hf_repo(offline["cache"], repo, files=("model.bin" if provider in ("faster-whisper", "whisper") else "model.safetensors",))
+    # The files the model's declared download states (abstractmusic after 0.2.2 calls a model
+    # usable only when they are all here; 0.2.2 needs one weights file).
+    declared = {
+        "stable-audio-3": ("model_config.json", "model.safetensors", "t5gemma-b-b-ul2/model.safetensors"),
+        "stable-audio": ("model_config.json", "model.safetensors"),
+    }
+    _hf_repo(offline["cache"], repo, files=declared.get(provider) or ("model.bin" if provider in ("faster-whisper", "whisper") else "model.safetensors",))
+    if provider == "stable-audio":
+        # Stable Audio Open loads the separate t5-base text encoder too (`requires`).
+        _hf_repo(offline["cache"], "t5-base", files=("config.json", "model.safetensors", "spiece.model", "tokenizer.json"))
     present = mm.probe(provider, model)
     assert present.status == mm.PRESENCE_INSTALLED, present
     assert present.location and ("models--" + repo.replace("/", "--")) in present.location, "evidence path"
@@ -229,10 +238,11 @@ def test_remote_music_services_are_remote(offline, provider):
     assert presence.summary_text() == "Served remotely."
 
 
-def test_minimax_music3_weights_are_judged_by_abstractmusic_and_never_downloaded_by_core(offline, monkeypatch):
+def test_minimax_music3_weights_are_judged_by_abstractmusic_and_downloaded_only_as_it_states(offline, monkeypatch):
     """MiniMax-Music3 downloads only part of its repository by design: a snapshot with
     some weights is not a usable one, and only the plugin can tell. AbstractCore asks
-    it (`cached_models`) and never starts the download (28.6 GB) itself."""
+    it (`cached_models`), and downloads (28.6 GB) only on request and only the files the
+    plugin states (`declare_models` downloads); a plugin that states none keeps the refusal."""
 
     plugin = pytest.importorskip("abstractmusic.integrations.abstractcore_plugin")
     # The verdict under test is about the weights: the same on a machine without the model runtime.
@@ -244,11 +254,18 @@ def test_minimax_music3_weights_are_judged_by_abstractmusic_and_never_downloaded
     assert presence.status == mm.PRESENCE_ABSENT, presence
     assert presence.evidence == "music plugin discovery (cached_models)"
     assert "incomplete download" in presence.detail  # the plugin's own reason
-    assert presence.downloadable is False and "abstractmusic" in (presence.instruction or "")
-
     outcome = mm.download("minimax-music3", repo, dry_run=True)
-    assert outcome.ok is False and outcome.status == "failed" and outcome.command == []
-    assert "does not download" in outcome.message
+    if not hasattr(plugin, "declared_model_downloads"):  # AbstractMusic 0.2.2 states no download: refused
+        assert presence.downloadable is False and "abstractmusic" in (presence.instruction or "")
+        assert outcome.ok is False and outcome.status == "failed" and outcome.command == []
+        assert "does not download" in outcome.message
+        return
+    from abstractmusic.runtimes.minimax_music3.contract import SNAPSHOT_ALLOW_PATTERNS
+
+    assert presence.downloadable is True and presence.instruction == f"abstractcore models download minimax-music3 {repo}"
+    assert presence.download_plan["allow_patterns"] == list(SNAPSHOT_ALLOW_PATTERNS)
+    assert (outcome.ok, outcome.status) == (True, "planned")  # a dry run: nothing fetched
+    assert outcome.command[:2] == ["huggingface_hub.snapshot_download", repo] and "--include" in outcome.command
 
 
 def test_a_local_checkpoint_path_is_answered_from_disk(offline, tmp_path):

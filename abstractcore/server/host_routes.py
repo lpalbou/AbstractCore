@@ -299,7 +299,8 @@ async def acore_models_delete(body: ModelDeleteBody, request: Request) -> Dict[s
         return _refusal(
             409,
             "refused",
-            "refusing to delete: " + ", ".join(blockers) + ("" if hard else " (send force=true to override)"),
+            "refusing to delete: " + ", ".join(blockers) + ("" if hard else " (send force=true to override)")
+            + (f" ({check['error']})" if check.get("error") else ""),
             delete_blockers=blockers,
         )
     try:

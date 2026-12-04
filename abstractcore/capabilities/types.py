@@ -99,6 +99,11 @@ class CapabilityModelInfo:
     license: Optional[str] = None
     commercial_allowed: Optional[bool] = None
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
+    # The listing contract: `usable` = the model can run on this machine now; `cached` = its
+    # weights are here (None for a remote service). Present when the plugin states them;
+    # absent means what it always meant: a listed model can run.
+    usable: Optional[bool] = None
+    cached: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -118,6 +123,8 @@ class CapabilityModelInfo:
             "recommended",
             "license",
             "commercial_allowed",
+            "usable",
+            "cached",
         ):
             value = getattr(self, key)
             if value is not None:

@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import importlib
 import inspect
+import re
 import threading
+import weakref
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple, TypeVar
 
 from .backend_selectors import (
@@ -37,6 +39,29 @@ from .types import (
 _PLUGIN_ENTRYPOINT_GROUP = "abstractcore.capabilities_plugins"
 
 T = TypeVar("T")
+
+# Every registry alive in this process: what a backend holds loaded is asked of the backend
+# instances they built (`loaded_models_in_process`), never tracked a second way.
+_LIVE_REGISTRIES: "weakref.WeakSet[CapabilityRegistry]" = weakref.WeakSet()
+
+
+def loaded_models_in_process(capability: str, backend_id: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """`(records, errors)`: the residency records (`list_loaded_models`) of backend `backend_id`
+    in every registry alive in this process that built it (a registry that never built it holds
+    nothing), and the errors of the listings that failed: a failed listing is an UNKNOWN state,
+    never "nothing loaded"."""
+    out: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for registry in list(_LIVE_REGISTRIES):
+        backend = registry._instances.get((str(capability), str(backend_id)))
+        lister = getattr(backend, "list_loaded_models", None) if backend is not None else None
+        if not callable(lister):
+            continue
+        try:
+            out.extend(dict(r) for r in lister({}) or [] if isinstance(r, dict))
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+    return out, errors
 
 
 @dataclass(frozen=True)
@@ -90,6 +115,77 @@ def _preferences(value: Any, argument: str) -> Dict[str, Any]:
             named_by_source=argument,
         )
     return {k: v for k, v in value.items() if v is not None and v != ""}
+
+
+def _blank_to_none(value: Any) -> Any:
+    """None for a value that names nothing (None or a blank string); anything else as given
+    (a non-string is refused by `select`, by name)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return value.strip() if isinstance(value, str) else value
+
+
+_DOWNLOAD_FIELDS = ("repo_id", "allow_patterns", "revision", "size_bytes", "requires")
+_REQUIRED_REPO_FIELDS = ("repo_id", "allow_patterns", "revision", "size_bytes")
+_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$")
+
+
+def _download_part(where: str, part: Any, fields: Tuple[str, ...], default_repo: Optional[str]) -> Dict[str, Any]:
+    """One validated repository of a download: every field checked, an unknown one refused."""
+    if not isinstance(part, Mapping):
+        raise ValueError(f"{where}: a download is a mapping with {', '.join(fields)}; got {part!r}.")
+    unknown = sorted(str(k) for k in part if k not in fields)
+    if unknown:
+        raise ValueError(f"{where}: unknown field(s) {', '.join(unknown)} (fields: {', '.join(fields)}).")
+    repo = part.get("repo_id", default_repo)
+    try:
+        from huggingface_hub.utils import validate_repo_id
+
+        if not isinstance(repo, str):
+            raise ValueError(f"not a string: {repo!r}")
+        validate_repo_id(repo)  # Hugging Face's own rule: no "..", no "?", no whitespace, at most one "/"
+    except Exception as e:
+        raise ValueError(f"{where}: repo_id {repo!r} is not a Hugging Face repository id ({e}).") from None
+    patterns = part.get("allow_patterns")
+    if patterns is not None:
+        if isinstance(patterns, (str, bytes)) or not hasattr(patterns, "__iter__"):
+            raise ValueError(f"{where}: allow_patterns must be a list of file patterns or None, got {patterns!r}.")
+        patterns = list(patterns)
+        if not patterns or not all(isinstance(p, str) and p.strip() for p in patterns):
+            raise ValueError(f"{where}: allow_patterns must be non-blank strings (None: the whole repository), got {patterns!r}.")
+        patterns = [p.strip() for p in patterns]
+        bad = [p for p in patterns if p.startswith("/") or "\\" in p or ".." in p.split("/") or any(ord(c) < 32 for c in p)]
+        if bad:
+            raise ValueError(f"{where}: allow_patterns are file patterns inside the repository; refused: {bad!r}.")
+    revision = part.get("revision")
+    if revision is not None and not (isinstance(revision, str) and _REVISION_RE.match(revision) and ".." not in revision):
+        raise ValueError(f"{where}: revision must be a branch, tag or commit name (letters, digits, . _ - /) or None, got {revision!r}.")
+    size = part.get("size_bytes")
+    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
+        raise ValueError(f"{where}: size_bytes must be a positive integer or None, got {size!r}.")
+    return {"repo_id": repo, "allow_patterns": patterns, "revision": revision, "size_bytes": size}
+
+
+def _download_plan(where: str, model: str, download: Any) -> Dict[str, Any]:
+    """A model's validated download (`declare_models`): its repository (`repo_id` defaults to
+    the model id) and the other repositories it requires (`requires`), each validated."""
+    plan = _download_part(where, download, _DOWNLOAD_FIELDS, model)
+    requires = download.get("requires") if isinstance(download, Mapping) else None
+    if requires is not None and (isinstance(requires, (str, bytes, Mapping)) or not hasattr(requires, "__iter__")):
+        raise ValueError(f"{where}: requires must be a list of repositories, got {requires!r}.")
+    plan["requires"] = [
+        _download_part(f"{where}.requires[{i}]", item, _REQUIRED_REPO_FIELDS, None) for i, item in enumerate(requires or [])
+    ]
+    return plan
+
+
+def _copy_plan(plan: Mapping[str, Any]) -> Dict[str, Any]:
+    out = dict(plan)
+    if out.get("allow_patterns") is not None:
+        out["allow_patterns"] = list(out["allow_patterns"])
+    if "requires" in out:
+        out["requires"] = [_copy_plan(r) for r in out.get("requires") or []]
+    return out
 
 
 class CapabilityRegistry:
@@ -182,6 +278,7 @@ class CapabilityRegistry:
         self.scene3d = _Scene3dFacade(self)
         self.camera = _CameraFacade(self)
         self._host_context: Optional[CapabilityHostContext] = None
+        _LIVE_REGISTRIES.add(self)
 
     @property
     def host_context(self) -> CapabilityHostContext:
@@ -321,6 +418,11 @@ class CapabilityRegistry:
             install_hint=str(install_hint).strip() if isinstance(install_hint, str) and install_hint.strip() else None,
             config_hint=str(config_hint).strip() if isinstance(config_hint, str) and config_hint.strip() else None,
         )
+        if bid in (self._registrations.get(cap) or {}) and self._registered_by.get((cap, bid)) != self._registering_plugin:
+            raise ValueError(
+                f"register_backend: {cap!r} backend {bid!r} is registered by "
+                f"{self._registered_by.get((cap, bid)) or 'the host'}; another plugin cannot replace it."
+            )
         self._registrations.setdefault(cap, {})[bid] = _BackendRegistration(info=info, factory=factory)
         self._registered_by[(cap, bid)] = self._registering_plugin
 
@@ -328,29 +430,51 @@ class CapabilityRegistry:
         """Declare, at registration, the models a registered backend runs (a plugin calls
         it from `register(registry)` right after `register_*_backend`).
 
-        `models` is an iterable of model ids (weights not downloaded yet included: such a
-        model still selects its backend, which then reports the missing weights); `remote`
-        says whether the backend is a remote service. Routing by model reads only
-        declarations: it builds no backend but the selected one and opens no connection.
-        A backend that runs any checkpoint it is given declares an empty list (a model
-        alone never selects it, and it receives any model it is sent); a backend that
-        declares nothing is never selected by a model. Declaring again replaces;
-        declaring for a backend that is not registered raises.
+        `models` is an iterable of model ids, or a mapping `{model_id: None | {"download":
+        {...}}}` that also states what an EXPLICIT download of a model fetches: `repo_id`
+        (default: the model id; Hugging Face's repo-id rule), `allow_patterns` (None: the whole
+        repository), `revision` (None: the default branch), `size_bytes` (approximate), and
+        `requires`: other repositories the model needs at load (`[{repo_id, allow_patterns,
+        revision, size_bytes}]`), fetched by the same download. Weights not downloaded yet
+        are declared too: such a model still selects its backend, which then reports the
+        missing weights. `remote` says whether the backend is a remote service. Routing by
+        model reads only declarations: it builds no backend but the selected one and opens no
+        connection. A backend that runs any checkpoint it is given declares an empty list (a
+        model alone never selects it, and it receives any model it is sent); a backend that
+        declares nothing is never selected by a model. Declaring again replaces. Refused
+        (`ValueError`, nothing stored): a backend that is not registered, or that another
+        plugin registered; a malformed id, download or field.
         """
         cap = str(capability or "").strip()
         bid = str(backend_id or "").strip()
         if bid not in (self._registrations.get(cap) or {}):
             raise ValueError(f"declare_models: {cap!r} backend {bid!r} is not registered; register it first.")
+        owner = self._registered_by.get((cap, bid))
+        if owner != self._registering_plugin:
+            raise ValueError(
+                f"declare_models({cap!r}, {bid!r}): only the plugin that registered this backend "
+                f"({owner or 'the host'}) declares its models; refused from {self._registering_plugin or 'the host'}."
+            )
         if isinstance(models, (str, bytes)) or not hasattr(models, "__iter__"):
             raise ValueError(f"declare_models({cap!r}, {bid!r}): models must be an iterable of model ids, got {models!r}.")
-        ids = []
-        for model in models:
+        entries = list(models.items()) if isinstance(models, Mapping) else [(m, None) for m in models]
+        ids: List[str] = []
+        downloads: Dict[str, Dict[str, Any]] = {}
+        for model, spec in entries:
             if not isinstance(model, str) or not model.strip():
                 raise ValueError(f"declare_models({cap!r}, {bid!r}): every model id must be a non-blank string, got {model!r}.")
-            ids.append(model.strip())
+            model = model.strip()
+            ids.append(model)
+            if spec is None:
+                continue
+            where = f"declare_models({cap!r}, {bid!r})[{model!r}]"
+            if not isinstance(spec, Mapping) or set(spec) - {"download"}:
+                raise ValueError(f"{where}: a model's entry is None or {{'download': {{...}}}}; got {spec!r}.")
+            if spec.get("download") is not None:
+                downloads[model] = _download_plan(f"{where}['download']", model, spec["download"])
         if remote is not None and not isinstance(remote, bool):
             raise ValueError(f"declare_models({cap!r}, {bid!r}): remote must be True, False or None, got {remote!r}.")
-        self._declarations.setdefault(cap, {})[bid] = {"models": list(dict.fromkeys(ids)), "remote": remote}
+        self._declarations.setdefault(cap, {})[bid] = {"models": list(dict.fromkeys(ids)), "remote": remote, "downloads": downloads}
 
     def register_capability_tools(self, capability: str, tools: Any) -> None:
         """Let a capability plugin contribute its agent TOOLS through core.
@@ -834,14 +958,20 @@ class CapabilityRegistry:
             ) from e
 
     def declared_models(self, capability: str) -> Dict[str, Dict[str, Any]]:
-        """`{backend_id: {"models": [...], "remote": bool | None}}`: what each registered
-        backend of `capability` declared at registration (`declare_models`). A backend that
+        """`{backend_id: {"models": [...], "remote": bool | None, "downloads": {model_id:
+        {"repo_id", "allow_patterns", "revision", "size_bytes", "requires": [...]}}}}`: what
+        each registered backend of `capability` declared at registration (`declare_models`);
+        `downloads` holds the models whose explicit download it stated. A backend that
         declared nothing is absent: a model never selects it."""
         self._ensure_plugins_loaded()
         cap = str(capability or "").strip()
         regs = self._registrations.get(cap) or {}
         return {
-            bid: {"models": list(decl["models"]), "remote": decl["remote"]}
+            bid: {
+                "models": list(decl["models"]),
+                "remote": decl["remote"],
+                "downloads": {m: _copy_plan(p) for m, p in (decl.get("downloads") or {}).items()},
+            }
             for bid, decl in (self._declarations.get(cap) or {}).items()
             if bid in regs
         }
@@ -1051,17 +1181,23 @@ class CapabilityRegistry:
         try:
             # The configured output route too (music, scene3d): a stale route is reported here,
             # not only refused at generation.
-            route = StoredRoute()
-            reader = getattr(self._owner, "_stored_output_route", None)
-            if callable(reader):
-                from ..core.generate_contract import REGISTRY_ROUTED_MODALITIES
-
-                if cap in REGISTRY_ROUTED_MODALITIES:
-                    route = reader({"modality": cap})
-            self.select(cap, route_backend=route.provider, route_model=route.model)
+            self._select_as_configured(cap)
         except CapabilityUnavailableError as e:
             return {"capability": cap, "message": str(e), **refusal_attributes(e), **dict(getattr(e, "details", None) or {})}
         return None
+
+    def _select_as_configured(self, cap: str, *, backend: Any = None, model: Any = None) -> BackendSelection:
+        """What a call naming `backend` / `model` (or nothing) gets on this host: the names
+        given, then the host's preferences and the configured `output.<modality>` route its
+        owner reads (music, scene3d), as `select`."""
+        route = StoredRoute()
+        reader = getattr(self._owner, "_stored_output_route", None)
+        if callable(reader):
+            from ..core.generate_contract import REGISTRY_ROUTED_MODALITIES
+
+            if cap in REGISTRY_ROUTED_MODALITIES:
+                route = reader({"modality": cap})
+        return self.select(cap, backend=backend, model=model, route_backend=route.provider, route_model=route.model)
 
     def _select_backend_id(self, capability: str) -> str:
         """The backend a call that names nothing gets (`select`)."""
@@ -1186,7 +1322,7 @@ class CapabilityRegistry:
         regs = self._registrations.get(cap) or {}
         ordered = sorted(regs, key=lambda b: (-int(regs[b].info.priority), b))
         try:
-            first_id = self.select(cap).backend_id
+            first_id = self._select_as_configured(cap).backend_id
         except CapabilityUnavailableError:
             if not regs:
                 raise
@@ -1315,9 +1451,11 @@ class CapabilityRegistry:
             selection_error = None
             if available:
                 try:
-                    selected = self._select_backend_id(cap)
+                    # As configured: the host's preferences AND the configured output route,
+                    # so a stale route is reported here as by the other discovery payloads.
+                    selected = self._select_as_configured(cap).backend_id
                 except Exception as e:
-                    # A preference that selects no registered backend: say so
+                    # A preference or route that selects no registered backend: say so
                     # here too, rather than a bare null.
                     selected = None
                     selection_error = str(e)
@@ -1542,6 +1680,13 @@ def _normalize_model_records(
         if not model_id:
             continue
         provider_s = str(data.get("provider_id") or data.get("provider") or provider_id or "").strip()
+        meta = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
+
+        def stated(name: str) -> Optional[bool]:
+            """A listing flag the plugin states, on the record or in its metadata (bool only)."""
+            value = data.get(name, meta.get(name))
+            return value if isinstance(value, bool) else None
+
         out.append(
             CapabilityModelInfo(
                 model_id=model_id,
@@ -1562,6 +1707,8 @@ def _normalize_model_records(
                 raw_metadata=dict(data.get("raw_metadata") or data.get("metadata") or {})
                 if isinstance(data.get("raw_metadata") or data.get("metadata"), dict)
                 else {},
+                usable=stated("usable"),
+                cached=stated("cached"),
             )
         )
     return out
@@ -2285,6 +2432,90 @@ class _MusicFacade:
 
     def list_operations(self, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
         return self._registry.list_operations("music", task=task)
+
+    # --- residency: the backend a request names (provider / model) or the configured one ---
+
+    def _residency_target(self, request: Optional[Mapping[str, Any]]) -> Tuple[Any, Dict[str, Any]]:
+        """The music backend instance a residency call is for, and the request to hand it.
+
+        Selected by `select` like a generation (`provider` or `backend`, `model`, then the
+        host and the configured route; a name that selects nothing is refused). The backend
+        receives the request without the backend name (it is that backend) and with the model
+        it declares under its own spelling."""
+        payload = dict(request or {})
+        # The one resolver of a request's backend names (as for a generation): `provider` and
+        # `backend` that resolve to the same backend agree; two different ones are refused.
+        backend = request_selectors(self._registry, "music", payload, synonyms=("provider", "backend"))
+        payload.pop("provider", None)
+        payload.pop("backend", None)
+        model = _blank_to_none(payload.get("model"))
+        selection = self._registry._select_as_configured("music", backend=backend, model=model)
+        if selection.model is not None:
+            payload["model"] = selection.model
+        elif "model" in payload and model is None:
+            payload.pop("model")
+        return self._registry._get_instance_for_backend_id("music", selection.backend_id), payload
+
+    def load_resident_model(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Load (and keep resident) the model of the backend the request selects; the backend's
+        record is returned as given (`error.code` `in_use` while a generation runs)."""
+        backend, payload = self._residency_target(request)
+        out = _call_residency_mapping_method(
+            backend, "music", ("load_resident_model", "load_model"), payload,
+            install_hint=self._registry._default_install_hint("music"),
+        )
+        wanted, got = payload.get("model"), out.get("model")
+        if isinstance(wanted, str) and isinstance(got, str) and normalize_model_id(wanted) != normalize_model_id(got):
+            # A backend that loaded another model than the one named: never reported as the load asked.
+            raise CapabilityUnavailableError(
+                capability="music",
+                reason=(
+                    f"The music backend {getattr(backend, 'backend_id', None)!r} was asked to load {wanted!r} and "
+                    f"loaded {got!r}: it does not load the model a residency request names (upgrade its plugin)."
+                ),
+                details={"backend_id": getattr(backend, "backend_id", None), "model": wanted, "loaded_model": got},
+            )
+        return out
+
+    def unload_resident_model(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Unload the model of the backend the request selects; the backend's record is
+        returned as given (`error.code` `in_use` while a generation runs on it)."""
+        backend, payload = self._residency_target(request)
+        return _call_residency_mapping_method(
+            backend, "music", ("unload_resident_model", "unload_model"), payload,
+            install_hint=self._registry._default_install_hint("music"),
+        )
+
+    def list_loaded_models(self, filters: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+        """The models loaded by the music backends built so far (a backend never built has
+        none; listing builds nothing). `provider` / `backend` / `model` in `filters` keep one
+        backend (selected as above, an unknown name is refused) and its model."""
+        return self._list_residency(filters, ("list_loaded_models", "list_resident_models"))
+
+    def list_resident_models(self, filters: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
+        return self._list_residency(filters, ("list_resident_models",))
+
+    def _list_residency(self, filters: Optional[Mapping[str, Any]], methods: Tuple[str, ...]) -> List[Dict[str, Any]]:
+        reg = self._registry
+        reg._ensure_plugins_loaded()
+        wanted = dict(filters or {})
+        named = any(_blank_to_none(wanted.get(k)) is not None for k in ("provider", "backend", "model"))
+        if named:
+            backend, payload = self._residency_target(wanted)
+            built = [backend]
+        else:
+            payload = wanted
+            built = [inst for (cap, _bid), inst in sorted(reg._instances.items(), key=lambda kv: kv[0][1]) if cap == "music"]
+        out: List[Dict[str, Any]] = []
+        for backend in built:
+            if not any(callable(getattr(backend, m, None)) for m in methods):
+                continue  # a backend without residency has nothing resident
+            out.extend(
+                _call_residency_list_method(
+                    backend, "music", methods, payload, install_hint=reg._default_install_hint("music")
+                )
+            )
+        return out
 
     def provider_details(self, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
         """Every known music provider with whether and why it is usable.

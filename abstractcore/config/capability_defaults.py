@@ -246,6 +246,31 @@ def split_capability_default_route(value: Any, modality: Any = None, task: Any =
     )
 
 
+# THE ONE STATEMENT of what a capability-default mapping may hold besides plugin options.
+#
+# `CAPABILITY_ROUTE_FIELDS` are the fields of a stored route (`CapabilityRouteDefault`).
+# `CAPABILITY_ROW_ANNOTATIONS` are the keys AbstractCore's own readers put on a ROW that
+# describes a route (the spec, `get_capability_default`, the grid of
+# `list_capability_defaults`, the weights annotation of `annotate_route_availability`): facts
+# about the row, never something to send a backend. Every row builder adds only these keys,
+# and `clean_capability_route_default` turns every OTHER top-level key into an option (the
+# stored-data convenience: `{"provider": "piper", "voice": "..."}` keeps `voice`). A row read
+# back as a route (a host's scoped routes, a grid row) therefore carries exactly its stored
+# options; a test reads every row state and fails on a key missing here.
+CAPABILITY_ROUTE_FIELDS: Tuple[str, ...] = ("provider", "provider_id", "model", "model_id", "base_url", "reasoning", "options")
+CAPABILITY_ROW_ANNOTATIONS: Tuple[str, ...] = (
+    # the route's identity (`CapabilityDefaultSpec.to_dict`, `get_capability_default`)
+    "key", "source", "kind", "modality", "task", "label", "package_hint", "option_examples",
+    # the grid (`ConfigurationManager.list_capability_defaults` and its decorators)
+    "configured", "derived_from", "covered_by", "coverage_mode", "overrideable", "read_only",
+    "broad_key", "inherits_broad", "task_keys", "covered_by_tasks",
+    "recommendation_unavailable", "route_unavailable", "engine_missing", "route_hint",
+    # the weights annotation (`model_materializer.annotate_route_availability`)
+    "availability", "download_artifact", "download_provider", "recommended_artifact",
+)
+_NOT_OPTIONS = frozenset(CAPABILITY_ROUTE_FIELDS) | frozenset(CAPABILITY_ROW_ANNOTATIONS)
+
+
 def clean_capability_route_default(value: Any) -> CapabilityRouteDefault:
     if isinstance(value, CapabilityRouteDefault):
         return value
@@ -257,26 +282,11 @@ def clean_capability_route_default(value: Any) -> CapabilityRouteDefault:
     options_raw = data.get("options")
     options = dict(options_raw) if isinstance(options_raw, Mapping) else {}
 
-    # Backward-compatible convenience: unknown scalar fields become options so
+    # Backward-compatible convenience for STORED data: a top-level field that is neither a
+    # route field nor a row annotation (`CAPABILITY_ROW_ANNOTATIONS`) is a plugin option, so
     # plugin-specific defaults such as voice/profile are not lost.
     for key, raw in data.items():
-        if key in {
-            "provider",
-            "provider_id",
-            "model",
-            "model_id",
-            "base_url",
-            "reasoning",
-            "options",
-            "key",
-            "source",
-            "kind",
-            "modality",
-            "task",
-            "label",
-            "package_hint",
-            "option_examples",
-        }:
+        if key in _NOT_OPTIONS:
             continue
         if isinstance(key, str) and key.strip():
             options.setdefault(key.strip(), raw)
@@ -613,8 +623,12 @@ _UNAVAILABLE_NEXT_STEP = {
         "set input.voice to another speech-to-text engine: transformers-asr (AbstractVoice, PyTorch) "
         "or a cloud provider (openai)"
     ),
-    # Backend ids are abstractmusic's (`acemusic`, `elevenlabs-music`).
-    "output.music": "set output.music to a cloud music backend (acemusic or elevenlabs-music, with its API key)",
+    # Backend ids are abstractmusic's (`elevenlabs-music`, `acemusic`). The hosted ACE Music API is
+    # retired: `acemusic` serves only a self-hosted ACE-Step API server (`music_acemusic_base_url`).
+    "output.music": (
+        "set output.music to a remote music backend: elevenlabs-music (with its API key), or acemusic "
+        "with music_acemusic_base_url pointing at a self-hosted ACE-Step API server"
+    ),
 }
 # output.image names only the three settings (operator ruling 2026-09-29). Apple
 # silicon never reaches this (MLX-Gen runs there), nor does an NVIDIA GPU (its
@@ -645,8 +659,8 @@ _TOO_LARGE_NEXT_STEP = {
         "(abstractvision openai-compatible backend)"
     ),
     "output.music": (
-        "use a computer with more memory, or a cloud music backend (acemusic or elevenlabs-music, "
-        "with its API key)"
+        "use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), "
+        "or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server"
     ),
 }
 # The same, where the host's accelerator words it differently (the key is

@@ -27,6 +27,8 @@ Every install command is one of the three settings (light repair, `abstractcore[
 `abstractcore[gpu]`); a host with no local-engine setting gets no command and a plain
 not-available sentence.
     voice routes  <engine>      abstractvoice's own answer          `abstractvoice.engine_runtime`
+    music routes  <backend>     the music plugin's own record       `provider_details` (`installed`)
+                                for any registered local backend
 
 VOICE: AbstractVoice owns which packages each of its engines needs
 (Supertonic: onnxruntime, faster-whisper: faster_whisper, ...), so the answer
@@ -314,12 +316,39 @@ def provider_engines_installed() -> Dict[str, bool]:
     return out
 
 
+def _music_backend(provider: str) -> Optional[Dict[str, Any]]:
+    """A route on a registered LOCAL music backend (any one a plugin registers): whether its
+    runtime is installed here is the PLUGIN's answer (`provider_details`: `installed`,
+    `metadata.detail`), never a table here. None when it is installed, when the plugin does
+    not say (`installed` absent or None: not judged), for a remote backend, and for a provider
+    that selects no registered music backend."""
+
+    from .model_materializer import _music_backend as registered_music_backend
+    from .model_materializer import _music_declaration
+
+    if not registered_music_backend(provider):
+        return None
+    entry = _music_declaration(provider, fresh=True)
+    if not entry or entry.get("remote") is True or entry.get("installed") is not False:
+        return None
+    detail = str(entry.get("detail") or "").strip() or "its runtime dependencies are not installed"
+    install, sentence = _setting_install(f"The {provider} music backend")
+    return _missing(
+        provider,
+        provider,
+        f"The {provider} music backend is not installed in this Python environment ({detail}, its plugin says). {sentence}",
+        install,
+    )
+
+
 def route_engine_missing(provider: Any, model: Any = None, key: Any = None) -> Optional[Dict[str, Any]]:
     """`{engine, name, reason, install[, engine_row]}` when the in-process
     engine behind this route is not installed here, else None.
 
     `key` is the route key (`output.voice`, `input.voice`, ...): voice routes
-    are AbstractVoice engines whatever their provider id. `model` decides the
+    are AbstractVoice engines whatever their provider id; a music route
+    (`output.music`, `output.sound`) on a registered local music backend is
+    judged by that backend's plugin (`provider_details`). `model` decides the
     Hugging Face lane (a GGUF reference runs on llama.cpp, anything else on
     Transformers). Providers that are not in-process return None.
     """
@@ -330,6 +359,9 @@ def route_engine_missing(provider: Any, model: Any = None, key: Any = None) -> O
     route_key = str(key or "").strip().lower()
     if route_key in ("input.voice", "output.voice"):
         return _voice(pid, route_key)
+    if route_key.startswith(("output.music", "output.sound")):
+        # Music runs in a capability plugin: the plugin judges its own backends.
+        return _music_backend(pid)
     if pid == "mlx":
         return _python_engine("mlx", "MLX (mlx-lm)", ("mlx_lm",), "the mlx provider runs models with it")
     if pid == "mlx-gen":
@@ -354,9 +386,20 @@ def routes_engine_missing(routes: Mapping[str, Any]) -> Dict[str, Dict[str, Any]
     from .capability_defaults import clean_capability_route_default
 
     out: Dict[str, Dict[str, Any]] = {}
-    for key, value in routes.items():
-        route = clean_capability_route_default(value)
-        flag = route_engine_missing(route.provider, route.model, key)
-        if flag is not None:
-            out[str(key)] = flag
+    music = any(str(key).strip().lower().startswith(("output.music", "output.sound")) for key in routes)
+    if music:
+        # A music route asks its plugin (`provider_details`): read once for the whole grid.
+        from .model_materializer import presence_sweep
+
+        sweep = presence_sweep()
+    else:
+        import contextlib
+
+        sweep = contextlib.nullcontext()
+    with sweep:
+        for key, value in routes.items():
+            route = clean_capability_route_default(value)
+            flag = route_engine_missing(route.provider, route.model, key)
+            if flag is not None:
+                out[str(key)] = flag
     return out

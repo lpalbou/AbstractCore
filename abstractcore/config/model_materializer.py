@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import json
 import logging
 import os
@@ -228,6 +229,9 @@ class ModelPresence:
     #: long probe explanation never becomes a ten-line table cell. Empty means
     #: "the status says it all": `to_dict` fills the status's own sentence.
     summary: str = ""
+    #: What an explicit download would fetch, when a plugin states it (`declare_models`):
+    #: `{repo_id, allow_patterns, revision, size_bytes, requires}`.
+    download_plan: Optional[Dict[str, Any]] = None
 
     def summary_text(self) -> str:
         """`summary`, or the plain sentence of the status when no probe set one."""
@@ -248,7 +252,25 @@ class ModelPresence:
             value = getattr(self, name)
             if value:
                 out[name] = value
+        if self.download_plan:
+            out["download_plan"] = _public_plan(self.download_plan)
         return out
+
+
+def _public_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """A plugin's download plan as surfaces show it: `repo_id`, `allow_patterns` (None: the
+    whole repository), `revision`, `size_bytes` (approximate; None when not stated)."""
+
+    patterns = plan.get("allow_patterns")
+    out = {
+        "repo_id": plan.get("repo_id"),
+        "allow_patterns": list(patterns) if patterns else None,
+        "revision": plan.get("revision"),
+        "size_bytes": plan.get("size_bytes"),
+    }
+    if "requires" in plan:
+        out["requires"] = [_public_plan(r) for r in plan.get("requires") or []]
+    return out
 
 
 # The sentence of each state when a probe has nothing more specific to say.
@@ -278,6 +300,8 @@ class DownloadOutcome:
     #: The model's COMPANION artifacts fetched in the same job (an MLX model's
     #: MTP drafter): `[{artifact, role, status, ok, location?, message?}]`.
     companions: List[Dict[str, Any]] = field(default_factory=list)
+    #: The plugin's plan that drives (or would drive) this download (`declare_models`).
+    download_plan: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -294,6 +318,8 @@ class DownloadOutcome:
             out["command"] = list(self.command)
         if self.companions:
             out["companions"] = [dict(c) for c in self.companions]
+        if self.download_plan:
+            out["download_plan"] = _public_plan(self.download_plan)
         return out
 
 
@@ -1244,8 +1270,9 @@ def _music_declaration(pid: str, *, fresh: bool = False) -> Optional[Dict[str, A
     """What the plugin says about the registered music backend `pid` selects: its
     declaration at registration (`CapabilityRegistry.declared_models`: models, remote),
     and with `fresh=True` its discovery record's judgement of which models are usable
-    here (`cached_models`, `reason`, from `music.provider_details()`, read once per sweep:
-    they change as weights are downloaded). None when `pid` selects no registered music
+    here (`cached_models`, `reason`) and whether its runtime is installed here (`installed`:
+    True / False / None, `status`, `detail`), from `music.provider_details()`, read once per
+    sweep: they change as weights are downloaded. None when `pid` selects no registered music
     backend or the plugin declared nothing for it."""
 
     backend = _music_backend_id(pid)
@@ -1262,6 +1289,10 @@ def _music_declaration(pid: str, *, fresh: bool = False) -> Optional[Dict[str, A
             cached = meta.get("cached_models")
             entry["cached_models"] = list(cached) if isinstance(cached, (list, tuple)) else None
             entry["reason"] = meta.get("reason") or meta.get("detail")
+            installed = record.get("installed")
+            entry["installed"] = installed if isinstance(installed, bool) else None
+            entry["status"] = record.get("status")
+            entry["detail"] = meta.get("detail") or meta.get("reason")
     except Exception:  # a probe never raises; the generic Hugging Face reader answers instead
         return None
     return entry
@@ -1445,17 +1476,59 @@ def _engine_is_relay(pid: str) -> bool:
 
 
 def _music_download_tool(pid: str) -> Optional[str]:
-    """How AbstractCore may fetch a local music backend's weights: "huggingface_hub" only
-    where `supported_providers()` says a whole-repository download is that backend's
-    download; None otherwise (MiniMax-Music3 downloads part of its repository by
-    design, with its own tool; a backend AbstractCore has no row for is not guessed)."""
+    """How AbstractCore may fetch a local music backend's weights WITHOUT a plan from its
+    plugin: "huggingface_hub" only where `supported_providers()` says a whole-repository
+    download is that backend's download; None otherwise (a backend AbstractCore has no row
+    for is not guessed). A plan the plugin declares (`_music_download_plan`) comes first."""
 
     row = supported_providers().get(_music_backend(pid) or "") or {}
     return "huggingface_hub" if row.get("download") is True and row.get("tool") == "huggingface_hub" else None
 
 
+def _music_download_plan(pid: str, artifact: str) -> Optional[Dict[str, Any]]:
+    """What the plugin says an EXPLICIT download of `artifact` fetches for the registered
+    local music backend `pid` selects (`CapabilityRegistry.declared_models(...)["downloads"]`:
+    repo_id, allow_patterns, revision, size_bytes, requires; plus `backend_id` and `model_id`,
+    the declared spelling), or None when it states nothing for that model (an older plugin,
+    or a model it does not fetch)."""
+
+    backend = _music_backend_id(pid)
+    if not backend or not str(artifact or "").strip():
+        return None
+    try:
+        plans = dict((capability_view().declared_models("music").get(backend) or {}).get("downloads") or {})
+    except Exception:  # an unreadable view states nothing; the download is then refused
+        return None
+    from ..capabilities.backend_selectors import normalize_model_id
+
+    wanted = normalize_model_id(artifact)
+    for model_id, plan in plans.items():
+        if normalize_model_id(model_id) == wanted:
+            return dict(plan, model_id=model_id, backend_id=backend)
+    return None
+
+
+def download_key(provider: Any, artifact: Any) -> str:
+    """The single-flight key of a download: for a model a plugin states a download for, its
+    resolved backend id and the model id as declared (every spelling of one model is one
+    job); otherwise the provider and the artifact as given."""
+
+    pid = _engine_provider_id(_provider_id(provider))
+    ref = str(artifact or "").strip()
+    if pid and pid not in _DOWNLOADERS and pid not in _HF_BACKED:
+        plan = _music_download_plan(pid, ref)
+        if plan is not None:
+            return f"download:{plan['backend_id']}/{plan['model_id']}"
+    return f"download:{pid}/{ref}"
+
+
+def _plan_files(plan: Dict[str, Any]) -> str:
+    patterns = plan.get("allow_patterns")
+    return f"only {', '.join(patterns)} of" if patterns else "the whole repository"
+
+
 def _music_download_instruction(pid: str, artifact: str) -> str:
-    if _music_download_tool(pid):
+    if _music_download_tool(pid) or _music_download_plan(pid, artifact):
         return f"abstractcore models download {pid} {artifact}"
     return (
         f"Download {artifact} with AbstractMusic's own command (`abstractmusic` with an explicit --download), "
@@ -1479,26 +1552,37 @@ def _probe_music_backend(pid: str, artifact: str) -> Optional[ModelPresence]:
     if not backends_declaring_model(artifact, {"self": entry.get("models") or []}):
         return None
     usable = bool(backends_declaring_model(artifact, {"self": entry.get("cached_models") or []}))
-    downloadable = _music_download_tool(pid) is not None
+    plan = _music_download_plan(pid, artifact)
+    downloadable = _music_download_tool(pid) is not None or plan is not None
     instruction = _music_download_instruction(pid, artifact)
+    # AbstractCore's own evidence of an INTERRUPTED download (its marker, or `.incomplete`
+    # blobs) wins over any verdict: such files are never "installed", and the same download
+    # resumes them. A backend's verdict decides only when no download of the repo is unfinished.
+    repo = str(plan["repo_id"]) if plan is not None else artifact
+    interrupted, interrupted_bytes, blobs_dir = _hf_interrupted_downloads(repo) if "/" in repo or plan is not None else (0, 0, None)
+    if interrupted:
+        cut = _interrupted_presence(pid, artifact, repo, interrupted, interrupted_bytes, blobs_dir)
+        resume = f"Re-run the download to resume it: abstractcore models download {pid} {artifact}" if downloadable else instruction
+        return dataclasses.replace(cut, downloadable=downloadable, instruction=resume, download_plan=plan)
     hf = _probe_huggingface(pid, artifact) if "/" in artifact else None
     if hf is not None and (hf.status == PRESENCE_INSTALLED) == usable:
         return ModelPresence(
             pid, artifact, hf.status, evidence=hf.evidence, detail=hf.detail, location=hf.location,
             instruction=None if usable else instruction, downloadable=downloadable, summary=hf.summary,
+            download_plan=plan,
         )
     if usable:
         return ModelPresence(
             pid, artifact, PRESENCE_INSTALLED, evidence="music plugin discovery (cached_models)",
             location=hf.location if hf is not None else None, downloadable=downloadable,
-            summary="On this computer (the music backend says so).",
+            summary="On this computer (the music backend says so).", download_plan=plan,
         )
     reason = str(entry.get("reason") or "").strip()
     return ModelPresence(
         pid, artifact, PRESENCE_ABSENT, evidence="music plugin discovery (cached_models)",
         detail=f"the {pid} backend finds no usable weights for {artifact} on this computer" + (f": {reason}" if reason else ""),
         location=hf.location if hf is not None else None, instruction=instruction, downloadable=downloadable,
-        summary="Not usable on this computer (the music backend says so).",
+        summary="Not usable on this computer (the music backend says so).", download_plan=plan,
     )
 
 
@@ -1963,19 +2047,37 @@ def _download(
 
     handler = _DOWNLOADERS.get(pid) or (_download_huggingface if pid in _HF_BACKED else None)
     plan_pid, plan_ref = pid, ref
-    if handler is None and _music_backend(pid) and not _engine_is_relay(pid) and _music_download_tool(pid) is None:
-        # A local music backend whose download is not a whole Hugging Face repository
-        # (MiniMax-Music3 fetches part of its repository, with its own tool) or that
-        # AbstractCore has no row for: never guessed, never started from here.
+    music = handler is None and bool(_music_backend(pid))
+    if music and _engine_is_relay(pid):
+        return DownloadOutcome(
+            pid,
+            ref,
+            False,
+            "not_applicable",
+            message=f"{pid} is a remote music service (its plugin says so); there is nothing to download",
+        )
+    # What the backend's plugin states an explicit download of this model fetches
+    # (`declare_models` downloads): it comes before any table here, and nothing else is fetched.
+    music_plan = _music_download_plan(pid, ref) if music else None
+    if music_plan is not None:
+        handler = lambda _ref, emit_, base_url_, _plan=music_plan: _download_plan_parts(_ref, emit_, base_url_, _plan)  # noqa: E731
+        plan_pid = "huggingface"
+        sizes = [music_plan.get("size_bytes"), *(r.get("size_bytes") for r in music_plan.get("requires") or [])]
+        if not (isinstance(expected_bytes, int) and expected_bytes > 0) and all(isinstance(x, int) for x in sizes):
+            expected_bytes = sum(int(x) for x in sizes)
+    elif music and _music_download_tool(pid) is None:
+        # A local music backend whose plugin states no download for this model (an older
+        # plugin, or a model it does not fetch) and that AbstractCore has no whole-repository
+        # row for: never guessed, never started from here.
         return DownloadOutcome(
             pid,
             ref,
             False,
             "failed",
-            message=f"AbstractCore does not download {pid} weights",
+            message=f"AbstractCore does not download {pid} weights for {ref}: the {pid} backend states no download for it",
             instruction=_music_download_instruction(pid, ref),
         )
-    if pid not in _DOWNLOADERS and not (pid in _HF_BACKED and "/" in ref):
+    if music_plan is None and pid not in _DOWNLOADERS and not (pid in _HF_BACKED and "/" in ref):
         # An engine that resolves its own ids to a Hugging Face repo
         # (faster-whisper `large-v3`, a sdcpp preset, ...): fetch THAT repo.
         resolved = None if _looks_like_path(ref) else _hf_repo_for(pid, ref)
@@ -2002,7 +2104,15 @@ def _download(
         )
 
     presence = probe(pid, ref, base_url=base_url)
-    if presence.status == PRESENCE_INSTALLED:
+    missing_requires = [
+        r for r in (music_plan or {}).get("requires") or [] if _probe_huggingface("huggingface", r["repo_id"]).status != PRESENCE_INSTALLED
+    ]
+    if presence.status == PRESENCE_INSTALLED and music_plan is not None and missing_requires:
+        # The model is usable by the plugin's verdict, but a repository it requires is not here:
+        # fetch only those.
+        music_plan = dict(music_plan, requires=missing_requires, model_installed=True)
+        handler = lambda _ref, emit_, base_url_, _plan=music_plan: _download_plan_parts(_ref, emit_, base_url_, _plan)  # noqa: E731
+    elif presence.status == PRESENCE_INSTALLED:
         return DownloadOutcome(
             pid,
             ref,
@@ -2015,13 +2125,43 @@ def _download(
     disk_problem = _disk_shortfall(plan_pid, expected_bytes)
 
     if dry_run:
+        companions: List[Dict[str, Any]] = []
+        if music_plan is not None:
+            size = music_plan.get("size_bytes")
+            if music_plan.get("model_installed"):
+                what = f"{ref} is already usable; only the repositories it requires"
+            else:
+                what = (
+                    f"{_plan_files(music_plan)} {music_plan['repo_id']}"
+                    + (f" at revision {music_plan['revision']}" if music_plan.get("revision") else "")
+                    + (f", about {format_bytes(size)}" if isinstance(size, int) else ", size not stated")
+                )
+            for req in music_plan.get("requires") or []:
+                rsize = req.get("size_bytes")
+                what += (
+                    f"; the repository it requires, {_plan_files(req)} {req['repo_id']}"
+                    + (f", about {format_bytes(rsize)}" if isinstance(rsize, int) else ", size not stated")
+                )
+                companions.append(
+                    {"artifact": req["repo_id"], "role": "required", "status": "planned", "ok": True,
+                     "command": _plan_command(req), **({"size_bytes": rsize} if isinstance(rsize, int) else {})}
+                )
+            message = f"would download {ref} for {pid}: {what}"
+        else:
+            message = f"would download {ref} with {pid}"
         return DownloadOutcome(
             pid,
             ref,
             True,
             "planned",
-            message=f"would download {ref} with {pid}" + (f" -- WARNING: {disk_problem}" if disk_problem else ""),
-            command=_planned_command(plan_pid, plan_ref),
+            message=message + (f" -- WARNING: {disk_problem}" if disk_problem else ""),
+            command=(
+                ([] if music_plan.get("model_installed") else _plan_command(music_plan))
+                if music_plan is not None
+                else _planned_command(plan_pid, plan_ref)
+            ),
+            download_plan={k: v for k, v in music_plan.items() if k != "model_installed"} if music_plan is not None else None,
+            companions=companions,
         )
 
     if disk_problem:
@@ -2032,19 +2172,86 @@ def _download(
             False,
             "failed",
             message=disk_problem,
-            command=_planned_command(plan_pid, plan_ref),
+            command=_plan_command(music_plan) if music_plan is not None else _planned_command(plan_pid, plan_ref),
             instruction="Free disk space (abstractcore models list shows what is installed), then retry.",
         )
 
     emit(DownloadProgress(status=DownloadStatus.STARTING, message=f"{pid}: fetching {ref}"))
     token = _expected_bytes_var.set(expected_bytes if isinstance(expected_bytes, int) and expected_bytes > 0 else None)
     try:
-        return handler(ref, emit, base_url)
+        outcome = handler(ref, emit, base_url)
     except Exception as exc:  # pragma: no cover - handlers convert their own failures
         emit(DownloadProgress(status=DownloadStatus.ERROR, message=f"{type(exc).__name__}: {exc}"))
         return DownloadOutcome(pid, ref, False, "failed", message=f"{type(exc).__name__}: {exc}")
     finally:
         _expected_bytes_var.reset(token)
+    if music_plan is not None:
+        return _music_plan_outcome(pid, ref, dataclasses.replace(outcome, download_plan=music_plan))
+    return outcome
+
+
+def _download_plan_parts(ref: str, emit: ProgressCallback, base_url: Optional[str], plan: Dict[str, Any]) -> DownloadOutcome:
+    """A plugin's plan as ONE job: the model's repository (unless already usable), then each
+    repository it requires, in order; the first failure or cancel ends the job, naming the part."""
+
+    entries: List[Dict[str, Any]] = []
+    if plan.get("model_installed"):
+        outcome = DownloadOutcome("huggingface", ref, True, "completed", message="already installed")
+    else:
+        outcome = _download_huggingface(ref, emit, base_url, download_plan=plan)
+        if not outcome.ok:
+            return outcome
+    for req in plan.get("requires") or []:
+        if _probe_huggingface("huggingface", req["repo_id"]).status == PRESENCE_INSTALLED:
+            entries.append({"artifact": req["repo_id"], "role": "required", "status": "already_installed", "ok": True})
+            continue
+        part = _download_huggingface(req["repo_id"], emit, base_url, download_plan=req)
+        entry = {"artifact": req["repo_id"], "role": "required", "status": part.status, "ok": bool(part.ok)}
+        if part.location:
+            entry["location"] = part.location
+        if part.message:
+            entry["message"] = part.message
+        entries.append(entry)
+        if not part.ok:
+            return dataclasses.replace(
+                outcome,
+                ok=False,
+                status=part.status,
+                message=f"{ref}: the repository it requires, {req['repo_id']}, did not download: {part.message}",
+                output=part.output,
+                instruction=part.instruction,
+                companions=entries,
+            )
+    return dataclasses.replace(outcome, companions=entries) if entries else outcome
+
+
+def _music_plan_outcome(pid: str, ref: str, outcome: DownloadOutcome) -> DownloadOutcome:
+    """A download a plugin's plan drove, reported under the backend's own name; once the
+    files are whole, the PLUGIN says whether the model is usable (`cached_models`, read
+    fresh), never this module: whole files it does not accept are not "completed"."""
+
+    outcome = dataclasses.replace(outcome, provider=pid, artifact=ref)
+    if not (outcome.ok and outcome.status == "completed"):
+        return outcome
+    entry = _music_declaration(pid, fresh=True)
+    cached = entry.get("cached_models") if entry else None
+    if cached is None:
+        return outcome
+    from ..capabilities.backend_selectors import backends_declaring_model
+
+    if backends_declaring_model(ref, {"self": list(cached)}):
+        return outcome
+    reason = str((entry or {}).get("reason") or "").strip()
+    return dataclasses.replace(
+        outcome,
+        ok=False,
+        status="failed",
+        message=(
+            f"the planned files were downloaded ({outcome.message}), but the {pid} backend does not find usable "
+            f"weights for {ref}" + (f": {reason}" if reason else "")
+        ),
+        instruction=f"abstractcore models status {pid}/{ref} shows the backend's verdict; retry the download to repair it.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2399,10 +2606,25 @@ def _planned_command(provider: str, artifact: str) -> List[str]:
         return ["ollama", "pull", artifact]
     if provider == "supertonic":
         return ["python", "-m", "abstractvoice", "download", "--supertonic"]
+    if provider not in _HF_BACKED:
+        plan = _music_download_plan(provider, artifact)
+        if plan is not None:
+            return _plan_command(plan)
     repo_id, _quant, patterns = hf_artifact_parts(artifact)
     cmd = ["huggingface_hub.snapshot_download", repo_id]
     for pattern in patterns or []:
         cmd += ["--include", pattern]
+    return cmd
+
+
+def _plan_command(plan: Dict[str, Any]) -> List[str]:
+    """The argv shown for a download a plugin's plan drives (`declare_models` downloads)."""
+
+    cmd = ["huggingface_hub.snapshot_download", str(plan["repo_id"])]
+    for pattern in plan.get("allow_patterns") or []:
+        cmd += ["--include", str(pattern)]
+    if plan.get("revision"):
+        cmd += ["--revision", str(plan["revision"])]
     return cmd
 
 
@@ -3025,8 +3247,14 @@ class _Cancelled(Exception):
 # --- huggingface download ---------------------------------------------------
 
 
-def _download_huggingface(artifact: str, emit: ProgressCallback, base_url: Optional[str]) -> DownloadOutcome:
+def _download_huggingface(
+    artifact: str, emit: ProgressCallback, base_url: Optional[str], *, download_plan: Optional[Dict[str, Any]] = None
+) -> DownloadOutcome:
     """`snapshot_download`, narrowed to ONE quant when the artifact names one.
+
+    `download_plan` (a plugin's download plan for a declared model, or one repository it requires): fetch exactly its
+    `repo_id`, `allow_patterns` (None: the whole repository) and `revision`, with the same
+    listing, progress, disk check, marker and cancel machinery as any other repository.
 
     `org/Model-GGUF:Q4_K_M` fetches only the Q4_K_M file(s) (`allow_patterns`);
     without the narrowing a multi-quant GGUF repo downloads EVERY quant --
@@ -3055,7 +3283,21 @@ def _download_huggingface(artifact: str, emit: ProgressCallback, base_url: Optio
     cancel landed exactly between two files and no `.incomplete` is left.
     """
 
-    repo_id, quant, patterns = hf_artifact_parts(artifact)
+    wanted_revision: Optional[str] = None
+    if download_plan is not None:
+        repo_id, quant = str(download_plan["repo_id"]), None
+        patterns = list(download_plan["allow_patterns"]) if download_plan.get("allow_patterns") else None
+        wanted_revision = str(download_plan["revision"]) if download_plan.get("revision") else None
+    else:
+        repo_id, quant, patterns = hf_artifact_parts(artifact)
+    try:
+        from huggingface_hub.utils import validate_repo_id
+
+        validate_repo_id(repo_id)  # before any folder is created under the cache
+    except ImportError:
+        pass  # huggingface_hub missing: reported below
+    except Exception as exc:
+        return DownloadOutcome("huggingface", artifact, False, "failed", message=f"{repo_id!r} is not a Hugging Face repository id ({exc})")
     try:
         import huggingface_hub  # type: ignore
 
@@ -3091,26 +3333,34 @@ def _download_huggingface(artifact: str, emit: ProgressCallback, base_url: Optio
             False,
             "failed",
             message=message,
-            command=_planned_command("huggingface", artifact),
+            command=_plan_command(download_plan) if download_plan is not None else _planned_command("huggingface", artifact),
             instruction=f"Unset {forced} and restart this process (for the gateway: restart it), then retry.",
         )
 
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
-    command = _planned_command("huggingface", artifact)
+    command = _plan_command(download_plan) if download_plan is not None else _planned_command("huggingface", artifact)
     emit(
         DownloadProgress(
             status=DownloadStatus.STARTING,
-            message=f"reading the file list of {repo_id}" + (f" ({quant} only)" if patterns else ""),
+            message=f"reading the file list of {repo_id}"
+            + (f" ({quant} only)" if quant and patterns else f" ({', '.join(patterns)} only)" if patterns else ""),
             phase="resolving",
         )
     )
-    plan, revision, plan_error = _hf_file_plan(repo_id, patterns, token)
+    plan, revision, plan_error = (
+        _hf_file_plan(repo_id, patterns, token, revision=wanted_revision)
+        if wanted_revision
+        else _hf_file_plan(repo_id, patterns, token)
+    )
     total: Optional[int] = None
     if plan is not None:
         sizes = [f.get("size") for f in plan]
         total = sum(int(s) for s in sizes if isinstance(s, int)) if all(isinstance(s, int) for s in sizes) else None
+    elif download_plan is not None and isinstance(download_plan.get("size_bytes"), int):
+        # No listing: the plugin's stated size still arms the disk pre-check.
+        total = int(download_plan["size_bytes"])
     if patterns and plan is not None and not plan:
-        message = f"{repo_id} has no file matching {quant} ({', '.join(patterns)})"
+        message = f"{repo_id} has no file matching {quant or ', '.join(patterns)}" + (f" ({', '.join(patterns)})" if quant else "")
         emit(DownloadProgress(status=DownloadStatus.ERROR, message=message))
         return DownloadOutcome(
             "huggingface",
@@ -3119,7 +3369,11 @@ def _download_huggingface(artifact: str, emit: ProgressCallback, base_url: Optio
             "failed",
             message=message,
             command=command,
-            instruction=f"Check the quant names on https://huggingface.co/{repo_id}/tree/main",
+            instruction=(
+                f"Check the quant names on https://huggingface.co/{repo_id}/tree/main"
+                if quant
+                else f"The {repo_id} files the plugin names are not in the repository; report it to the plugin's authors."
+            ),
         )
     shortfall = _disk_shortfall("huggingface", total)
     if shortfall:
@@ -3142,8 +3396,8 @@ def _download_huggingface(artifact: str, emit: ProgressCallback, base_url: Optio
     marker = _hf_write_marker(repo_dir, repo_id, revision, plan)
 
     kwargs: Dict[str, Any] = {"repo_id": repo_id, "token": token, "cache_dir": str(cache_dir)}
-    if revision:
-        kwargs["revision"] = revision
+    if revision or wanted_revision:
+        kwargs["revision"] = revision or wanted_revision
     if patterns:
         kwargs["allow_patterns"] = list(patterns)
 
@@ -3234,7 +3488,8 @@ def _download_huggingface(artifact: str, emit: ProgressCallback, base_url: Optio
     # commit hash. Record it now that every planned file is whole, so any
     # loader that resolves the repo by NAME offline (transformers, mlx_lm,
     # vLLM, the operator's own scripts) finds this snapshot.
-    ref_state, ref_note = ensure_hf_main_ref(repo_dir, revision)
+    # A plan pinned to another revision is not the default branch: no refs/main is written for it.
+    ref_state, ref_note = ensure_hf_main_ref(repo_dir, revision) if not wanted_revision else ("skipped", "")
     if ref_note:
         _LOG.info("%s: %s", repo_id, ref_note)
     completed_message = f"snapshot cached at {resolved}"
@@ -3273,18 +3528,22 @@ def _hf_download_cache_dir() -> Path:
 
 
 def _hf_file_plan(
-    repo_id: str, patterns: Optional[List[str]], token: Optional[str]
+    repo_id: str, patterns: Optional[List[str]], token: Optional[str], *, revision: Optional[str] = None
 ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], str]:
     """`([{name, size, etag}], revision_sha, "")`, or `(None, None, why)`.
 
-    One metadata request. Failure is not fatal: the download proceeds with
-    bytes counted from the blobs folder and `size_unknown` saying why.
+    One metadata request (at `revision` when one is named, else the default
+    branch). Failure is not fatal: the download proceeds with bytes counted
+    from the blobs folder and `size_unknown` saying why.
     """
 
     try:
         from huggingface_hub import HfApi  # type: ignore
 
-        info = HfApi().model_info(repo_id, files_metadata=True, token=token)
+        if revision:
+            info = HfApi().model_info(repo_id, revision=revision, files_metadata=True, token=token)
+        else:
+            info = HfApi().model_info(repo_id, files_metadata=True, token=token)
     except Exception as exc:
         return None, None, str(exc)
     files: List[Dict[str, Any]] = []
@@ -4450,7 +4709,8 @@ def annotate_route_availability(routes: Iterable[Any]) -> List[Dict[str, Any]]:
     which is NOT the row's model id whenever quantization is pinned.
 
     A row with no provider/model is left at `unknown` with no instruction: an
-    unconfigured route has no weights to be missing.
+    unconfigured route has no weights to be missing. The keys added here are row annotations
+    (`capability_defaults.CAPABILITY_ROW_ANNOTATIONS`), never route options.
     """
 
     recommended_by_route = {item["route"]: item for item in recommended_downloads()}
@@ -5623,6 +5883,8 @@ def delete_blockers(provider: Any, artifact: Any, *, base_url: Optional[str] = N
     ref = str(artifact or "").strip()
     if _is_relay(pid):
         return {"found": False, "row": None, "delete_blockers": [_BLOCKER_REMOTE], "error": f"{pid} serves models remotely"}
+    if pid not in _HF_BACKED and pid not in {"ollama", "lmstudio"} and _music_backend_id(pid):
+        return _declared_delete_check(pid, ref)
     lookup = pid
     if pid in _HF_BACKED:
         lookup = "__hf__"
@@ -5638,6 +5900,11 @@ def delete_blockers(provider: Any, artifact: Any, *, base_url: Optional[str] = N
         ]
         row = next((r for r in rows if _norm(r["artifact"]) == _norm(repo_id)), None)
         error = payload["errors"].get("huggingface") or payload["errors"].get("mlx")
+        if row is not None and _hf_repo_is_declared(repo_id):
+            # A repository a capability backend declares carries that backend's blockers here
+            # too (loaded, unknown loaded state, required by another model): the same check.
+            declared = _with_declared_repository_blockers(row, repo_id)
+            row, error = declared["row"], declared["error"] or error
         if row is not None and row["provider"] != pid and pid in {"mlx", "huggingface"}:
             row = dict(row)
             row["delete_blockers"] = list(row["delete_blockers"]) + [_BLOCKER_SHARED]
@@ -5655,6 +5922,94 @@ def delete_blockers(provider: Any, artifact: Any, *, base_url: Optional[str] = N
         "delete_blockers": list((row or {}).get("delete_blockers") or []),
         "error": error,
     }
+
+
+_BLOCKER_NOT_DECLARED = "no_declared_download"
+
+
+def _hf_repo_is_declared(repo: str) -> bool:
+    """Whether a registered capability backend's declaration states `repo` (a download or a
+    `requires`). Reads the declarations only; plugins are loaded once per process."""
+
+    try:
+        declared = capability_view().declared_models("music")
+    except Exception:
+        return False
+    return any(
+        _norm(x) == _norm(repo)
+        for entry in declared.values()
+        for plan in (entry.get("downloads") or {}).values()
+        for x in [plan["repo_id"], *(r["repo_id"] for r in plan.get("requires") or [])]
+    )
+
+
+def _declared_delete_check(pid: str, ref: str) -> Dict[str, Any]:
+    """`delete_blockers` for a registered capability backend: it deletes only what it declares
+    (`declare_models` downloads), resolved to that repository's Hugging Face cache row; blocked
+    while the backend holds the model loaded in this process (its own residency records) and
+    while another declared model or backend states the same repository (shared, named)."""
+
+    backend = _music_backend_id(pid) or pid
+    if _engine_is_relay(pid):
+        return {"found": False, "row": None, "delete_blockers": [_BLOCKER_REMOTE], "error": f"{pid} is a remote music service; nothing is stored here"}
+    plan = _music_download_plan(pid, ref)
+    if plan is None:
+        return {
+            "found": False,
+            "row": None,
+            "delete_blockers": [_BLOCKER_NOT_DECLARED],
+            "error": (
+                f"the {pid} backend states no download for {ref}, and AbstractCore deletes only what a backend declares; "
+                f"a Hugging Face repository is removed with `abstractcore models delete huggingface <repo>`"
+            ),
+        }
+    repo, model_id = str(plan["repo_id"]), str(plan["model_id"])
+    payload = list_installed(None)
+    row = next((r for r in payload["rows"] if r["provider"] in {"mlx", "huggingface"} and _norm(r["artifact"]) == _norm(repo)), None)
+    if row is None:
+        return {"found": False, "row": None, "delete_blockers": [], "error": payload["errors"].get("huggingface") or f"{repo} is not in the Hugging Face cache"}
+    row = dict(row, provider=pid, declared_model=model_id)  # `artifact` stays the repository the delete removes
+    return _with_declared_repository_blockers(row, repo, own=(backend, model_id))
+
+
+def _with_declared_repository_blockers(row: Dict[str, Any], repo: str, *, own: Optional[Tuple[str, str]] = None) -> Dict[str, Any]:
+    """`row` with the blockers a repository carries because a registered capability backend
+    declares it (one check, for the declared verb and for the generic Hugging Face verb):
+    `loaded` while a backend whose model downloads it holds that model loaded in this process
+    (its own residency records), `loaded_state_unknown:<backend>` when that backend cannot list
+    them, `shared_repository:<backend>/<model>` when another declared model downloads the same
+    repository (`own` is the model being deleted, if any), `required_by:<backend>/<model>` when
+    another model `requires` it. Returns `delete_blockers`' answer shape."""
+
+    from ..capabilities.backend_selectors import normalize_model_id
+    from ..capabilities.registry import loaded_models_in_process
+
+    row = dict(row)
+    blockers = list(row.get("delete_blockers") or [])
+    details: Dict[str, str] = dict(row.get("delete_blocker_details") or {})
+    try:
+        declared = capability_view().declared_models("music")
+    except Exception:
+        declared = {}
+    for bid, entry in declared.items():
+        for model, plan in (entry.get("downloads") or {}).items():
+            if _norm(plan["repo_id"]) == _norm(repo):
+                if own is not None and (bid, model) != own:
+                    blockers.append(f"shared_repository:{bid}/{model}")
+                records, errors = loaded_models_in_process("music", bid)
+                if any(r.get("loaded") and normalize_model_id(r.get("model")) == normalize_model_id(model) for r in records):
+                    blockers.append(_BLOCKER_LOADED)
+                if errors:
+                    # Whether it is loaded cannot be told: never read as "not loaded" (force overrides it).
+                    blockers.append(f"loaded_state_unknown:{bid}")
+                    details[f"loaded_state_unknown:{bid}"] = "; ".join(errors)
+            if (bid, model) != own and any(_norm(r["repo_id"]) == _norm(repo) for r in plan.get("requires") or []):
+                blockers.append(f"required_by:{bid}/{model}")
+    row["delete_blockers"] = list(dict.fromkeys(blockers))
+    if details:
+        row["delete_blocker_details"] = details
+    error = "; ".join(f"{k}: {v}" for k, v in details.items()) or None
+    return {"found": True, "row": row, "delete_blockers": row["delete_blockers"], "error": error}
 
 
 def _safe_remove(path: Path, roots: Iterable[Path]) -> Tuple[bool, str]:
@@ -5758,8 +6113,10 @@ def delete_artifact(
     row = check.get("row")
     if row is None:
         detail = check.get("error")
+        refused = list(check.get("delete_blockers") or [])  # e.g. a capability backend's undeclared model
         out.update(
-            status="not_found",
+            status="refused" if refused else "not_found",
+            delete_blockers=refused,
             message=f"{ref} is not installed for {pid}" + (f" ({detail})" if detail else ""),
         )
         return out
@@ -5772,9 +6129,10 @@ def delete_artifact(
         out.update(status="refused", message=f"cannot delete {ref}: " + ", ".join(hard))
         return out
     if blockers and not force:
+        details = "; ".join(f"{k}: {v}" for k, v in (row.get("delete_blocker_details") or {}).items())
         out.update(
             status="refused",
-            message=f"refusing to delete {ref}: " + ", ".join(blockers) + " (pass force to override)",
+            message=f"refusing to delete {ref}: " + ", ".join(blockers) + " (pass force to override)" + (f" ({details})" if details else ""),
         )
         return out
 
