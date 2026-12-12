@@ -466,3 +466,53 @@ def test_skim_websearch_surfaces_compact_result_cap(monkeypatch: pytest.MonkeyPa
     assert data["counts"]["returned"] == 15
     assert "num_results was capped at 15 for compact skim output." in data["warnings"]
     assert "num_results_capped_at_15" in data["limitations"]
+
+
+def test_web_search_leaves_out_results_without_a_usable_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DuckDuckGo sometimes returns an opaque relative redirect (/go/v1/...): nothing can
+    open it, so it is dropped, the rest renumbered, and the payload says so."""
+    import abstractcore.tools.common_tools as common_tools
+
+    class _FakeDDGS:
+        def __enter__(self) -> _FakeDDGS:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return False
+
+        def text(self, query: str, **kwargs: object) -> list[dict[str, str]]:
+            return [
+                {"title": "Opaque", "href": "/go/v1/abc123", "body": "redirect"},
+                {"title": "Cats", "href": "https://example.com/cats", "body": "All about cats"},
+                {"title": "Empty", "href": "", "body": "no link"},
+                {"title": "Dogs", "href": "https://example.com/dogs", "body": "All about dogs"},
+            ]
+
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGS))
+    data = json.loads(common_tools.web_search("pets", num_results=4))
+
+    assert data["success"] is True
+    assert [(r["rank"], r["url"]) for r in data["results"]] == [(1, "https://example.com/cats"), (2, "https://example.com/dogs")]
+    assert data["dropped_results"] == 2
+    assert any("2 result(s) had no usable URL" in w for w in data["warnings"])
+
+
+def test_web_search_fails_plainly_when_every_result_is_unusable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import abstractcore.tools.common_tools as common_tools
+
+    class _FakeDDGS:
+        def __enter__(self) -> _FakeDDGS:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return False
+
+        def text(self, query: str, **kwargs: object) -> list[dict[str, str]]:
+            return [{"title": "Opaque", "href": "/go/v1/abc123", "body": "redirect"}]
+
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGS))
+    data = json.loads(common_tools.web_search("pets", num_results=1))
+
+    assert data["success"] is False and data["results"] == [] and data["dropped_results"] == 1
+    assert "unusable URL" in data["error"]
+

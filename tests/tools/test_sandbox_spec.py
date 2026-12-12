@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -580,3 +581,43 @@ def test_execute_command_tells_the_model_about_the_platform_it_runs_on():
         assert "reports only its last command's exit code" in td.description
     else:
         assert "pipelines use pipefail" in td.description
+
+
+@posix_paths
+def test_profile_allows_the_metadata_of_links_on_the_way_to_the_hosts_python(tree, monkeypatch):
+    """A managed runtime reaches its release folder through a version alias, and a venv's
+    python3 is a link: the release folder was readable, the links were not, and starting
+    Python in the sandbox failed with EPERM."""
+    release = tree / "runtimes/cpython-3.12.16"
+    (release / "bin").mkdir(parents=True)
+    (release / "bin/python3.12").write_text("")
+    alias = tree / "runtimes/cpython-3.12"
+    alias.symlink_to(release)
+    venv = tree / "project/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/python3.12").symlink_to(alias / "bin/python3.12")
+    (venv / "bin/python3").symlink_to("python3.12")
+    monkeypatch.setattr(sys, "executable", str(venv / "bin/python3"))
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "base_prefix", str(alias))
+
+    assert sb._link_hops(str(venv / "bin/python3")) == [str(venv / "bin/python3"), str(venv / "bin/python3.12"), str(alias)]
+    links = sb._interpreter_links()
+    assert {str(venv / "bin/python3"), str(venv / "bin/python3.12"), str(alias)} <= set(links)
+
+    metadata = [line for line in sb.macos_profile(_spec(tree)).splitlines() if line.startswith("(allow file-read-metadata ")]
+    assert len(metadata) == 1
+    for link in (alias, venv / "bin/python3", venv / "bin/python3.12"):
+        assert f'(literal "{link}")' in metadata[0]
+    # Metadata only: the alias is never a readable subtree by itself.
+    assert f'(subpath "{alias}")' not in sb.macos_profile(_spec(tree))
+
+
+@posix_paths
+def test_link_hops_end_on_a_loop_and_ignore_plain_paths(tmp_path):
+    (tmp_path / "a").symlink_to(tmp_path / "b")
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    assert sb._link_hops(str(tmp_path / "a" / "x")) == [str(tmp_path / "a"), str(tmp_path / "b")]
+    (tmp_path / "plain").mkdir()
+    assert sb._link_hops(str(tmp_path / "plain" / "file")) == []
+

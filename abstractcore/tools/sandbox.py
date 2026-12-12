@@ -374,6 +374,61 @@ def _system_readable_roots() -> Tuple[str, ...]:
     return tuple(out)
 
 
+def _link_hops(path: str, limit: int = 40) -> List[str]:
+    """Every symbolic link met while resolving ``path``, in the order they are followed (the
+    links themselves, never their targets)."""
+    hops: List[str] = []
+    current = os.path.abspath(path)
+    for _ in range(limit):
+        parts = Path(current).parts
+        walked = parts[0] if parts else os.sep
+        for index, part in enumerate(parts[1:], 1):
+            walked = os.path.join(walked, part)
+            if os.path.islink(walked):
+                if walked not in hops:
+                    hops.append(walked)
+                current = os.path.normpath(os.path.join(os.path.dirname(walked), os.readlink(walked), *parts[index + 1:]))
+                break
+        else:
+            break
+    return hops
+
+
+def _interpreter_links() -> Tuple[str, ...]:
+    """Symbolic links on the way to the host's own Python.
+
+    ``_system_readable_roots`` are real paths, but starting an interpreter walks the path it
+    was given. A venv's ``python3`` is a link to its base interpreter, and a managed runtime
+    (uv, pyenv, Homebrew) often reaches its release folder through a version alias
+    (``cpython-3.12-macos-aarch64-none`` -> ``cpython-3.12.16-macos-aarch64-none``). The
+    macOS sandbox checks every link it reads on that way: with the release folder readable
+    and the alias not, ``python3`` failed with ``Operation not permitted`` for every command
+    that started Python. Only the links' metadata is needed, never a listing or a content."""
+    starts: List[str] = [sys.executable or ""]
+    for prefix in (sys.prefix, sys.base_prefix):
+        if not prefix:
+            continue
+        starts.append(prefix)
+        bin_dir = os.path.join(prefix, "bin")
+        try:
+            names = sorted(n for n in os.listdir(bin_dir) if n.startswith("python"))[:12]
+        except OSError:
+            names = []
+        starts.extend(os.path.join(bin_dir, n) for n in names)
+    out: List[str] = []
+    for start in starts:
+        if not start:
+            continue
+        try:
+            hops = _link_hops(start)
+        except OSError:
+            continue
+        for hop in hops:
+            if hop not in out:
+                out.append(hop)
+    return tuple(out)
+
+
 def private_tmpdir(spec: SandboxSpec) -> str:
     return os.path.join(spec.private_workspace, TMPDIR_NAME)
 
@@ -549,6 +604,17 @@ def macos_profile(spec: SandboxSpec) -> str:
         # Creating the cache file looks up its folder: metadata of the folder and its
         # ancestors only (never a listing or a read of anything else in the temp root).
         parent = xcrun_tmp.rstrip("/")
+        while parent and parent != "/":
+            if parent not in ancestors:
+                ancestors.append(parent)
+            up = os.path.dirname(parent)
+            if up == parent:
+                break
+            parent = up
+    # The host's Python is reached through links (a venv's python3, a runtime's version
+    # alias): each link, and the folders leading to it, by metadata only.
+    for link in _interpreter_links():
+        parent = link
         while parent and parent != "/":
             if parent not in ancestors:
                 ancestors.append(parent)

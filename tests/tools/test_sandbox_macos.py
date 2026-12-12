@@ -358,3 +358,13 @@ def test_sandboxed_call_resolves_the_shell_once(t, monkeypatch):
     res, _ = _run(t, "sh -c 'exit 3' | cat", _stamp(t))
     assert len(calls) == 1
     assert res["pipefail"] is False and res["return_code"] == 0, res["rendered"]
+
+
+def test_the_hosts_python_starts_in_the_sandbox(t):
+    """The interpreter running these tests is often a venv link into a runtime reached through
+    a version alias (uv, pyenv, Homebrew). It must start under every posture: before the
+    links on its way were allowed, this answered "Operation not permitted"."""
+    for posture, default_mode in POSTURES:
+        res, out = _run(t, f'"{sys.executable}" -c "print(6*7)"', _stamp(t, posture, default_mode), cwd=t / "rw")
+        assert "42" in out and "Operation not permitted" not in out, (posture, default_mode, out[:400])
+

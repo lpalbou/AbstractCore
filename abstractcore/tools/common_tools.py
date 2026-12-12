@@ -4579,6 +4579,20 @@ def web_search(
             },
             "results": results,
         }
+        # A result is only useful with a URL a caller can open. DuckDuckGo sometimes answers
+        # with an opaque relative redirect (``/go/v1/...``) that nothing resolves: fetch_url
+        # refuses it and the redirect itself answers 410. Such a result is left out, the
+        # others are renumbered, and the payload says how many were dropped.
+        usable, dropped_results = _usable_search_results(results)
+        if dropped_results:
+            payload["results"] = usable
+            payload["dropped_results"] = dropped_results
+            warnings = list(warnings or []) + [
+                f"{dropped_results} result(s) had no usable URL (an unresolvable search-engine redirect) and were left out; "
+                "repeat or rephrase the search if you need more."
+            ]
+            if success and not usable:
+                payload.update(success=False, status_hint="error", error="Every result had an unusable URL; repeat or rephrase the search.")
         if error:
             payload["error"] = str(error)
         if hint:
@@ -9587,6 +9601,20 @@ def _is_tracking_query_param(name: str) -> bool:
     if lower in _TRACKING_QUERY_PARAMS:
         return True
     return False
+
+
+def _usable_search_results(results: Any) -> Tuple[list[dict[str, Any]], int]:
+    """(results whose URL is an absolute http(s) address, renumbered from 1; how many were left out)."""
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for item in results or []:
+        if isinstance(item, dict) and str(item.get("url") or "").strip().lower().startswith(("http://", "https://")):
+            kept.append(item)
+        else:
+            dropped += 1
+    if dropped:
+        kept = [dict(item, rank=index) if "rank" in item else item for index, item in enumerate(kept, 1)]
+    return kept, dropped
 
 
 def _unwrap_duckduckgo_redirect(url: str) -> str:
