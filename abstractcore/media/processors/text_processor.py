@@ -6,21 +6,79 @@ Markdown documents, and other text-based formats.
 """
 
 import csv
+import io
 import json
+import logging
+import sys
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Union
-
-try:
-    import pandas as pd
-    PANDAS_AVAILABLE = True
-except ImportError:
-    PANDAS_AVAILABLE = False
-    pd = None
 
 from ..base import BaseMediaHandler, MediaProcessingError
 from ..types import MediaContent, MediaType, ContentFormat
 from ...utils.token_utils import estimate_tokens
 from ...utils.truncation import preview_text
+
+# pandas is imported at first use (the first CSV/TSV this processor reads),
+# never at module import: importing it (with numpy and pyarrow) cost 0.47 s on
+# every process that only imports abstractcore.tools.common_tools, which reaches
+# this module through media.pdf_routing -> media.processors. Whether pandas is
+# installed is answered without importing it. `text_processor.pd` still works:
+# reading it imports pandas (module __getattr__ below), or gives None.
+# An installed pandas that fails to import is tried once per process: the
+# failure is logged once, kept in `PANDAS_IMPORT_ERROR`, PANDAS_AVAILABLE turns
+# False and every CSV/TSV then reads through the csv module.
+_UNSET = object()
+_logger = logging.getLogger(__name__)
+PANDAS_IMPORT_ERROR: Optional[str] = None
+
+
+def _pandas_installed() -> bool:
+    mod = sys.modules.get("pandas", _UNSET)
+    if mod is None:  # blocked on purpose (sys.modules["pandas"] = None)
+        return False
+    if mod is not _UNSET:  # already imported, or a stand-in module put there
+        return True
+    try:
+        return find_spec("pandas") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+PANDAS_AVAILABLE = _pandas_installed()
+
+
+def _load_pandas():
+    """The pandas module, imported on first call; None when it is not
+    installed or fails to import (the caller then uses the csv fallback).
+    A value set on the module (`text_processor.pd = ...`) wins."""
+    global PANDAS_AVAILABLE, PANDAS_IMPORT_ERROR
+    cached = globals().get("pd", _UNSET)
+    if cached is not _UNSET:
+        return cached
+    if not PANDAS_AVAILABLE:
+        return None
+    try:
+        import pandas
+    except Exception as e:
+        if sys.modules.get("pandas", _UNSET) is None:
+            return None  # blocked for now (a test's patch.dict): not a broken install, not remembered
+        PANDAS_IMPORT_ERROR = f"{type(e).__name__}: {e}"
+        PANDAS_AVAILABLE = False
+        _logger.warning(
+            "#FALLBACK pandas is installed but could not be imported (%s); CSV/TSV files are read with the "
+            "csv module for the rest of this process",
+            PANDAS_IMPORT_ERROR,
+        )
+        return None
+    globals()["pd"] = pandas
+    return pandas
+
+
+def __getattr__(name: str):
+    if name == "pd":
+        return _load_pandas()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class TextProcessor(BaseMediaHandler):
@@ -165,7 +223,8 @@ class TextProcessor(BaseMediaHandler):
         delimiter = kwargs.get('delimiter', delimiter)
 
         try:
-            if PANDAS_AVAILABLE:
+            pd = _load_pandas() if PANDAS_AVAILABLE else None
+            if pd is not None:
                 # Use pandas for robust CSV processing
                 df = pd.read_csv(
                     file_path,
@@ -201,6 +260,7 @@ class TextProcessor(BaseMediaHandler):
                     'delimiter': delimiter,
                     'has_header': True,
                     'null_values': df.isnull().sum().to_dict(),
+                    'parser': 'pandas',
                 }
 
             else:
@@ -211,7 +271,7 @@ class TextProcessor(BaseMediaHandler):
 
                 if not rows:
                     content = f"Empty {extension.upper()} file"
-                    metadata = {'row_count': 0, 'column_count': 0}
+                    metadata = {'row_count': 0, 'column_count': 0, 'parser': 'csv'}
                 else:
                     # Assume first row is header
                     header = rows[0]
@@ -227,8 +287,11 @@ class TextProcessor(BaseMediaHandler):
 
                     # Always include full data - no truncation
                     content_parts.append("\n## Data:")
-                    for row in data_rows:
-                        content_parts.append(delimiter.join(row))
+                    # Written back with the csv module's quoting, as pandas' to_csv does: a field
+                    # holding the delimiter, a quote or a newline stays one field.
+                    out = io.StringIO()
+                    csv.writer(out, delimiter=delimiter, lineterminator="\n").writerows(data_rows)
+                    content_parts.append(out.getvalue().rstrip("\n"))
 
                     content = "\n".join(content_parts)
 
@@ -238,6 +301,7 @@ class TextProcessor(BaseMediaHandler):
                         'columns': header,
                         'delimiter': delimiter,
                         'has_header': True,
+                        'parser': 'csv',
                     }
 
             return content, metadata
@@ -560,6 +624,8 @@ class TextProcessor(BaseMediaHandler):
                 'max_rows': self.max_rows,
                 'preserve_structure': self.preserve_structure,
                 'pandas_integration': PANDAS_AVAILABLE,
+                # Set when pandas is installed but failed to import (PANDAS_AVAILABLE is then False).
+                'pandas_import_error': PANDAS_IMPORT_ERROR,
                 'structured_formatting': True,
                 'metadata_extraction': True,
                 'plain_text_fallback': True  # Can handle any text file
