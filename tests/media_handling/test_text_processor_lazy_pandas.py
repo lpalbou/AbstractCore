@@ -29,7 +29,7 @@ import abstractcore.media.processors.text_processor as tp
 print(json.dumps({"pandas": "pandas" in sys.modules, "available": tp.PANDAS_AVAILABLE}))
 """
     repo_root = Path(__file__).resolve().parents[2]
-    out = subprocess.check_output([sys.executable, "-P", "-c", code], text=True, cwd=str(repo_root)).strip()
+    out = subprocess.check_output([sys.executable, "-c", code], text=True, cwd=str(repo_root)).strip()
     data = json.loads(out.splitlines()[-1])
     assert data["pandas"] is False
     assert data["available"] is HAS_PANDAS, "PANDAS_AVAILABLE says whether it is installed, without importing it"
@@ -159,5 +159,5 @@ import abstractcore.media.processors.text_processor as tp
 print(tp.PANDAS_AVAILABLE)
 """
     repo_root = Path(__file__).resolve().parents[2]
-    out = subprocess.check_output([sys.executable, "-P", "-c", code], text=True, cwd=str(repo_root)).strip()
+    out = subprocess.check_output([sys.executable, "-c", code], text=True, cwd=str(repo_root)).strip()
     assert out.splitlines()[-1] == "True"
