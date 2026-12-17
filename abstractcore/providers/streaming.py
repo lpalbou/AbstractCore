@@ -374,20 +374,10 @@ class IncrementalToolDetector:
         return streamable_content, completed_tools
 
     def _offered_tool_name(self, name: Any) -> Optional[str]:
-        """The offered tool `name` refers to (exact, wire alias or namespaced), or None."""
-        if not isinstance(name, str) or not name.strip() or not self.json_fence_tools:
-            return None
-        name = name.strip()
-        if name in self.json_fence_tools:
-            return name
-        try:
-            from ..tools.wire_naming import map_namespaced_tool_name, resolve_wire_tool_name
+        """The offered tool `name` refers to, or None (the non-streamed parser's rule)."""
+        from ..tools.parser import offered_tool_name
 
-            return resolve_wire_tool_name(name, self.json_fence_tools) or map_namespaced_tool_name(
-                name, self.json_fence_tools
-            )
-        except Exception:
-            return None
+        return offered_tool_name(name, self.json_fence_tools)
 
     def _parse_json_fence_tool_calls(self, body: str) -> List[ToolCall]:
         """Tool calls in a ```json body, or [] when the body is not (only) tool calls.
@@ -1022,6 +1012,11 @@ class IncrementalHarmonySplitter:
         self.header = ""
         self.channel = ""
         self.recipient: Optional[str] = None
+        # False when the request offered no tools: a `to=` message is then not a
+        # call (nothing was offered to call) but the model's text, emitted as
+        # content (`to=<recipient> ` + its body), framing tokens removed as
+        # everywhere else in the stream.
+        self.tool_calls = True
 
     @property
     def pending(self) -> bool:
@@ -1087,6 +1082,9 @@ class IncrementalHarmonySplitter:
                 self.header += self.buffer[:idx]
                 self.buffer = self.buffer[idx + len(self.MESSAGE):]
                 self._open_message()
+                if self.recipient and not self.tool_calls:
+                    events.append(("content", f"to={self.recipient} "))
+                    self.recipient, self.channel = None, "commentary"
                 continue
 
             # body
@@ -1410,6 +1408,8 @@ class UnifiedStreamProcessor:
             def _drain(model: Any) -> Tuple[List[GenerateResponse], Optional[Dict[str, Any]]]:
                 """Chunks owed at the end of the model's output (no finish_reason) + unparsed call."""
                 owed, tools, unparsed = self.detector.drain()
+                if not allowed_tool_names:
+                    tools = []  # never a call to a tool the request did not offer
                 out: List[GenerateResponse] = []
                 if owed:
                     out.append(GenerateResponse(content=_rewritten(owed), model=model))
@@ -1433,6 +1433,8 @@ class UnifiedStreamProcessor:
                 )
 
             harmony = self.harmony_splitter
+            if harmony is not None:
+                harmony.tool_calls = bool(allowed_tool_names)
 
             def _harmony_parts(events: List[Tuple[str, Any]]) -> Tuple[str, str, List[ToolCall], Optional[Dict[str, Any]]]:
                 content = "".join(v for k, v in events if k == "content")
@@ -1562,8 +1564,17 @@ class UnifiedStreamProcessor:
                 # terminal attributes ride a separate, final, empty chunk.
                 terminal_attrs: Optional[GenerateResponse] = None
 
-                # Process chunk through detector (preserves tool calls for rewriting)
-                streamable_content, completed_tools = self.detector.process_chunk(chunk.content)
+                # Process chunk through detector (preserves tool calls for rewriting).
+                # A tool call exists only for a tool the request OFFERED: without
+                # tools the model's text is content, markup included, exactly as
+                # the non-streamed passthrough returns it (a caller that asked for
+                # tag rewriting still gets its markup rewritten, never a call).
+                if allowed_tool_names or self.detector.rewrite_tags:
+                    streamable_content, completed_tools = self.detector.process_chunk(chunk.content)
+                    if not allowed_tool_names:
+                        completed_tools = []
+                else:
+                    streamable_content, completed_tools = chunk.content, []
                 if terminal and _detector_pending():
                     terminal_attrs = GenerateResponse(
                         content="",
@@ -1689,6 +1700,8 @@ class UnifiedStreamProcessor:
             # content arrived after it): settle it now. These chunks are the
             # stream's last, so they carry the request-scoped metadata.
             owed, final_tools, unparsed = self.detector.drain()
+            if not allowed_tool_names:
+                final_tools = []  # never a call to a tool the request did not offer
 
             if owed:
                 yield GenerateResponse(

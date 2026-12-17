@@ -138,6 +138,14 @@ def test_architecture_entries_conform_to_v0_template():
         "inference_parameters",
         "prompt_cache_position_strategy",
         "decision",
+        # The BOS token the model's template writes first (LFM3 `<|startoftext|>`),
+        # for the hand-built renderers.
+        "bos_token",
+        # llama.cpp context options measured for the architecture (GGUF provider).
+        "llama_cpp_context",
+        # config.json model_types mlx-lm has no module for that load through mlx-vlm,
+        # verified on real weights: {model_type: minimum mlx-vlm version} (MLX provider).
+        "mlx_vlm_model_types",
     }
     allowed_keys = required_keys | prefix_suffix_keys | optional_keys
 
@@ -147,6 +155,19 @@ def test_architecture_entries_conform_to_v0_template():
 
         extra = set(cfg) - allowed_keys
         assert not extra, f"architectures[{arch_name}] contains unknown keys: {sorted(extra)}"
+        if "bos_token" in cfg:
+            assert _non_empty_str(cfg["bos_token"]), f"architectures[{arch_name}].bos_token must be a token string"
+        if "mlx_vlm_model_types" in cfg:
+            types_ = cfg["mlx_vlm_model_types"]
+            assert isinstance(types_, dict) and types_ and all(
+                _non_empty_str(k) and _non_empty_str(v) and all(p.isdigit() for p in v.split("."))
+                for k, v in types_.items()
+            ), f"architectures[{arch_name}].mlx_vlm_model_types must map model_type to a version like 0.7.12"
+        if "llama_cpp_context" in cfg:
+            ctx = cfg["llama_cpp_context"]
+            assert isinstance(ctx, dict) and ctx and set(ctx) <= {"flash_attn", "swa_full"} and all(
+                isinstance(v, bool) for v in ctx.values()
+            ), f"architectures[{arch_name}].llama_cpp_context must map flash_attn/swa_full to booleans"
 
         missing = required_keys - set(cfg)
         assert not missing, f"architectures[{arch_name}] is missing required keys: {sorted(missing)}"

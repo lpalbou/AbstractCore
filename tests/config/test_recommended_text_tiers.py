@@ -614,6 +614,9 @@ def test_every_upstream_artifact_is_eight_bit_or_a_tier_or_a_reverified_id():
         "unsloth/LFM2.5-1.2B-Instruct-GGUF:Q4_K_M",
         "unsloth/LFM2.5-1.2B-Thinking-GGUF:Q4_K_M",
     }
+    # LFM3-1.7B (2026-11-30): sizes and revisions read from the Hugging Face API, and both builds
+    # run end to end through AbstractCore (MLX via mlx-vlm 0.7.12, GGUF via llama-cpp-python 0.3.38).
+    reverified |= {"LiquidAI/LFM3-1.7B-GGUF:Q4_K_M", "LiquidAI/LFM3-1.7B-MLX-4bit"}
     # GGUF builds for the curated rows that had none (backlog 0863, 2026-10-29): a host whose only
     # engine is llama.cpp is offered a build it runs. Every repo id, size and revision read from
     # the Hugging Face API (`?blobs=true`, the files the `*QUANT*.gguf` download pattern fetches).

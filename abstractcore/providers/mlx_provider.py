@@ -60,22 +60,11 @@ if TYPE_CHECKING:
 # (`MLXProvider._build_prompt`); read back into `metadata["prompt_renderer"]`.
 _RENDER_STATE = threading.local()
 
-# A template renders tool definitions when `tools` is used as a VARIABLE inside
-# a Jinja statement or expression -- not when the word appears in its text, a
-# comment or a string literal.
 import re as _re
 
-_JINJA_TAG = _re.compile(r"\{\{.*?\}\}|\{%.*?%\}", _re.S)
-_JINJA_COMMENT = _re.compile(r"\{#.*?#\}", _re.S)
-_JINJA_STRING = _re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", _re.S)
-_TOOLS_NAME = _re.compile(r"\btools\b")
-
-
-def _template_uses_tools(source: str) -> bool:
-    source = _JINJA_COMMENT.sub("", source or "")
-    return any(
-        _TOOLS_NAME.search(_JINJA_STRING.sub("", tag.group(0))) for tag in _JINJA_TAG.finditer(source)
-    )
+# Shared with the GGUF lane (huggingface_provider): one rule for "this chat template
+# renders `tools=` itself".
+from ..tools.handler import chat_template_renders_tools as _template_uses_tools
 
 
 class _SharedMLXModel:
@@ -134,6 +123,107 @@ def _installed_mlx_versions() -> str:
         except Exception:
             parts.append(f"{dist} (unknown)")
     return ", ".join(parts)
+
+
+def _declared_mlx_vlm_model_types() -> Dict[str, str]:
+    """model_type -> minimum mlx-vlm version, from `architecture_formats.json`
+    (`mlx_vlm_model_types` of each family): the types verified on real weights to load
+    through mlx-vlm when mlx-lm ships no module for them."""
+    from ..architectures import detection
+
+    detection._load_json_assets()
+    declared: Dict[str, str] = {}
+    for fmt in ((detection._architecture_formats or {}).get("architectures") or {}).values():
+        if isinstance(fmt, dict) and isinstance(fmt.get("mlx_vlm_model_types"), dict):
+            declared.update({str(k): str(v) for k, v in fmt["mlx_vlm_model_types"].items()})
+    return declared
+
+
+def _version_at_least(installed: str, floor: str) -> bool:
+    """`installed >= floor` for dotted release numbers (`0.7.12`, `0.7.2`): compared number by
+    number, the release part only (`0.7.12.dev1` counts as `0.7.12`)."""
+    def parts(v: str) -> Tuple[int, ...]:
+        out = []
+        for piece in str(v).split("."):
+            digits = ""
+            for ch in piece:
+                if not ch.isdigit():
+                    break
+                digits += ch
+            if not digits:
+                break
+            out.append(int(digits))
+        return tuple(out)
+
+    return parts(installed) >= parts(floor)
+
+
+class MlxVlmTooOldError(ImportError):
+    """A declared mlx-vlm-only model_type, and the installed mlx-vlm cannot load it."""
+
+
+def _mlx_vlm_only_model_type(config: Any) -> Optional[str]:
+    """The mlx-vlm model type of a checkpoint the installed mlx-lm cannot build, else None.
+
+    Read from the checkpoint's config.json (`model_type`, with each library's own
+    remapping), never from the model name, and only for a model_type the registry
+    declares verified on that lane (`_declared_mlx_vlm_model_types`): mlx-vlm ships
+    about 190 module names mlx-lm lacks (vision, image-generation, detection models
+    among them), and none of the others was run through this lane. None when mlx-lm
+    has the module (the ordinary lane wins, so an upstream mlx-lm release takes over
+    by itself), for an undeclared type (mlx-lm then raises its own "not supported"
+    error), or when the config names a `model_file` (code shipped in the model
+    repository, which AbstractCore never executes). A declared type with mlx-vlm
+    missing or older than its declared version raises `MlxVlmTooOldError` naming
+    both versions and the install command. An mlx-lm that cannot be inspected leaves
+    the decision to mlx-lm's own load.
+    """
+    import importlib.util
+
+    if not isinstance(config, dict) or config.get("model_file"):
+        return None
+    raw = str(config.get("model_type") or "").strip()
+    if not raw:
+        return None
+    floor = _declared_mlx_vlm_model_types().get(raw)
+    if floor is None:
+        return None
+    try:
+        from mlx_lm import utils as lm_utils
+
+        lm_type = raw
+        architectures = config.get("architectures") or ()
+        if isinstance(architectures, str):
+            architectures = (architectures,)
+        arch_remap = getattr(lm_utils, "MODEL_ARCHITECTURE_REMAPPING", {}) or {}
+        for architecture in architectures:
+            if (raw, architecture) in arch_remap:
+                lm_type = arch_remap[(raw, architecture)]
+                break
+        else:
+            lm_type = (getattr(lm_utils, "MODEL_REMAPPING", {}) or {}).get(raw, raw)
+        if importlib.util.find_spec(f"mlx_lm.models.{lm_type}") is not None:
+            return None
+    except (ImportError, ValueError, AttributeError):
+        return None
+    import importlib.metadata
+
+    try:
+        installed: Optional[str] = importlib.metadata.version("mlx-vlm")
+    except importlib.metadata.PackageNotFoundError:
+        installed = None
+    vlm_type = None
+    if installed is not None and _version_at_least(installed, floor):
+        from mlx_vlm.utils import get_model_type
+
+        vlm_type = get_model_type(config)
+    if not vlm_type or importlib.util.find_spec(f"mlx_vlm.models.{vlm_type}") is None:
+        raise MlxVlmTooOldError(
+            f"model_type {raw!r} has no module in the installed mlx-lm and loads through mlx-vlm "
+            f">= {floor}; installed: {('mlx-vlm ' + installed) if installed else 'no mlx-vlm'}. "
+            f'Fix with: pip install -U "abstractcore[apple]" (or pip install -U "mlx-vlm>={floor}")'
+        )
+    return str(vlm_type)
 
 
 def _mlx_model_sharing_enabled(kwargs: Optional[Dict[str, Any]] = None) -> bool:
@@ -2271,6 +2361,12 @@ class MLXProvider(BaseProvider):
             bos = str(getattr(getattr(self, "tokenizer", None), "bos_token", "") or "<bos>")
             if bos:
                 parts.append(bos)
+        elif include_bos and not prefilled:
+            # A format whose template opens with a BOS token (LFM3 `<|startoftext|>`)
+            # declares it; the tokenizers of such models add none on encode.
+            declared_bos = (arch_cfg or {}).get("bos_token")
+            if isinstance(declared_bos, str) and declared_bos:
+                parts.append(declared_bos)
 
         if base_system_prompt and "system" not in prefilled:
             if is_chatml:
@@ -2317,7 +2413,15 @@ class MLXProvider(BaseProvider):
             if is_chatml:
                 parts.append("<|im_start|>assistant\n")
                 if enable_thinking is False:
-                    parts.append("<think>\n\n</think>\n\n")
+                    # The marker the model's registry entry declares (Qwen
+                    # `<think>\n\n</think>\n\n`, LFM3 `<think></think>`).
+                    from ..architectures.thinking_controls import resolve_thinking_control_surfaces
+
+                    marker = resolve_thinking_control_surfaces(
+                        model_capabilities=getattr(self, "model_capabilities", None),
+                        architecture_format=arch_cfg,
+                    ).assistant_prefill_disable
+                    parts.append(marker if isinstance(marker, str) and marker else "<think>\n\n</think>\n\n")
             elif is_gemma_turn:
                 parts.append("<|turn>model\n")
             else:
@@ -4300,6 +4404,7 @@ class MLXProvider(BaseProvider):
             self._resolved_model_id = load_target
             # The architecture NAME for native-lane error text (the checkpoint's
             # own `model_type`), so a Qwen3.5 model is never told it is "Qwen4".
+            _cfg = None
             try:
                 _cfg = json.loads((Path(load_target) / "config.json").read_text(encoding="utf-8"))
                 self._native_model_type = str(_cfg.get("model_type") or "") or None if isinstance(_cfg, dict) else None
@@ -4411,13 +4516,24 @@ class MLXProvider(BaseProvider):
             mtp_plan = self._plan_mtp_lane(load_target)
             if mtp_plan is not None and self._enter_mtp_lane(load_target, mtp_plan):
                 return
-            if self._mlx_batching or mtp_keys:
-                why = (
-                    f"its weights carry {len(mtp_keys)} MTP tensor(s) (`mtp.` keys), and mlx-lm "
-                    "mis-converts such checkpoints (garbage output), so it loads only through mlx-vlm"
-                    if mtp_keys
-                    else "native MLX batching (mlx_batching=True) runs through mlx-vlm"
-                )
+            # A model_type the installed mlx-lm has no module for, but mlx-vlm has
+            # (LFM3: no mlx-lm release ships `lfm3`; mlx-vlm >= 0.7.12 loads it). Decided
+            # from config.json, never from the name; once mlx-lm ships the module the
+            # ordinary mlx-lm lane wins again.
+            vlm_only_type = _mlx_vlm_only_model_type(_cfg)
+            if self._mlx_batching or mtp_keys or vlm_only_type:
+                if mtp_keys:
+                    why = (
+                        f"its weights carry {len(mtp_keys)} MTP tensor(s) (`mtp.` keys), and mlx-lm "
+                        "mis-converts such checkpoints (garbage output), so it loads only through mlx-vlm"
+                    )
+                elif vlm_only_type:
+                    why = (
+                        f"its model_type {vlm_only_type!r} has no module in the installed mlx-lm "
+                        "and one in mlx-vlm, so it loads through mlx-vlm"
+                    )
+                else:
+                    why = "native MLX batching (mlx_batching=True) runs through mlx-vlm"
                 self._enter_mtp_lane(load_target, {"drafter": None, "block_size": None, "why": why})
                 if mtp_keys:
                     self.logger.info(
@@ -4512,7 +4628,7 @@ class MLXProvider(BaseProvider):
             raise ImportError(
                 f"{e}\n"
                 f"Installed MLX stack: {_installed_mlx_versions()} "
-                f"(AbstractCore requires mlx>=0.32.2, mlx-lm>=0.31.3, mlx-vlm>=0.7.1). "
+                f"(AbstractCore requires mlx>=0.32.2, mlx-lm>=0.31.3, mlx-vlm>=0.7.12). "
                 f"Fix with: pip install -U \"abstractcore[apple]\""
             ) from e
         except InvalidRequestError:
@@ -5035,6 +5151,12 @@ class MLXProvider(BaseProvider):
         """
         names = ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty",
                  "repetition_context_size", "presence_context_size", "frequency_context_size", "logit_bias")
+        if kwargs.get("repetition_penalty") is None:
+            # The model card's repetition penalty (registry `inference_parameters.repeat_penalty`,
+            # e.g. LFM3 1.1) is a default like its temperature; a caller's value wins.
+            declared = self._metadata_generation_default("repeat_penalty", None)
+            if declared is not None:
+                kwargs = {**kwargs, "repetition_penalty": declared}
         self._native_sampling_kwargs = {k: kwargs[k] for k in names if k in kwargs}
         neutral = {"repetition_penalty": (None, 1, 1.0), "presence_penalty": (None, 0, 0.0),
                    "frequency_penalty": (None, 0, 0.0), "logit_bias": (None, {})}
@@ -6721,7 +6843,9 @@ class MLXProvider(BaseProvider):
                     if scheduled:
                         # Base strips tool-call markup before appending results;
                         # slicing by the ORIGINAL text length truncates results.
-                        cleaned = self.tool_handler.parse_response(collected_content, mode="prompted").content or ""
+                        cleaned = self.tool_handler.parse_response(
+                            collected_content, mode="prompted", tool_names=self._offered_tool_names(tools)
+                        ).content or ""
                         if not final_response.content.startswith(cleaned):
                             raise ProviderAPIError("Tool execution returned a response without its parsed content prefix")
                         result_text = final_response.content[len(cleaned):]

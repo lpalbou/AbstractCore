@@ -721,6 +721,9 @@ def format_messages(messages: List[Dict[str, str]], architecture: str) -> str:
         return "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
 
     formatted_parts = []
+    bos = arch_format.get("bos_token")
+    if isinstance(bos, str) and bos:
+        formatted_parts.append(bos)
 
     for msg in messages:
         role = msg["role"]

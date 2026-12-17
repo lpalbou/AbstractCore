@@ -146,12 +146,14 @@ abstractcore-deepsearch = "abstractcore.apps.deepsearch:main"
 # sighted Qwen3.x checkpoints without mlx-vlm accepts images and silently drops
 # them (`mlx_vlm_not_installed`), and the model describes screenshots it never
 # received. mlx-vlm 0.7.1 provides Qwen4-Exp, embedded MTP and native recurrent
-# APC; MLX 0.32.2 is the tested execution floor for that graph.
+# APC; MLX 0.32.2 is the tested execution floor for that graph. mlx-vlm 0.7.12 is
+# the floor because it loads LFM3 (no mlx-lm release does) with the reasoning-leak
+# fix of 0.7.12; it requires mlx>=0.32.4 and transformers>=5.14.0 itself.
 apple = [
     # MLX text + vision provider.
     "mlx>=0.32.2,<1.0.0",
     "mlx-lm>=0.31.3,<1.0.0",
-    "mlx-vlm>=0.7.1,<0.8.0",  # image input and native MTP
+    "mlx-vlm>=0.7.12,<0.8.0",  # image input, native MTP, and model types mlx-lm lacks (LFM3: 0.7.12)
     "outlines>=0.1.0",  # native structured output
     # HuggingFace provider (transformers / GGUF via llama.cpp) and local embeddings.
     # Pins stay aligned with abstractvoice[all-apple] and abstractvision[all-apple]
@@ -283,7 +285,7 @@ all = [
     "omnivoice>=0.1.5",
     "mlx>=0.32.2,<1.0.0",
     "mlx-lm>=0.31.3,<1.0.0",
-    "mlx-vlm>=0.7.1,<0.8.0",
+    "mlx-vlm>=0.7.12,<0.8.0",
     "vllm>=0.6.0,<1.0.0",
 ]
 mlx-bench = ["matplotlib>=3.8.0,<4.0.0"]

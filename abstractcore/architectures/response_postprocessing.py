@@ -222,7 +222,9 @@ class IncrementalThinkingTagStripper:
       matching `strip_thinking_tags()` behavior (#TRUNCATION labeled).
     """
 
-    def __init__(self, *, start_tag: str, end_tag: str, assume_visible_start: bool = False) -> None:
+    def __init__(
+        self, *, start_tag: str, end_tag: str, assume_visible_start: bool = False, strip_stray_close: bool = False
+    ) -> None:
         if not isinstance(start_tag, str) or not start_tag:
             raise ValueError("start_tag must be a non-empty string")
         if not isinstance(end_tag, str) or not end_tag:
@@ -233,6 +235,19 @@ class IncrementalThinkingTagStripper:
 
         self._buffer = ""
         self._state: str = "visible" if assume_visible_start else "searching"  # searching|visible|thinking
+        # Thinking was switched off, yet some models (LFM3-1.7B) still reason in the
+        # answer and then write a closing tag they were never given an opening for.
+        # The text before it has already streamed as content and cannot be taken back;
+        # the stray tag itself is markup and never part of the answer. Only ONE closing
+        # tag is the format's (the end of the reasoning, the boundary the non-streamed
+        # path splits on); a later `</think>` is the answer's own text. (Neither the text
+        # nor the token id tells a first mention in prose apart: LFM3's `</think>` is an
+        # added token, produced for the literal string too.)
+        # Only for a model whose registry entry declares the leak
+        # (`thinking_off_leaks_close_tag`: LFM3-1.7B, LFM3-VL); any other model's answer
+        # keeps every character.
+        self._stray_close_possible = bool(assume_visible_start and strip_stray_close)
+        self.stray_close_tags = 0
         self._current_reasoning_parts: list[str] = []
         self._reasoning_blocks: list[str] = []
         # Reasoning identified since the last `take_reasoning_delta()`: streamed
@@ -365,8 +380,22 @@ class IncrementalThinkingTagStripper:
 
             if self._state == "visible":
                 start_idx = self._buffer.find(self._start_tag)
+                if self._stray_close_possible:
+                    end_idx = self._buffer.find(self._end_tag)
+                    if end_idx != -1 and (start_idx == -1 or end_idx < start_idx):
+                        self._add_visible(out_parts, self._buffer[:end_idx])
+                        self._buffer = self._buffer[end_idx + len(self._end_tag) :]
+                        self.stray_close_tags += 1
+                        self._stray_close_possible = False
+                        _logger.warning(
+                            "#THINKING-LEAK: the model closed a thinking block with thinking off; "
+                            "the text before the stray closing tag was streamed as content"
+                        )
+                        continue
                 if start_idx == -1:
                     keep = self._suffix_prefix_len(self._buffer, self._start_tag)
+                    if self._stray_close_possible:
+                        keep = max(keep, self._suffix_prefix_len(self._buffer, self._end_tag))
                     if keep:
                         self._add_visible(out_parts, self._buffer[:-keep])
                         self._buffer = self._buffer[-keep:]
@@ -381,6 +410,7 @@ class IncrementalThinkingTagStripper:
                 self._buffer = self._buffer[start_idx + len(self._start_tag) :]
                 self._state = "thinking"
                 self._seen_block = True
+                self._stray_close_possible = False
                 self._current_reasoning_parts = []
                 continue
 
@@ -501,6 +531,7 @@ def maybe_create_incremental_thinking_tag_stripper(
     architecture_format: Optional[Mapping[str, Any]] = None,
     model_capabilities: Optional[Mapping[str, Any]] = None,
     assume_visible_start: bool = False,
+    strip_stray_close: bool = False,
 ) -> Optional[IncrementalThinkingTagStripper]:
     """Return an incremental thinking-tag stripper when configured via assets.
 
@@ -520,6 +551,7 @@ def maybe_create_incremental_thinking_tag_stripper(
             start_tag=start_tag,
             end_tag=end_tag,
             assume_visible_start=assume_visible_start,
+            strip_stray_close=strip_stray_close,
         )
     except Exception:
         return None

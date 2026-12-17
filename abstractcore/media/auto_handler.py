@@ -11,8 +11,8 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from .base import BaseMediaHandler
-from .types import MediaContent, MediaType, ContentFormat, detect_media_type
+from .base import BaseMediaHandler, MediaProcessingError, UnsupportedMediaTypeError
+from .types import MediaContent, MediaType, ContentFormat, detect_media_type, is_text_file
 from .processors import ImageProcessor, TextProcessor, PDFProcessor, OfficeProcessor, AudioProcessor, VideoProcessor
 from ..exceptions import UnsupportedFeatureError
 
@@ -190,16 +190,15 @@ class AutoMediaHandler(BaseMediaHandler):
 
             # Office documents
             elif file_extension in {'.docx', '.xlsx', '.pptx'}:
-                if self._available_processors.get('office', False):
-                    return self._get_office_processor()
-                else:
-                    self.logger.warning(f"Office document processing requested but unstructured library not available for {file_extension}")
-                    # Fall back to text processor (limited functionality)
-                    return self._get_text_processor()
+                # Without its library the OfficeProcessor raises its own install hint;
+                # the text reader would hand the model the zip archive's bytes.
+                return self._get_office_processor()
 
-            # Text-based documents
-            else:
+            # Text-based documents (e.g. .rtf); a binary file of a type AbstractCore has
+            # no reader for (.doc, .xls, .zip, .bin...) has none.
+            elif is_text_file(file_path):
                 return self._get_text_processor()
+            return None
 
         # Handle audio
         elif media_type == MediaType.AUDIO:
@@ -242,54 +241,29 @@ class AutoMediaHandler(BaseMediaHandler):
         # Select the appropriate processor
         processor = self._select_processor(file_path, media_type)
 
+        # A file that cannot be read is an error naming the file, its kind and the cause,
+        # never a `[Document: name]` placeholder sent to the model as if it were the content.
         if processor is None:
-            # Create a basic text representation as fallback
-            return self._create_fallback_content(file_path, media_type)
-
-        # Delegate to the selected processor
+            raise UnsupportedMediaTypeError(
+                f"Cannot read {media_type.value} file '{file_path.name}': {self._no_reader_cause(file_path, media_type)}"
+                + (". Remove it, or attach a text or PDF version" if media_type == MediaType.DOCUMENT else "")
+            )
         try:
             return processor._process_internal(file_path, media_type, **kwargs)
         except Exception as e:
-            self.logger.error(f"Processor {processor.__class__.__name__} failed for {file_path}: {e}")
-            # Fall back to basic content creation
-            return self._create_fallback_content(file_path, media_type)
+            raise MediaProcessingError(
+                f"Cannot read {media_type.value} file '{file_path.name}': {e}. "
+                "Attach a valid copy (or a text or PDF version), or remove it"
+            ) from e
 
-    def _create_fallback_content(self, file_path: Path, media_type: MediaType) -> MediaContent:
-        """
-        Create fallback content when processors are not available.
-
-        Args:
-            file_path: Path to the file
-            media_type: Media type
-
-        Returns:
-            Basic MediaContent object
-        """
-        file_extension = file_path.suffix.lower()
-
-        # Try to read as text for document types
-        if media_type == MediaType.DOCUMENT and file_extension in {'.txt', '.md', '.csv', '.tsv'}:
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                content_format = ContentFormat.TEXT
-            except Exception:
-                content = f"[Unable to read file: {file_path.name}]"
-                content_format = ContentFormat.TEXT
-        else:
-            # For other types, create a placeholder
-            content = f"[{media_type.value.title()}: {file_path.name}]"
-            content_format = ContentFormat.TEXT
-
-        return self._create_media_content(
-            content=content,
-            file_path=file_path,
-            media_type=media_type,
-            content_format=content_format,
-            mime_type="auto",
-            fallback_processing=True,
-            available_processors=list(self._available_processors.keys())
-        )
+    def _no_reader_cause(self, file_path: Path, media_type: MediaType) -> str:
+        """Why no processor serves this file (see `_select_processor`)."""
+        if media_type == MediaType.IMAGE:
+            return "the image reader (Pillow) is not installed: pip install -U abstractcore"
+        if media_type == MediaType.DOCUMENT:
+            ext = file_path.suffix.lower() or "(no extension)"
+            return f"AbstractCore has no reader for binary {ext} files"
+        return f"AbstractCore has no reader for {media_type.value} files"
 
     def _should_apply_compression(self, file_path: Path, media_type: MediaType,
                                 provider: str, model: str, glyph_compression: str) -> bool:

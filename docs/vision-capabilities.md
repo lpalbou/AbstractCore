@@ -52,7 +52,7 @@ abstractcore --set-video-sampling-strategy keyframes
 
 Qwen3.8-Flash-Next (`qwen4_exp`) uses the full native MLX vision graph, including
 image input with embedded MTP and selectable draft depth. It requires MLX ≥0.32.2
-and mlx-vlm ≥0.7.1; see [native MTP setup](speculative-decoding.md#qwen38-flash-next-on-native-mlx).
+and mlx-vlm ≥0.7.12; see [native MTP setup](speculative-decoding.md#qwen38-flash-next-on-native-mlx).
 Its native path accepts multiple images and records measured expanded image
 tokens in `metadata["media_delivered"]`. Qwen3.8-27B also uses native vision when
 loaded with its separate MTP head or the scheduled native runtime. See

@@ -1,0 +1,813 @@
+{
+ "_source": "Prompts rendered by the official LFM3-1.7B chat templates for the cases of tests/providers/test_lfm3_prompt_parity_unit.py, and the inputs AbstractCore hands each lane's renderer. Templates (read from the local Hugging Face cache, not copied): GGUF embedded template sha256 f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818, MLX chat_template.jinja sha256 306497f109439afcfa248f4ef5800601de24942e2981d632ae63fc5c070ceb12. Regenerate: python tests/providers/test_lfm3_prompt_parity_unit.py --regenerate",
+ "cases": {
+  "multi_turn": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nMy name is Ada and I keep three cats. Name a fourth?<|im_end|>\n<|im_start|>assistant\n<think></think>How about Juniper?<|im_end|>\n<|im_start|>user\nHow many cats will I have, and what is my name?<|im_end|>\n<|im_start|>assistant\n<think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nMy name is Ada and I keep three cats. Name a fourth?<|im_end|>\n<|im_start|>assistant\n<think></think>How about Juniper?<|im_end|>\n<|im_start|>user\nHow many cats will I have, and what is my name?<|im_end|>\n<|im_start|>assistant\n<think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "My name is Ada and I keep three cats. Name a fourth?"
+     },
+     {
+      "role": "assistant",
+      "content": "How about Juniper?"
+     },
+     {
+      "role": "user",
+      "content": "How many cats will I have, and what is my name?"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "My name is Ada and I keep three cats. Name a fourth?"
+     },
+     {
+      "role": "assistant",
+      "content": "How about Juniper?"
+     },
+     {
+      "role": "user",
+      "content": "How many cats will I have, and what is my name?"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   }
+  },
+  "no_system_tools": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   }
+  },
+  "system_user_default": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   }
+  },
+  "thinking_off": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": false,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": false,
+    "add_generation_prompt": true
+   }
+  },
+  "thinking_on": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": true,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": null,
+    "enable_thinking": true,
+    "add_generation_prompt": true
+   }
+  },
+  "tool_results": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n\n<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}\n</tool_response><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n\n<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}\n</tool_response><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_0",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Tokyo"
+         }
+        }
+       },
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_time",
+         "arguments": {
+          "timezone": "Asia/Tokyo"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_0",
+      "name": "get_weather",
+      "content": "{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "name": "get_time",
+      "content": "{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Tokyo"
+         }
+        },
+        "id": "call_0"
+       },
+       {
+        "type": "function",
+        "function": {
+         "name": "get_time",
+         "arguments": {
+          "timezone": "Asia/Tokyo"
+         }
+        },
+        "id": "call_1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}",
+      "tool_call_id": "call_0",
+      "name": "get_weather"
+     },
+     {
+      "role": "tool",
+      "content": "{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}",
+      "tool_call_id": "call_1",
+      "name": "get_time"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   }
+  },
+  "tool_results_thinking_off": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n\n<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}\n</tool_response><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n\n<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}\n</tool_response><|im_end|>\n<|im_start|>tool\n<tool_response>\n{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_0",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Tokyo"
+         }
+        }
+       },
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_time",
+         "arguments": {
+          "timezone": "Asia/Tokyo"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_0",
+      "name": "get_weather",
+      "content": "{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "name": "get_time",
+      "content": "{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Tokyo"
+         }
+        },
+        "id": "call_0"
+       },
+       {
+        "type": "function",
+        "function": {
+         "name": "get_time",
+         "arguments": {
+          "timezone": "Asia/Tokyo"
+         }
+        },
+        "id": "call_1"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "content": "{\"city\": \"Tokyo\", \"temperature\": 14, \"unit\": \"celsius\", \"sky\": \"light rain\"}",
+      "tool_call_id": "call_0",
+      "name": "get_weather"
+     },
+     {
+      "role": "tool",
+      "content": "{\"timezone\": \"Asia/Tokyo\", \"time\": \"06:42\"}",
+      "tool_call_id": "call_1",
+      "name": "get_time"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false,
+    "add_generation_prompt": true
+   }
+  },
+  "tools_ask": {
+   "gguf_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "mlx_prompt": "<|startoftext|><|im_start|>system\nYou are a concise assistant. Answer in plain sentences.\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"default\": \"celsius\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get the current local time in an IANA time zone.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\", \"description\": \"IANA zone, e.g. Europe/Paris\"}}, \"required\": [\"timezone\"]}}\n</tools><|im_end|>\n<|im_start|>user\nWhat is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "gguf_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   },
+   "mlx_inputs": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a concise assistant. Answer in plain sentences."
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Tokyo, and what time is it there (Asia/Tokyo)? Use the tools."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "default": "celsius"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "description": "Get the current local time in an IANA time zone.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. Europe/Paris"
+         }
+        },
+        "required": [
+         "timezone"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": null,
+    "add_generation_prompt": true
+   }
+  }
+ }
+}

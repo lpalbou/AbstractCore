@@ -12507,18 +12507,26 @@
     },
     "lfm3-1.7b": {
       "canonical_name": "lfm3-1.7b",
+      "gguf_template_tools": true,
+      "thinking_off_leaks_close_tag": true,
       "aliases": [
         "LiquidAI/LFM3-1.7B",
         "LiquidAI/LFM3-1.7B-GGUF",
         "lmstudio-community/LFM3-1.7B-GGUF",
         "LiquidAI/LFM3-1.7B-MLX-4bit",
-        "LiquidAI/LFM3-1.7B-MLX-8bit"
+        "LiquidAI/LFM3-1.7B-MLX-5bit",
+        "LiquidAI/LFM3-1.7B-MLX-6bit",
+        "LiquidAI/LFM3-1.7B-MLX-8bit",
+        "LiquidAI/LFM3-1.7B-MLX-bf16",
+        "LiquidAI/LFM3-1.7B-FP8",
+        "LiquidAI/LFM3-1.7B-NVFP4",
+        "LiquidAI/LFM3-1.7B-ONNX"
       ],
       "max_tokens": 262144,
       "max_output_tokens": null,
       "tool_support": "native",
       "structured_output": "prompted",
-      "parallel_tools": false,
+      "parallel_tools": true,
       "max_tools": -1,
       "vision_support": false,
       "audio_support": false,
@@ -12535,19 +12543,27 @@
           "text"
         ]
       },
-      "notes": "Text-only tri-hybrid LFM3: 13 short-convolution, 5 sliding-attention and 6 full-attention layers. Its chat template supports enable_thinking and Qwen3-Coder XML tool calls. This is the post-trained text model, not the Base, VL, Audio or Omni checkpoint.",
-      "source": "https://huggingface.co/LiquidAI/LFM3-1.7B model card, config.json and chat_template.jinja, accessed 2026-10-30.",
+      "notes": "Text-only tri-hybrid LFM3: 13 short-convolution, 5 sliding-attention (256-token window) and 6 full-attention layers, so only the 6 full-attention layers keep a whole-context cache (12,288 bytes per token in bf16, measured on MLX). Reasoning is on by default: the chat template opens <think> in the generation prompt; enable_thinking=False writes an empty <think></think> instead. Qwen3-Coder XML tool calls (<tool_call><function=...><parameter=...>), several calls in one reply. Card sampling (generation_config.json): temperature 0.1, top_k 50, repetition_penalty 1.1, no top_p (1.0). With thinking off the model still reasons in its answer on harder prompts (sometimes followed by a stray </think>, or a <think> block it opens itself); Core reports that text as reasoning, never as the answer and never discarded. The card does not recommend it for agentic coding or complex multi-step reasoning. This is the post-trained text model, not the Base, VL, Audio or Omni checkpoint. Loads on mlx-vlm >= 0.7.12 (no mlx-lm release has lfm3; 0.7.11 has the module but leaks the reasoning into the answer) and llama-cpp-python >= 0.3.38.",
+      "source": "https://huggingface.co/LiquidAI/LFM3-1.7B model card, config.json, generation_config.json and chat_template.jinja (accessed 2026-11-30); LiquidAI/LFM3-1.7B-GGUF metadata (general.sampling.*); real runs on mlx-vlm 0.7.12 and llama-cpp-python 0.3.38, 2026-11-30 (two tool calls in one reply on both engines).",
       "thinking_tags": [
         "<think>",
         "</think>"
       ],
       "thinking_control": {
-        "template_kwarg": "enable_thinking"
+        "template_kwarg": "enable_thinking",
+        "assistant_prefill_disable": "<think></think>"
+      },
+      "inference_parameters": {
+        "temperature": 0.1,
+        "top_p": 1.0,
+        "top_k": 50,
+        "repeat_penalty": 1.1
       },
       "license": "lfm1.0"
     },
     "lfm3-vl-2b": {
       "canonical_name": "lfm3-vl-2b",
+      "thinking_off_leaks_close_tag": true,
       "aliases": [
         "LiquidAI/LFM3-VL-2B",
         "LiquidAI/LFM3-VL-2B-GGUF",
@@ -12592,7 +12608,8 @@
         "</think>"
       ],
       "thinking_control": {
-        "template_kwarg": "enable_thinking"
+        "template_kwarg": "enable_thinking",
+        "assistant_prefill_disable": "<think></think>"
       },
       "license": "lfm1.0",
       "inference_parameters": {

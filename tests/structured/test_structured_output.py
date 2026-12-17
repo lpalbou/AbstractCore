@@ -152,6 +152,24 @@ class TestStructuredOutputHandler:
         assert handler._has_native_support(TestProviderNative()) is True
         assert handler._has_native_support(TestProviderPrompted()) is False
 
+    def test_mlx_vlm_lane_is_not_native(self):
+        """Outlines constrains the MLX provider's mlx-lm lane only. On the mlx-vlm lane (LFM3,
+        Qwen4-Exp, MTP checkpoints) a "native" attempt was an unconstrained generation without
+        the schema, so every structured request generated twice (2026-11-30)."""
+        pytest.importorskip("outlines")
+        handler = StructuredOutputHandler()
+
+        class MLXProvider:  # the handler keys on the provider class name
+            def __init__(self, processor, method="auto"):
+                self._mtp_processor = processor
+                self.structured_output_method = method
+
+        assert handler._has_native_support(MLXProvider(None)) is True
+        assert handler._has_native_support(MLXProvider(object())) is False
+        # An explicit native_outlines is never switched to prompted in silence: it reaches the
+        # provider, whose mlx-vlm lane refuses it ("does not support Outlines' mlx-lm adapter").
+        assert handler._has_native_support(MLXProvider(object(), "native_outlines")) is True
+
     def test_create_schema_prompt(self):
         """Test schema prompt generation."""
         handler = StructuredOutputHandler()

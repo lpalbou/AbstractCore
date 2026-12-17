@@ -121,6 +121,7 @@ from ..exceptions import (
     AuthenticationError,
     RateLimitError,
     InvalidRequestError,
+    UnsupportedFeatureError,
     format_model_error,
 )
 from ..tools import UniversalToolHandler, merge_tools_into_system
@@ -702,6 +703,17 @@ class OpenAICompatibleProvider(BaseProvider):
         return None
 
     @staticmethod
+    def _extract_error_code(response: Optional[httpx.Response]) -> Optional[str]:
+        """The `error.code` of an OpenAI-shaped error body, if any."""
+        try:
+            data = response.json() if response is not None else None
+        except Exception:
+            return None
+        err = data.get("error") if isinstance(data, dict) else None
+        code = err.get("code") if isinstance(err, dict) else None
+        return code if isinstance(code, str) else None
+
+    @staticmethod
     def _extract_retry_after_s(response: Optional[httpx.Response]) -> Optional[float]:
         """Parse the `Retry-After` header (seconds or HTTP-date) into seconds, if present.
 
@@ -755,6 +767,10 @@ class OpenAICompatibleProvider(BaseProvider):
         msg = f"{prefix}: {detail}" if detail else prefix
 
         status = int(status_code)
+        if status == 400 and self._extract_error_code(response) == "unsupported_feature":
+            # AbstractCore's server: the route or model cannot carry this request (an attachment,
+            # a feature). The same typed, non-retried error as the stream's refusal event.
+            raise UnsupportedFeatureError(f"{self.PROVIDER_DISPLAY_NAME} refused the request: {detail}")
         if status in (401, 403):
             raise AuthenticationError(msg, status_code=status)
         if status == 429:
@@ -1097,20 +1113,11 @@ class OpenAICompatibleProvider(BaseProvider):
                         chat_messages[-1] = multimodal_message
                     else:
                         chat_messages.append(multimodal_message)
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                if user_message_text:
-                    chat_messages.append({
-                        "role": "user",
-                        "content": user_message_text
-                    })
             except Exception as e:
-                self.logger.warning(f"Failed to process media content: {e}")
-                if user_message_text:
-                    chat_messages.append({
-                        "role": "user",
-                        "content": user_message_text
-                    })
+                # Never the text alone: images and audio vanished here without a word.
+                raise self._media_not_delivered(
+                    media, route=f"OpenAI-compatible chat API at {self.base_url}", cause=e
+                ) from e
 
         # Add prompt as separate message if provided (for backward compatibility)
         elif prompt and prompt.strip():
@@ -1681,6 +1688,17 @@ class OpenAICompatibleProvider(BaseProvider):
         message = self._stream_error_event_detail(chunk)
         if message is None:
             return
+        err = chunk.get("error") if isinstance(chunk, dict) else None
+        if isinstance(err, dict) and err.get("type") == "invalid_request_error":
+            # AbstractCore's own server types a streamed refusal with one of its two codes (the
+            # provider is called on the stream's own thread, so the refusal is an event, not a
+            # 400): the same error, not retried, as the 400 of the same request. Any other
+            # server's event keeps the 2.41.0 handling below.
+            label = self.PROVIDER_DISPLAY_NAME
+            if err.get("code") == "unsupported_feature":
+                raise UnsupportedFeatureError(f"{label} refused the request: {message}")
+            if err.get("code") == "invalid_request":
+                raise InvalidRequestError(f"{label} API error (400): {message}", status_code=400)
         raise ProviderAPIError(
             f"{self.__class__.__name__.replace('Provider', '')} stream failed mid-generation: {message}"
         )
@@ -1742,14 +1760,10 @@ class OpenAICompatibleProvider(BaseProvider):
                         chat_messages[-1] = multimodal_message
                     else:
                         chat_messages.append(multimodal_message)
-            except ImportError:
-                self.logger.warning("Media processing not available. Install with: pip install -U abstractcore")
-                if user_message_text:
-                    chat_messages.append({"role": "user", "content": user_message_text})
             except Exception as e:
-                self.logger.warning(f"Failed to process media content: {e}")
-                if user_message_text:
-                    chat_messages.append({"role": "user", "content": user_message_text})
+                raise self._media_not_delivered(
+                    media, route=f"OpenAI-compatible chat API at {self.base_url}", cause=e
+                ) from e
 
         # Add prompt as separate message if provided
         elif prompt and prompt.strip():
