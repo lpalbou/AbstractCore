@@ -2594,17 +2594,35 @@ class _MusicFacade:
         """`(backend, selection, call_kwargs)` for one music call (`CapabilityRegistry.select`).
 
         The request names its backend with `provider` or its synonym `backend` (two naming
-        different backends are refused) and its model with `model` (aliases `model_id`,
-        `music_model_id`); `stored_route` is the `output.music` route the call inherited
-        (`StoredRoute`, passed by `generate(output=...)`). The backend is called with the
-        selected model only (or none): no other selector or model reaches it.
+        different backends are refused) and its model with `model` or its synonym `model_id`
+        (two naming different models are refused); `stored_route` is the `output.music` route
+        the call inherited (`StoredRoute`, passed by `generate(output=...)`). The host's own
+        configuration keys (`music_model_id`, `music_duration_s`, any `music_*`) are refused
+        as request fields, never forwarded. The backend is called with the selected model only
+        (or none): no other selector or model reaches it.
         """
         selectors = request_selectors(self._registry, "music", kwargs, synonyms=("provider", "backend"))
-        model = None
-        for key in _MODEL_KEYS:
-            if kwargs.get(key) not in (None, ""):
-                model = kwargs[key]
-                break
+        for key, value in kwargs.items():
+            if isinstance(key, str) and key.startswith("music_") and key not in _ROUTING_KEYS and value not in (None, ""):
+                field = "model" if key == "music_model_id" else key[len("music_"):]
+                raise selection_refusal(
+                    "music",
+                    f"`{key}` is the host's configuration key, not a music request field: set it on the host "
+                    f"(create_llm(..., {key}=...) or the server's capability config), or send the request field `{field}`.",
+                    named_by=NAMED_BY_REQUEST,
+                    named_by_source=key,
+                )
+        named_models = {key: kwargs[key] for key in _MODEL_KEYS if kwargs.get(key) not in (None, "")}
+        if len({str(v) for v in named_models.values()}) > 1:
+            raise selection_refusal(
+                "music",
+                "The request names two music models: "
+                + " and ".join(f"{key}={value!r}" for key, value in named_models.items())
+                + ". Name one.",
+                named_by=NAMED_BY_REQUEST,
+                named_by_source="/".join(named_models),
+            )
+        model = next(iter(named_models.values()), None)
         route = _stored_route(stored_route, "music")
         selection = self._registry.select("music", backend=selectors, model=model, route_backend=route.provider, route_model=route.model)
         backend = self._registry._get_instance_for_backend_id("music", selection.backend_id)
@@ -2627,15 +2645,13 @@ class _MusicFacade:
         `requested_model` the model it was handed (None: its own default).
         """
         normalized_task = str(task or kwargs.pop("operation", "") or "text_to_music").strip().lower()
-        normalized_task = normalized_task.replace("-", "_")
-        if normalized_task in {"", "music", "song", "t2m"}:
-            normalized_task = "text_to_music"
-        if normalized_task not in {"text_to_music", "music_generation", "lyrics_to_music", "text_to_audio"}:
-            raise CapabilityUnavailableError(
-                capability="music",
-                reason=f"Unsupported music generation task: {normalized_task!r}.",
-                install_hint=self._registry._default_install_hint("music"),
-                details={"backend_id": self.backend_id, "task": normalized_task},
+        normalized_task = MUSIC_TASKS.get(normalized_task.replace("-", "_"))
+        if normalized_task is None:
+            raise selection_refusal(
+                "music",
+                f"Unsupported music task {task!r}: use text_to_music, lyrics_to_music or text_to_audio.",
+                named_by=NAMED_BY_REQUEST,
+                named_by_source="task",
             )
         backend, selection, call_kwargs = self._route(kwargs, stored_route)
         method = getattr(backend, "generate", None)
@@ -2667,7 +2683,23 @@ def _stored_route(value: Any, capability: str) -> StoredRoute:
     return value
 
 
-_MODEL_KEYS = ("model", "model_id", "music_model_id")
+_MODEL_KEYS = ("model", "model_id")
+#: The music tasks a request may name (the host's vocabulary and its aliases) -> the task
+#: handed to the backend. Anything else is refused by name.
+MUSIC_TASKS = {
+    "": "text_to_music",
+    "music": "text_to_music",
+    "song": "text_to_music",
+    "t2m": "text_to_music",
+    "music_generation": "text_to_music",
+    "text_to_music": "text_to_music",
+    "lyrics_to_music": "lyrics_to_music",
+    "sound": "text_to_audio",
+    "sfx": "text_to_audio",
+    "sound_generation": "text_to_audio",
+    "audio_generation": "text_to_audio",
+    "text_to_audio": "text_to_audio",
+}
 #: Request keywords that name a backend or the host's own setting: resolved or refused,
 #: never handed to a backend.
 _ROUTING_KEYS = ("provider", "backend", "music_backend", "scene3d_backend", "backend_id", "provider_id", "engine")

@@ -324,21 +324,32 @@ IGNORED_MUSIC_ENV_VARS = (
 )
 
 
+#: Request body keys that configure how a backend is LOADED (the host's `music_*` keys), not
+#: what it generates: they select the capability core for the request
+#: (`_music_capability_core_for_request`) and are not forwarded as request fields.
+_MUSIC_LOAD_TIME_CONFIG = {
+    "device": "music_device",
+    "torch_dtype": "music_torch_dtype",
+    "pipeline_class": "music_pipeline_class",
+    "revision": "music_revision",
+}
+
+
 def ignored_music_environment() -> List[str]:
     """The music behaviour variables set in this process's environment, which nothing reads."""
     return [name for name in IGNORED_MUSIC_ENV_VARS if str(os.getenv(name) or "").strip()]
 
 
-# Route-option name → plugin config key, per modality. The capability-defaults
+# Route-option name → plugin config key, for the voice routes. The capability-defaults
 # schema names options in operator vocabulary (`voice`, `language`); the
 # plugin reads different keys. Anything not here that isn't already a
 # voice_*/music_* key is passed through with a warning (adversary finding).
+# The output.music route is not mapped into host keys (see `_apply` below): its options
+# travel as request fields, so a host key (`music_*`) among them is refused.
 _ROUTE_OPTION_TRANSLATIONS = {
     ("voice", "language"): "voice_language",
     ("voice", "voice"): "voice_default_voice_id",
     ("voice", "delivery_mode"): "voice_tts_delivery_mode",
-    ("music", "duration_s"): "music_duration_s",
-    ("music", "guidance_scale"): "music_guidance_scale",
 }
 # Reverse map for operator-facing warnings (name the ENV VAR, not the kwarg).
 _KWARG_TO_ENV = None  # built lazily below from _CAPABILITY_ENV_MAP
@@ -934,10 +945,26 @@ def refusal_http_exception(exc: BaseException, message: str) -> Optional[HTTPExc
     )
 
 
+def dependency_missing(exc: Optional[BaseException]) -> bool:
+    """True when `exc` or an exception on its explicit cause chain says a runtime the
+    plugin needs is not installed (`dependency_missing` is exactly True: AbstractMusic's
+    `OptionalDependencyMissingError`). The server answers 501, as for a backend that is not
+    part of this install."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if getattr(exc, "dependency_missing", False) is True:
+            return True
+        exc = exc.__cause__
+    return False
+
+
 def _plugin_exception_status(exc: Exception) -> int:
     refused = refusal_status(exc)
     if refused is not None:
         return refused
+    if dependency_missing(exc):
+        return 501
     if isinstance(exc, (AuthenticationError, RateLimitError, ModelNotFoundError, InvalidRequestError, ProviderAPIError)):
         return _provider_exception_status(exc)
 
@@ -1083,13 +1110,7 @@ def _music_capability_core_for_request(
     key, a core for that configuration (reused while it is unchanged; a caller key reaches
     only the selected backend, `_music_caller_key_config`). The request's backend and
     model are NOT configuration: they travel in the request (`CapabilityRegistry.select`)."""
-    load_time_config = {
-        "device": "music_device",
-        "torch_dtype": "music_torch_dtype",
-        "pipeline_class": "music_pipeline_class",
-        "revision": "music_revision",
-        "text_planner": "music_text_planner_mode",
-    }
+    load_time_config = _MUSIC_LOAD_TIME_CONFIG
     overrides: Dict[str, Any] = {
         config_key: data[request_key] for request_key, config_key in load_time_config.items() if data.get(request_key) is not None
     }
@@ -2997,13 +3018,17 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
     lyrics = str(lyrics) if isinstance(lyrics, str) else None
 
     fmt = data.get("format")
+    response_format = data.get("response_format")
     if fmt is None:
-        fmt = data.get("response_format")
+        fmt = response_format
     # No format named: none is sent, the backend's own default applies (ElevenLabs Music
     # writes MP3 only), and the response's Content-Type says what came back.
     fmt = str(fmt).strip().lower() if isinstance(fmt, str) and fmt.strip() else None
+    response_format = str(response_format).strip().lower() if isinstance(response_format, str) and response_format.strip() else None
     if fmt is not None and fmt not in {"wav", "mp3", "flac"}:
         raise HTTPException(status_code=422, detail="format must be one of: wav, mp3, flac.")
+    if fmt is not None and response_format is not None and fmt != response_format:
+        raise HTTPException(status_code=400, detail="format and response_format disagree; send one.")
 
     output_spec = {
         k: v
@@ -3017,6 +3042,7 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
             "format",
             "response_format",
             "task",
+            *_MUSIC_LOAD_TIME_CONFIG,  # applied to the capability core, not request fields
         }
         and v is not None
     }

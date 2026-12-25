@@ -85,7 +85,7 @@ Music is a recommendation you apply yourself:
 
 ```bash
 abstractcore config set-default output.music --provider acestep --model ACE-Step/acestep-v15-xl-turbo-diffusers
-abstractcore models download diffusers ACE-Step/acestep-v15-xl-turbo-diffusers
+abstractcore models download acestep ACE-Step/acestep-v15-xl-turbo-diffusers
 ```
 
 faster-whisper downloads Whisper base on first use. AbstractMusic loads ACE-Step from the local
