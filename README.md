@@ -505,10 +505,11 @@ voice_id = clone.resources["voice"][0].resource_id
 Text-only `generate(...)` is unchanged. For advanced/provider-specific work,
 the direct `llm.vision.*`, `llm.voice.*`, `llm.audio.*`, and `llm.music.*` facades remain
 available. Configure `abstractvision` and `abstractvoice` backends first for
-real generation; configure `abstractmusic` for music generation. With
-`abstractmusic>=0.1.15`, the default music backend is the lightweight remote
-ACE Music path; set `ACEMUSIC_API_KEY` before use. Local music engines come
-with `abstractcore[apple]` or `abstractcore[gpu]`.
+real generation; configure `abstractmusic` for music generation. A music request names its
+backend (`provider="acestep15"`, any name the plugin registers) or its model, or the host sets
+`music_backend`; nothing is chosen for you. Local music engines come with `abstractcore[apple]`
+or `abstractcore[gpu]`; the remote ones are `elevenlabs-music` (`ELEVENLABS_API_KEY`) and
+`acemusic` with `music_acemusic_base_url` pointing at a self-hosted ACE-Step API server.
 
 Catalog helpers are available for UI/dropdown preflight:
 

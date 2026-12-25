@@ -447,11 +447,17 @@ The server exposes the same deep catalogs through:
 - `POST /v1/vision/jobs/videos/generations`
 - `POST /v1/vision/jobs/videos/edits`
 
-For `abstractmusic>=0.1.15`, the default lightweight music backend is the
-remote ACE Music API path (`provider="acemusic"` or `/acemusic/v1/audio/music`).
-Set `ACEMUSIC_API_KEY` in the server or Python environment. The server music
-route accepts `wav`, `mp3`, and `flac`; individual backends may support fewer
-formats.
+A music request names its backend (`provider`, any name AbstractMusic registers: `acestep15`,
+`heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`,
+`elevenlabs-music`, `acemusic`) or a model one backend declares, or the host sets
+`music_backend`; no backend is chosen for you. The remote backends are `elevenlabs-music`
+(`ELEVENLABS_API_KEY`) and `acemusic` with `music_acemusic_base_url` pointing at a self-hosted
+ACE-Step API server (the hosted ACE Music service is retired). The server music route accepts
+`wav`, `mp3`, and `flac`; individual backends may support fewer formats. The request fields a
+model takes (lyrics, `instrumental`, `positive_styles`, `negative_styles`, `bpm`, `keyscale`,
+`timesignature`, `vocal_language`, `composition_plan`, `negative_prompt`, the length) are
+listed per operation by `llm.music.list_operations()`; a field the selected model has no
+channel for is refused by name (400 on the server).
 
 Every capability discovery payload carries what the registered backends declared:
 `declared_models` (`{backend_id: {"models", "remote", "downloads"}}`); `GET /v1/capabilities`

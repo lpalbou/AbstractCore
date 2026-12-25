@@ -134,11 +134,15 @@ def _refused(log):
     assert log["calls"] == []
 
 
-def test_the_plugin_registers_the_seven_backends(ran):
+def test_the_plugin_registers_every_engine_it_exposes(ran):
+    """The registered music backends are exactly the engines the plugin exposes (its own
+    engine table, `abstractmusic.engines`, since AbstractMusic 0.6.0): a new engine in
+    AbstractMusic is registered here without an AbstractCore change."""
+    engines = pytest.importorskip("abstractmusic.engines")
     reg = CapabilityRegistry(_Owner())
     ids = {info.backend_id: info.priority for info in reg.list_backend_infos("music")}
     assert ids[ACESTEP] == 30 and ids[MINIMAX] == 20
-    assert len(ids) == 7
+    assert set(ids) == {spec.backend_id for spec in engines.ENGINES if spec.in_plugin}
     declared = reg.declared_models("music")
     assert MINIMAX_8BIT in declared[MINIMAX]["models"]
     assert ACESTEP_MODEL in declared[ACESTEP]["models"]
@@ -431,9 +435,13 @@ _plans = pytest.mark.skipif(
 def test_the_plugin_states_what_a_download_of_each_local_model_fetches(ran):
     from abstractmusic.runtimes.minimax_music3.contract import SNAPSHOT_ALLOW_PATTERNS
 
+    engines = pytest.importorskip("abstractmusic.engines")
     declared = CapabilityRegistry(_Owner()).declared_models("music")
     plans = {bid: entry["downloads"] for bid, entry in declared.items() if entry["downloads"]}
-    assert set(plans) == {MINIMAX, ACESTEP, "abstractmusic:stable-audio-3", "abstractmusic:stable-audio"}  # local ones only
+    # Every local engine the plugin exposes states what its downloads fetch; the generic
+    # Diffusers backend declares no model of its own; remote services declare no download.
+    local = {spec.backend_id for spec in engines.ENGINES if spec.in_plugin and spec.local and not spec.generic}
+    assert set(plans) == local and {MINIMAX, ACESTEP, "abstractmusic:stable-audio-3", "abstractmusic:stable-audio"} <= local
     sao = plans["abstractmusic:stable-audio"]["stabilityai/stable-audio-open-small"]
     assert [r["repo_id"] for r in sao["requires"]] == ["t5-base"]  # its text encoder, fetched by the same download
     minimax = plans[MINIMAX]
