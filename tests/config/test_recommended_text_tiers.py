@@ -659,6 +659,10 @@ def test_every_upstream_artifact_is_eight_bit_or_a_tier_or_a_reverified_id():
         "unsloth/granite-4.1-8b-GGUF:Q4_K_M",
     }
     reverified |= {r.download["artifact"] for r in RECOMMENDED_MODELS.values()}
+    # ACE-Step 1.5 XL turbo on Diffusers: the music recommendation until 2026-12-25 (now ACE-Step 1.5 on
+    # AbstractMusic's own runtime, `acestep15`); its size was read from the hub API on 2026-09-28 and it
+    # still runs on the `acestep` backend.
+    reverified |= {"ACE-Step/acestep-v15-xl-turbo-diffusers"}
     reverified |= {p.download["artifact"] for r in RECOMMENDED_MODELS.values() for p in r.by_accelerator.values()}
     # Speech input models offered next to the recommended large-v3 (round 16): Whisper base
     # (the recommendation until then) and large-v3-turbo on both Whisper engines (f16 builds).

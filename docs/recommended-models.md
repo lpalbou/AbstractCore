@@ -84,12 +84,15 @@ yourself. Select speech input alone with `abstractcore config apply-recommended 
 Music is a recommendation you apply yourself:
 
 ```bash
-abstractcore config set-default output.music --provider acestep --model ACE-Step/acestep-v15-xl-turbo-diffusers
-abstractcore models download acestep ACE-Step/acestep-v15-xl-turbo-diffusers
+abstractcore config set-default output.music --provider acestep15 --model ACE-Step/Ace-Step1.5
+abstractcore models download acestep15 ACE-Step/Ace-Step1.5
 ```
 
-faster-whisper downloads Whisper base on first use. AbstractMusic loads ACE-Step from the local
-Hugging Face cache only, so download it first. Both engines are local: they install with
+The recommended music model is ACE-Step 1.5 (MIT) on AbstractMusic's own PyTorch runtime: songs
+with lyrics or instrumentals from 10 s to 10 minutes as 48 kHz stereo WAV. The download fetches the
+6.3 GB the runtime reads; the model stays resident at 5.5 GB (measured on Apple MPS), so it runs on
+a 16 GB Mac. faster-whisper downloads Whisper base on first use. AbstractMusic loads ACE-Step from
+the local Hugging Face cache only, so download it first. Both engines are local: they install with
 `pip install "abstractcore[apple]"` (Apple silicon) or `pip install "abstractcore[gpu]"` (NVIDIA / AMD).
 
 ### Fit verdicts on this page
@@ -245,17 +248,20 @@ Route `output.music` (text to music).
 
 | Machine | Recommended model | Engine, device | Download | Memory need | Fit |
 |---|---|---|---|---|---|
-| Apple silicon Mac, 8 GB | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and macOS's GPU memory limit on this Mac is about 6.0 GiB, about 4.0 GiB of it left for a model after working buffers; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
-| Apple silicon Mac, 16 GB | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and macOS's GPU memory limit on this Mac is about 12.0 GiB, about 10.0 GiB of it left for a model after working buffers; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
-| Apple silicon Mac, 18 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits, tightly |
-| Apple silicon Mac, 24 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
-| Apple silicon Mac, 32 GB, 36 GB, 48 GB, 64 GB or 96 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
-| Apple silicon Mac, 128 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
-| Apple silicon Mac, 192 GB, 256 GB or 512 GB | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), Apple GPU (MPS, bfloat16) | 10.3 GiB | 10.9 GiB | fits |
-| Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), NVIDIA GPU (CUDA) | 10.3 GiB | 10.9 GiB | fits |
-| Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together) | `ACE-Step/acestep-v15-xl-turbo-diffusers` | ACE-Step on Diffusers and PyTorch (AbstractMusic), NVIDIA GPU (CUDA) | 10.3 GiB | 10.9 GiB | fits |
-| Linux or Windows, processor only | Not available: ACE-Step 1.5 XL turbo (music) needs about 10.9 GiB of memory while it generates (estimated), and this computer can give a model about 10.0 GiB; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
-| Intel Mac | Not available: ACE-Step music generation runs on PyTorch, and current PyTorch builds for macOS require Apple Silicon (arm64); the last Intel-Mac build is 2.2.2; set output.music to a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
+| Apple silicon Mac, 8 GB | Not available: ACE-Step 1.5 (music) needs about 5.1 GiB of memory while it generates (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16; this engine's figure, not the model's minimum), and macOS's GPU memory limit on this Mac is about 6.0 GiB, about 4.0 GiB of it left for a model after working buffers; use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
+| Apple silicon Mac, 16 GB | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 18 GB | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 24 GB | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 32 GB, 36 GB, 48 GB, 64 GB or 96 GB | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 128 GB | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 192 GB, 256 GB or 512 GB | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), NVIDIA GPU (CUDA) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together) | `ACE-Step/Ace-Step1.5` | ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime), NVIDIA GPU (CUDA) | 5.9 GiB | 5.1 GiB (measured with AbstractMusic/acestep15 on Apple MPS in bfloat16) | fits |
+| Linux or Windows, processor only | Not available: ACE-Step 1.5 on AbstractMusic's runtime is recommended on a GPU (Apple MPS or CUDA): on the processor it runs in float32, about twice the 5.5 GB measured on MPS, and is not timed; set output.music to a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
+| Intel Mac | Not available: ACE-Step 1.5 music generation runs on PyTorch, and current PyTorch builds for macOS require Apple Silicon (arm64); the last Intel-Mac build is 2.2.2; set output.music to a remote music backend: elevenlabs-music (with its API key), or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server | | | | |
+
+- Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory: The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured.
+- Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together): The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured.
 
 ### Text embeddings
 

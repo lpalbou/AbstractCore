@@ -28,8 +28,8 @@ from abstractcore.config.manager import ConfigurationManager
 from tests.models_engines_fakes import synthetic_host
 
 GiB = 1024**3
-LIGHT = {"mlx": False, "mlx-gen": False, "diffusers": False, "acestep": False}
-APPLE = {"mlx": True, "mlx-gen": True, "diffusers": True, "acestep": True}
+LIGHT = {"mlx": False, "mlx-gen": False, "diffusers": False, "acestep": False, "acestep15": False}
+APPLE = {"mlx": True, "mlx-gen": True, "diffusers": True, "acestep": True, "acestep15": True}
 
 
 def _mac(gib: int, engines=None) -> dict:
@@ -52,7 +52,7 @@ def test_without_mlx_the_tier_runs_on_lm_studio(gib: int, model: str, row: str) 
         assert "qwen3.8-flash-next has no LM Studio build" in pick["tier"]
     routes = cd.recommended_capability_default_routes(_mac(gib, LIGHT))
     assert (routes["input.text"].provider, routes["input.text"].model) == ("lmstudio", model)
-    assert all(r.provider not in ("mlx", "mlx-gen", "diffusers", "acestep") for r in routes.values())
+    assert all(r.provider not in ("mlx", "mlx-gen", "diffusers", "acestep", "acestep15") for r in routes.values())
 
 
 @pytest.mark.parametrize(("gib", "artifact"), [(16, "mlx-community/Qwen3.5-9B-MLX-4bit"),
@@ -87,7 +87,7 @@ def test_every_host_profile_carries_the_installed_engines() -> None:
     for profile in (_build_light_profile(), host_profile(refresh=True)):
         installed = profile["engines_installed"]
         # `huggingface`: the embedder's Sentence Transformers (the text embeddings row, 2.36).
-        assert set(installed) == {"mlx", "mlx-gen", "diffusers", "acestep", "mlx-whisper", "huggingface"}
+        assert set(installed) == {"mlx", "mlx-gen", "diffusers", "acestep", "acestep15", "mlx-whisper", "huggingface"}
         assert installed["mlx"] is provider_engine_installed("mlx")
     assert provider_engine_installed("lmstudio") is None  # a server route is never judged
 

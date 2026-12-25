@@ -227,7 +227,7 @@ class AudioMusicRequest(BaseModel):
             "declares, or several do, is refused. With a `provider`, a model another backend "
             "declares is refused."
         ),
-        examples=["acemusic/ace-step-api", "ACE-Step/acestep-v15-xl-turbo-diffusers"],
+        examples=["ACE-Step/Ace-Step1.5", "acemusic/ace-step-api"],
     )
     provider: Optional[str] = Field(
         default=None,
@@ -237,7 +237,7 @@ class AudioMusicRequest(BaseModel):
             "`elevenlabs-music` or `acemusic` (AbstractMusic's). A name no registered backend has is "
             "refused (400) with the registered list; no other backend is used in its place."
         ),
-        examples=["acemusic", "acestep"],
+        examples=["acestep15", "acemusic"],
     )
     task: Optional[str] = Field(
         default=None,
@@ -2785,11 +2785,31 @@ _AUDIO_MUSIC_RESPONSES = {
             "X-AbstractCore-Music-Metadata": {
                 "description": (
                     "The backend's own report of the run as compact ASCII JSON (AbstractMusic: model_id, "
-                    "model_id_source, backend, runtime, settings_sources, ...); absent when over 4 KiB."
+                    "model_id_source, backend, runtime, settings_sources, ...), at most 4 KiB: over it, the "
+                    "keys that fit, in order of usefulness, plus `truncated: true` and `omitted` (the keys left "
+                    "out). The whole report is in the JSON answer (`Accept: application/json`)."
                 ),
                 "schema": {"type": "string"},
             },
         },
+    }
+}
+_AUDIO_MUSIC_RESPONSES[200]["content"]["application/json"] = {
+    "schema": {
+        "type": "object",
+        "description": (
+            "Sent when the request's `Accept` header names `application/json` and no `audio/*` type: the audio as "
+            "base64 with the full report, uncapped."
+        ),
+        "properties": {
+            "audio_base64": {"type": "string", "description": "The generated audio bytes, base64."},
+            "content_type": {"type": "string", "description": "The audio's MIME type (`audio/wav`, `audio/mpeg`, `audio/flac`)."},
+            "format": {"type": ["string", "null"], "description": "`wav`, `mp3` or `flac` when known."},
+            "backend_id": {"type": ["string", "null"], "description": "The registered music backend that ran."},
+            "model": {"type": ["string", "null"], "description": "The model that ran, as the backend reports it."},
+            "metadata": {"type": "object", "description": "The backend's own report of the run, whole."},
+        },
+        "required": ["audio_base64", "content_type", "metadata"],
     }
 }
 
@@ -3104,6 +3124,23 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
     if not isinstance(audio, (bytes, bytearray)):
         raise HTTPException(status_code=500, detail="Music backend returned an unexpected type (expected raw bytes).")
 
+    if _wants_json(request):
+        # The JSON answer: the audio as base64 and the whole report, no header cap.
+        import base64
+
+        from fastapi.responses import JSONResponse
+
+        metadata = getattr(music_item, "metadata", None)
+        return JSONResponse(
+            {
+                "audio_base64": base64.b64encode(bytes(audio)).decode("ascii"),
+                "content_type": _safe_content_type(content_type),
+                "format": getattr(music_item, "format", None),
+                "backend_id": getattr(music_item, "backend_id", None),
+                "model": getattr(music_item, "model", None),
+                "metadata": json.loads(json.dumps(metadata, default=str)) if isinstance(metadata, dict) else {},
+            }
+        )
     # Reporting never turns a finished generation into an error: headers are bounded,
     # sanitized, and left out when they cannot be written.
     try:
@@ -3111,6 +3148,17 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
     except Exception:  # pragma: no cover - defensive: a reporting problem is not a failure
         headers = {}
     return Response(content=bytes(audio), media_type=_safe_content_type(content_type), headers=headers)
+
+
+def _wants_json(request: Request) -> bool:
+    """True when the request's `Accept` header names `application/json` (or a `+json` type) and
+    no `audio/*` type: the caller wants the JSON answer (audio as base64, the whole report),
+    not the audio bytes. `*/*` alone (curl's default) is the audio."""
+    accept = str(request.headers.get("accept") or "")
+    types = [part.split(";", 1)[0].strip().lower() for part in accept.split(",") if part.strip()]
+    wants_json = any(t == "application/json" or t.endswith("+json") for t in types)
+    wants_audio = any(t.startswith("audio/") for t in types)
+    return wants_json and not wants_audio
 
 
 #: Response headers that say what ran (the body stays the audio bytes, unchanged).
@@ -3143,14 +3191,55 @@ def _safe_content_type(value: Any) -> str:
     return "application/octet-stream"
 
 
+#: The metadata keys kept first when the report does not fit its header (what a reader
+#: needs most: what ran, from where, how long), then the rest alphabetically.
+_METADATA_PRIORITY = (
+    "model_id", "model_id_source", "backend", "runtime", "task", "duration_s", "duration_source",
+    "seed", "format", "sample_rate", "device", "dtype", "settings_sources",
+)
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True, default=str)
+
+
+def _bounded_metadata(metadata: Dict[str, Any], limit: int = _METADATA_HEADER_MAX) -> Optional[str]:
+    """The metadata as a header value within `limit`: whole when it fits, else the keys that
+    fit, taken in `_METADATA_PRIORITY` order then alphabetically, with `truncated: true` and
+    `omitted` (the keys left out) so a reader knows the report is partial and where the whole
+    one is (the JSON answer). None only when not even the marker fits."""
+    try:
+        safe = _header_value(_compact_json(metadata), limit)
+    except (TypeError, ValueError):
+        return None
+    if safe:
+        return safe
+    order = [k for k in _METADATA_PRIORITY if k in metadata] + sorted(k for k in metadata if k not in _METADATA_PRIORITY)
+
+    def name(key: str) -> str:  # a key name is itself bounded in the `omitted` list
+        return key if len(key) <= 80 else key[:77] + "..."
+
+    def marked(kept: Dict[str, Any]) -> Dict[str, Any]:
+        return dict(kept, truncated=True, omitted=[name(k) for k in order if k not in kept])
+
+    kept: Dict[str, Any] = {}
+    for key in order:
+        trial = dict(kept, **{key: metadata[key]})
+        if _header_value(_compact_json(marked(trial)), limit):
+            kept = trial
+    value = _header_value(_compact_json(marked(kept)), limit)
+    if value is None:  # not even the key names fit: say how many were left out
+        value = _header_value(_compact_json(dict(kept, truncated=True, omitted_count=len(order) - len(kept))), limit)
+    return value
+
+
 def _music_result_headers(item: Any) -> Dict[str, str]:
     """`X-AbstractCore-Music-Backend` (the backend the registry selected), `-Model` (the
     model the backend reported it ran; absent when it reported none) and `-Metadata` (the
     backend's own report as compact ASCII JSON). Each value is printable ASCII (non-ASCII
-    percent-encoded, no control characters); Backend and Model are capped at 1 KiB, the
-    metadata at 4 KiB; a value over its cap is left out."""
-    import json
-
+    percent-encoded, no control characters); Backend and Model are capped at 1 KiB and left
+    out over it; the metadata is bounded to 4 KiB (`_bounded_metadata`: the keys that fit,
+    marked `truncated`), never dropped whole."""
     headers: Dict[str, str] = {}
     for name, value in ((MUSIC_BACKEND_HEADER, getattr(item, "backend_id", None)), (MUSIC_MODEL_HEADER, getattr(item, "model", None))):
         safe = _header_value(value)
@@ -3158,11 +3247,7 @@ def _music_result_headers(item: Any) -> Dict[str, str]:
             headers[name] = safe
     metadata = getattr(item, "metadata", None)
     if isinstance(metadata, dict) and metadata:
-        try:
-            text = json.dumps(metadata, ensure_ascii=True, separators=(",", ":"), sort_keys=True, default=str)
-        except (TypeError, ValueError):
-            text = ""
-        safe = _header_value(text, _METADATA_HEADER_MAX)
+        safe = _bounded_metadata(metadata)
         if safe:
             headers[MUSIC_METADATA_HEADER] = safe
     return headers
