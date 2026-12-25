@@ -60,6 +60,7 @@ from ..core.generate_contract import (
     normalize_generate_request,
     resolve_generate_route,
 )
+from ..capabilities.backend_selectors import NAMED_BY_REQUEST, NAMED_BY_STORED_ROUTE, selection_refusal
 from ..capabilities.types import is_artifact_ref
 from ..events import EventType, Event
 from datetime import datetime
@@ -3650,11 +3651,10 @@ class BaseProvider(AbstractCoreInterface, ABC):
             ),
         )
 
-    def _stored_output_route(self, spec: Dict[str, Any]) -> Any:
-        """The stored `output.<modality>` route this spec inherits, as the capability
-        registry's lowest selection level (`StoredRoute`); read here, once, and never
-        written into the request's spec (`generate_contract.REGISTRY_ROUTED_MODALITIES`)."""
-        from ..capabilities.registry import StoredRoute
+    def _stored_output_route_row(self, spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The stored `output.<modality>` route row this spec inherits (provider, model,
+        options, source), or None when the spec names no routable generation or the route
+        is explicitly not configured."""
         from ..config.capability_defaults import capability_route_key_for_output
         from ..core.generate_contract import resolve_capability_default_route
 
@@ -3670,8 +3670,25 @@ class BaseProvider(AbstractCoreInterface, ABC):
             else None
         )
         if not isinstance(row, dict) or row.get("source") == "not_configured":
+            return None
+        return row
+
+    def _stored_output_route(self, spec: Dict[str, Any]) -> Any:
+        """The stored `output.<modality>` route this spec inherits, as the capability
+        registry's lowest selection level (`StoredRoute`); read here, once, and never
+        written into the request's spec (`generate_contract.REGISTRY_ROUTED_MODALITIES`)."""
+        from ..capabilities.registry import StoredRoute
+
+        row = self._stored_output_route_row(spec)
+        if row is None:
             return StoredRoute()
         return StoredRoute(provider=row.get("provider") or None, model=row.get("model") or None)
+
+    def _stored_output_route_options(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        """The `options` of the stored route this spec inherits ({} when none)."""
+        row = self._stored_output_route_row(spec)
+        options = row.get("options") if row is not None else None
+        return dict(options) if isinstance(options, dict) else {}
 
     def _run_music_output(
         self,
@@ -3699,6 +3716,28 @@ class BaseProvider(AbstractCoreInterface, ABC):
         # No format named: none is sent, and the backend's own default applies (ElevenLabs
         # Music writes MP3 only); the result's MIME type is what is reported.
         fmt = str(spec.get("format") or spec.get("response_format") or "").strip().lower() or None
+        response_format = str(spec.get("response_format") or "").strip().lower() or None
+        if fmt and response_format and fmt != response_format:
+            raise selection_refusal(
+                "music",
+                f"format={fmt!r} and response_format={response_format!r} disagree; send one.",
+                named_by=NAMED_BY_REQUEST,
+                named_by_source="format/response_format",
+            )
+        # A host configuration key (`music_duration_s`, any `music_*`) is not an `output.music`
+        # route option: it would reach the backend as an unread request field. Refused naming
+        # the route (409 on the server); the music facade refuses the same keys sent by the
+        # request itself.
+        route_options = self._stored_output_route_options(spec)
+        for key in spec:
+            if isinstance(key, str) and key.startswith("music_") and key in route_options and spec[key] == route_options[key]:
+                raise selection_refusal(
+                    "music",
+                    f"`{key}` is the host's configuration key, not an output.music route option: set it on the host "
+                    f"(create_llm(..., {key}=...) or the server's capability config) and remove the route option.",
+                    named_by=NAMED_BY_STORED_ROUTE,
+                    named_by_source=key,
+                )
         # The request's own fields (selectors included) go to the music facade, which
         # resolves or refuses them; the stored `output.music` route goes BESIDE them
         # (`stored_route`), applied only to what the request and the host leave unnamed
@@ -3720,9 +3759,9 @@ class BaseProvider(AbstractCoreInterface, ABC):
             "t2m",
             "music_generation",
             "text_to_music",
-            "lyrics_to_music",
         }:
             provider_task = "text_to_music"
+        # `lyrics_to_music` stays as named: the plugin's own operation, not folded into text_to_music.
         elif provider_task in {
             "sound",
             "sfx",

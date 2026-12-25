@@ -8501,7 +8501,7 @@ def resolve_capability_selection(
     description="List normalized provider availability for the music capability plugin.",
 )
 def list_music_providers(
-    http_request: Request, task: Optional[str] = Query("text_to_music", description="Optional music task filter.")
+    http_request: Request, task: Optional[str] = Query(None, description="Optional music task filter (text_to_music, lyrics_to_music, text_to_audio); none lists every task.")
 ):
     registry = _server_capability_registry(http_request, "music")
     try:
@@ -8525,7 +8525,7 @@ def list_music_providers(
 )
 def list_music_models(
     http_request: Request,
-    task: Optional[str] = Query("text_to_music", description="Optional music task filter."),
+    task: Optional[str] = Query(None, description="Optional music task filter (text_to_music, lyrics_to_music, text_to_audio); none lists every task."),
     provider: Optional[str] = Query(None, description="Optional provider filter."),
 ):
     registry = _server_capability_registry(http_request, "music", provider)
@@ -8557,7 +8557,7 @@ def list_music_models(
 )
 def list_music_provider_details(
     http_request: Request,
-    task: Optional[str] = Query("text_to_music", description="Optional music task filter."),
+    task: Optional[str] = Query(None, description="Optional music task filter (text_to_music, lyrics_to_music, text_to_audio); none lists every task."),
     provider: Optional[str] = Query(
         None, description="Optional backend (full id or short name): only its record. One that selects no registered backend is refused (400)."
     ),

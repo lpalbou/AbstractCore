@@ -73,8 +73,9 @@ dropped. With no model at that level, a model from a strictly lower level is han
 only to a backend that DECLARES it (a backend that runs any checkpoint receives a model
 only from the level that selected it or from the request). A selector that is not a string or is blank is refused
 (an empty string means "not named"); so are `backend_id`, `provider_id`, `engine`,
-`music_backend` as request fields, a miscased `Provider`, and on the server a selector in
-the query string. A preference of None or "" means "no preference"; a preference is checked
+the host's `music_*` configuration keys (`music_backend`, `music_model_id`, `music_duration_s`)
+as request fields or `output.music` route options, a miscased `Provider`, two model fields
+(`model`, `model_id`) that disagree, and on the server a selector in the query string. A preference of None or "" means "no preference"; a preference is checked
 against what is registered, and by type, when the capability is used; the host's config is
 never rewritten.
 

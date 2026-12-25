@@ -514,7 +514,7 @@ _DECLS = {
 
 @pytest.mark.basic
 @pytest.mark.parametrize("call", ["generate", "t2m"])
-@pytest.mark.parametrize("model_key", ["model", "model_id", "music_model_id"])
+@pytest.mark.parametrize("model_key", ["model", "model_id"])
 def test_a_request_model_selects_the_backend_that_declares_it_not_the_highest_priority(monkeypatch, call, model_key):
     log = _install(monkeypatch, _DECLARING, _DECLS)
     reg = CapabilityRegistry(object())

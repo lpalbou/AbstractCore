@@ -267,7 +267,7 @@ def test_music_provider_details_route_reports_unusable_providers_with_reasons(cl
     assert body["ok"] is True
     assert body["operation"] == "music_provider_details"
     assert body["capability"] == "music"
-    assert body["task"] == "text_to_music"
+    assert body["task"] is None  # no default task filter: every task is listed
     assert body["provider_details"] == details_payload
 
 

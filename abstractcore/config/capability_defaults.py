@@ -1663,7 +1663,7 @@ _OUTPUT_ROUTE_TABLE: Tuple[Tuple[str, Tuple[str, ...], str, Optional[str]], ...]
     # env-or-openai fallback -- the dm#28 429 incident.)
     ("voice", ("", "tts", "text_to_speech", "speech", "speak", "voice_clone", "clone"), "output.voice", None),
     ("music", ("text_to_audio", "sound_generation", "text_to_sound", "sfx", "sound_effect"), "output.sound", None),
-    ("music", ("", "music_generation", "text_to_music", "t2m"), "output.music", None),
+    ("music", ("", "music_generation", "text_to_music", "t2m", "lyrics_to_music"), "output.music", None),
     ("sound", ("", "sound_generation", "text_to_sound", "sfx", "sound_effect"), "output.sound", None),
     # Decision models: one route, no sub-task (the question types are request
     # content, not routes). A decision never carries a source image.

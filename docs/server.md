@@ -450,7 +450,7 @@ discovery endpoints accept an `api_key` query parameter for tooling/Swagger UI c
 | Capabilities | GET | `/v1/capabilities` | Inspect optional capability plugin availability and backend metadata | none |
 | Capabilities | GET | `/v1/capabilities/{capability}/providers` | List normalized providers for one capability plugin | path `capability`, optional `task` |
 | Capabilities | GET | `/v1/capabilities/{capability}/models` | List normalized models for one capability plugin | path `capability`, optional `task`, `provider` |
-| Audio | GET | `/v1/audio/music/providers` | List music capability providers | optional `task` |
+| Audio | GET | `/v1/audio/music/providers` | List music capability providers | optional `task` (none: every task, sound-effect models included) |
 | Audio | GET | `/v1/audio/music/models` | List music capability models | optional `task`, `provider` |
 
 ### Capability Routing Defaults
@@ -1403,13 +1403,14 @@ backend without these methods answers `501` naming the missing method, including
 | `instrumental` | no | Request instrumental output when supported. |
 | `positive_styles` / `negative_styles` | no | Style words (lists of strings) for models with a style input; `negative_styles` is refused by name where the model has no channel for it. |
 | `bpm` / `keyscale` / `timesignature` | no | Tempo (whole number), key (`F major`, `Am`) and metre (`4/4`) for the song models that take them (ACE-Step 1.5, HeartMuLa, MiniMax-Music3). |
-| `vocal_language` | no | ISO 639-1 code (`en`, `fr`) or an English language name for sung lyrics. |
+| `vocal_language` | no | Language code (ISO 639-1 such as `en`, `fr`; `yue` for Cantonese) or an English language name for sung lyrics. |
 | `composition_plan` | no | A plan object (`sections` with `name`, `duration_ms`, `lines`; `positive_global_styles`, `negative_global_styles`): rendered into section-tagged lyrics, styles and the length for the local song models, sent as written to ElevenLabs. |
 | `negative_prompt` | no | For the models that have one (the ACE-Step XL checkpoints). |
 | `enhance_prompt` / `structure_prompt` / `auto_lyrics` | no | Prompt/lyrics planning controls for compatible music backends. |
 | `text_planner_mode` | no | Host/plugin text-planning mode such as `auto`, `on`, or `off`. |
-| `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. |
-| extra top-level fields | no | Best-effort passthrough to the installed music capability plugin. |
+| `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. Both given and different: `400`. |
+| `task` | no | `text_to_music` (default; aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`). Anything else: `400`. |
+| extra top-level fields | no | Forwarded as request fields to the installed music capability plugin, which resolves or refuses them. The host's `music_*` configuration keys (`music_model_id`, `music_duration_s`) are refused by name (`400`); `device`, `torch_dtype`, `pipeline_class` and `revision` configure how the backend is loaded and are not forwarded. |
 
 The base install includes AbstractMusic's remote backends: `elevenlabs-music`
 (`ELEVENLABS_API_KEY`) and `acemusic`, which needs `music_acemusic_base_url` pointing at a
@@ -1426,8 +1427,8 @@ with `ABSTRACTCORE_SERVER_ALLOW_UNAUTHENTICATED=1`; an explicit
 `X-AbstractCore-Provider-API-Key` is then used in place of the server's keys, and only by the
 backend the request selected. Local music on a server that holds none of these keys works
 unauthenticated. An unknown backend selector is refused with `400` (the ElevenLabs selector is
-`elevenlabs-music`), and a selected backend that is not installed is refused with `501`; neither
-ever runs another backend. The music and capability discovery routes (`/v1/audio/music/providers`,
+`elevenlabs-music`), and a selected backend that is not installed, or whose runtime (torch, the
+model's package) this install lacks, is refused with `501`; neither ever runs another backend. The music and capability discovery routes (`/v1/audio/music/providers`,
 `/v1/audio/music/models`, `/v1/audio/music/provider-details`, `/v1/capabilities...`) follow the
 same key rule.
 
