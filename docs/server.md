@@ -1409,6 +1409,7 @@ backend without these methods answers `501` naming the missing method, including
 | `enhance_prompt` / `structure_prompt` / `auto_lyrics` | no | Prompt/lyrics planning controls for compatible music backends. |
 | `text_planner_mode` | no | Host/plugin text-planning mode such as `auto`, `on`, or `off`. |
 | `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. Both given and different: `400`. |
+| `Accept` header | no | `audio/*` or `*/*` (curl's default): the audio bytes, with `X-AbstractCore-Music-Backend`, `-Model` and `-Metadata` headers (the metadata at most 4 KiB: over it the keys that fit, marked `truncated: true` with `omitted`). `application/json` (and no `audio/*`): a JSON answer with `audio_base64`, `content_type`, `format`, `backend_id`, `model` and the whole `metadata`. |
 | `task` | no | `text_to_music` (default; aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`). Anything else: `400`. |
 | extra top-level fields | no | Forwarded as request fields to the installed music capability plugin, which resolves or refuses them. The host's `music_*` configuration keys (`music_model_id`, `music_duration_s`) are refused by name (`400`); `device`, `torch_dtype`, `pipeline_class` and `revision` configure how the backend is loaded and are not forwarded. |
 

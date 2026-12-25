@@ -469,14 +469,18 @@ RECOMMENDED_MODELS: Dict[str, RecommendedModel] = {
             ),
         },
     ),
-    # Music: AbstractMusic's `acestep` backend (Diffusers AceStepPipeline on
-    # PyTorch: CUDA, Apple MPS in bfloat16, or the processor in float32) with
-    # the one checkpoint AbstractMusic marks recommended and validated,
-    # ACE-Step 1.5 XL turbo. AbstractMusic loads it from the local Hugging
-    # Face cache only, so it must be downloaded first. Fit-gated like video.
+    # Music: AbstractMusic's `acestep15` backend, ACE-Step 1.5 (MIT) on the
+    # package's own PyTorch runtime (CUDA, Apple MPS in bfloat16, or the
+    # processor in float32; the VAE in float32 everywhere): songs with lyrics
+    # or instrumentals, 10 s to 10 min, 48 kHz stereo. Its download plan
+    # fetches the nine files the runtime reads (6.3 GB, not the repository's
+    # 5 Hz language model), and it stays resident at 5.5 GB measured on MPS.
+    # AbstractMusic loads it from the local Hugging Face cache only, so it
+    # must be downloaded first (`abstractcore models download acestep15
+    # ACE-Step/Ace-Step1.5`). Fit-gated like video.
     "output.music": RecommendedModel(
-        route=CapabilityRouteDefault(provider="acestep", model="ACE-Step/acestep-v15-xl-turbo-diffusers"),
-        download={"provider": "diffusers", "artifact": "ACE-Step/acestep-v15-xl-turbo-diffusers"},
+        route=CapabilityRouteDefault(provider="acestep15", model="ACE-Step/Ace-Step1.5"),
+        download={"provider": "huggingface", "artifact": "ACE-Step/Ace-Step1.5"},
         starter=False,
     ),
     # Text embeddings: Qwen3 Embedding 0.6B on every host (operator ruling 2026-11-18: THE
@@ -566,6 +570,7 @@ _RECOMMENDED_PROVIDER_ENGINE = {
     "faster-whisper": "ctranslate2",
     "mlx-whisper": "mlx",
     "acestep": "torch",
+    "acestep15": "torch",
     "diffusers": "torch",
     # As a ROUTE provider a recommendation names it only for text embeddings
     # (`embedding.text`): AbstractCore's embedder, Sentence Transformers on PyTorch.
@@ -577,6 +582,7 @@ _ENGINE_VIA = {
     "faster-whisper": "faster-whisper speech input runs on CTranslate2, and ",
     "mlx-whisper": "mlx-whisper speech input runs on MLX, and ",
     "acestep": "ACE-Step music generation runs on PyTorch, and ",
+    "acestep15": "ACE-Step 1.5 music generation runs on PyTorch, and ",
     "diffusers": "Diffusers image generation runs on PyTorch, and ",
     "huggingface": "The embedding model runs on PyTorch (Sentence Transformers), and ",
 }
@@ -735,6 +741,14 @@ def recommended_route_unavailable_reason(
         raise ValueError(f"recommended provider {provider!r} has no host-support rule")
     ok, reason = _support(engine, os_id, arch, accelerator)
     if ok:
+        if pid == "acestep15" and accelerator not in ("metal", "cuda"):
+            # Validated on Apple MPS (bfloat16, 5.5 GB resident, measured); CUDA runs it. On the
+            # processor AbstractMusic runs the transformers in float32, about twice that, and has
+            # not timed it: not a recommendation there.
+            return (
+                "ACE-Step 1.5 on AbstractMusic's runtime is recommended on a GPU (Apple MPS or CUDA): on the "
+                "processor it runs in float32, about twice the 5.5 GB measured on MPS, and is not timed"
+            )
         return None
     if pid == "mlx-gen":
         route_key = str(key or "")

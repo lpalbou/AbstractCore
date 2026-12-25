@@ -128,6 +128,7 @@ _ENGINE_LABEL = {
     "faster-whisper": "faster-whisper on CTranslate2 (AbstractVoice)",
     "mlx-whisper": "mlx-whisper on MLX (AbstractVoice)",
     "acestep": "ACE-Step on Diffusers and PyTorch (AbstractMusic)",
+    "acestep15": "ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime)",
     "diffusers": "Diffusers on PyTorch (AbstractVision)",
     "huggingface": "Sentence Transformers on PyTorch (AbstractCore)",
 }
@@ -137,6 +138,7 @@ _ENGINE_LABEL = {
 _MEASURED_WITH = {
     "mlx-gen": "AbstractVision/mlx-gen",
     "diffusers": "AbstractVision/diffusers with model CPU offload",
+    "acestep15": "AbstractMusic/acestep15 on Apple MPS in bfloat16",
 }
 
 
@@ -159,8 +161,8 @@ def _device(provider: str, accelerator: str) -> str:
     if provider == "huggingface":
         # AbstractCore's embedder (the route option `device: gpu`): CUDA, then MPS, then the processor.
         return {"metal": "Apple GPU (MPS)", "cuda": "NVIDIA GPU (CUDA)"}.get(accelerator, "processor")
-    if provider == "acestep":
-        # abstractmusic acestep: CUDA, then MPS (bfloat16), then CPU (float32).
+    if provider in ("acestep", "acestep15"):
+        # abstractmusic acestep / acestep15: CUDA, then MPS (bfloat16), then CPU (float32).
         return {"metal": "Apple GPU (MPS, bfloat16)", "cuda": "NVIDIA GPU (CUDA)"}.get(accelerator, "processor (float32)")
     if provider == "diffusers":
         # abstractvision diffusers, device "auto": CUDA, then MPS, then CPU.
@@ -189,6 +191,8 @@ def _device_notes(provider: str, accelerator: str) -> List[str]:
         ]
     if provider == "acestep" and accelerator not in ("metal", "cuda"):
         return ["On the processor AbstractMusic runs it in float32: about twice the memory shown."]
+    if provider == "acestep15" and accelerator == "cuda":
+        return ["The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured."]
     if provider == "diffusers" and accelerator == "cuda":
         # abstractvision `_cuda_offload_decision` (cpu_offload "auto", >= 0.3.32).
         return [

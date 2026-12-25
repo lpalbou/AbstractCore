@@ -178,10 +178,13 @@ and its `metadata` the backend's own report (AbstractMusic: `model_id`,
 `model_id_source`, `backend`, `runtime`, `settings_sources`), whether the backend returned
 bytes or stored an artifact itself. `/v1/audio/music` answers the audio bytes with the
 headers `X-AbstractCore-Music-Backend`, `X-AbstractCore-Music-Model` (printable ASCII,
-non-ASCII percent-encoded, at most 1 KiB) and `X-AbstractCore-Music-Metadata` (the report
-as compact ASCII JSON, at most 4 KiB); a value over its cap is left out and a reporting
-problem never fails a finished generation; the `Content-Type` is the result's when it is a
-valid `type/subtype`, else `application/octet-stream`. With no `format` named, none is
+non-ASCII percent-encoded, at most 1 KiB; left out over it) and `X-AbstractCore-Music-Metadata`
+(the report as compact ASCII JSON, at most 4 KiB: over it, the keys that fit, what ran first,
+with `truncated: true` and `omitted` naming the keys left out); a reporting problem never
+fails a finished generation; the `Content-Type` is the result's when it is a valid
+`type/subtype`, else `application/octet-stream`. With `Accept: application/json` the route
+answers JSON instead: `audio_base64`, `content_type`, `format`, `backend_id`, `model` and the
+whole `metadata`, uncapped. With no `format` named, none is
 sent: the backend's own default applies. A host without a text model
 (`create_capability_host()`, the server's capability core) offers plugins no text service,
 so AbstractMusic plans music with its own deterministic planner.

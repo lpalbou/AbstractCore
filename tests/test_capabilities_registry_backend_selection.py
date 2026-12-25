@@ -1322,7 +1322,10 @@ def test_music_result_headers_are_bounded_and_sanitized():
     headers = ae._music_result_headers(NS(backend_id="pkg:a\r\nX-Evil: 1", model="模型-v1", metadata={"m": "x" * 5000}))
     assert "\r" not in headers[ae.MUSIC_BACKEND_HEADER] and "\n" not in headers[ae.MUSIC_BACKEND_HEADER]
     assert headers[ae.MUSIC_MODEL_HEADER] == "%E6%A8%A1%E5%9E%8B-v1" and headers[ae.MUSIC_MODEL_HEADER].isascii()
-    assert ae.MUSIC_METADATA_HEADER not in headers  # over 4 KiB: left out
+    import json
+
+    bounded = json.loads(headers[ae.MUSIC_METADATA_HEADER])  # over 4 KiB: the keys that fit, marked, never dropped whole
+    assert bounded == {"truncated": True, "omitted": ["m"]} and len(headers[ae.MUSIC_METADATA_HEADER]) <= 4096
     assert ae.MUSIC_MODEL_HEADER not in ae._music_result_headers(NS(backend_id="b", model="M" * 70000, metadata={}))
     assert ae._music_result_headers(NS(backend_id="b", model="m", metadata={"k": "v"}))[ae.MUSIC_METADATA_HEADER] == '{"k":"v"}'
     assert ae._safe_content_type("audio/wav\r\nX: y") == "application/octet-stream"

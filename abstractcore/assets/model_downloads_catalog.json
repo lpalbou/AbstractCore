@@ -6001,6 +6001,52 @@
       "notes": "Whisper large-v3 with a 4-layer decoder: offered on both Whisper engines, never the default (operator ruling, round 16). The faster choice on a processor; ~0.25 s for a 17 s clip with mlx-whisper on an M5 Max."
     },
     {
+      "id": "ace-step-1.5",
+      "family": "ace-step",
+      "display_name": "ACE-Step 1.5 (music)",
+      "vendor": "ACE-Step",
+      "params_total": null,
+      "params_active": null,
+      "license": "mit",
+      "capabilities_key": null,
+      "tags": [
+        "music"
+      ],
+      "starter": false,
+      "artifacts": [
+        {
+          "provider": "huggingface",
+          "artifact": "ACE-Step/Ace-Step1.5",
+          "quant": "bf16",
+          "download_bytes": 6332114048,
+          "size_source": "catalog",
+          "verified": true,
+          "route": {
+            "key": "output.music",
+            "provider": "acestep15",
+            "model": "ACE-Step/Ace-Step1.5"
+          },
+          "upstream": {
+            "method": "hf_api",
+            "checked": "2026-12-25",
+            "revision": "19671f406d603126926c1b7e2adc169acbcade22"
+          },
+          "resident": {
+            "bytes": 5500000000,
+            "source": "torch.mps.current_allocated_memory 5.5 GB after loading the four networks (text encoder 1.2 GB, condition encoder 0.8 GB, DiT 3.2 GB bfloat16, VAE 0.3 GB float32), unchanged after a 30 s, a 120 s and a 600 s request (the VAE decodes in tiles): Apple M5 Max 128 GB, macOS, torch 2.12 (MPS), abstractmusic 0.6.x runtime acestep15, 2026-12-24 (AbstractMusic's capability registry, runtime.memory_gb.resident_bfloat16)",
+            "measured_with": "AbstractMusic/acestep15 on Apple MPS in bfloat16"
+          },
+          "note": "6,332,114,048 bytes: the nine files AbstractMusic's acestep15 runtime reads (config.json, acestep-v15-turbo/, vae/, Qwen3-Embedding-0.6B/ weights, configs and tokenizer) at revision 19671f40, read with the Hugging Face model API on 2026-12-25; its declared download plan fetches exactly these, not the repository's 5 Hz language model (3.7 GB), which the runtime does not use. BF16 transformers, float32 VAE."
+        }
+      ],
+      "capabilities_override": {
+        "text": false,
+        "vision": false,
+        "music_generation": true
+      },
+      "notes": "The AbstractFramework recommended music model (output.music): ACE-Step 1.5 under the MIT licence, run by AbstractMusic's own PyTorch runtime (acestep15: CUDA, Apple MPS in bfloat16, or the processor in float32), songs with lyrics or instrumentals from 10 s to 10 minutes as 48 kHz stereo WAV. AbstractMusic loads it from the local Hugging Face cache only: download it first (abstractcore models download acestep15 ACE-Step/Ace-Step1.5). Its memory need is measured on MPS."
+    },
+    {
       "id": "acestep-v15-xl-turbo",
       "family": "ace-step",
       "display_name": "ACE-Step 1.5 XL turbo (music)",
@@ -6039,7 +6085,7 @@
         "vision": false,
         "music_generation": true
       },
-      "notes": "The AbstractFramework recommended music model (output.music), run by AbstractMusic's acestep backend (Diffusers AceStepPipeline on PyTorch: CUDA, Apple MPS in bfloat16, or the processor in float32). AbstractMusic loads it from the local Hugging Face cache only: download it first. Its memory need is estimated from the download (not measured)."
+      "notes": "ACE-Step 1.5 XL turbo on Diffusers, run by AbstractMusic's acestep backend (Diffusers AceStepPipeline on PyTorch: CUDA, Apple MPS in bfloat16, or the processor in float32); the recommended music model is ACE-Step 1.5 on AbstractMusic's own runtime (ace-step-1.5). AbstractMusic loads it from the local Hugging Face cache only: download it first. Its memory need is estimated from the download (not measured)."
     },
     {
       "id": "spark-x2.6-4b",

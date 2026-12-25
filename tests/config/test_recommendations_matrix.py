@@ -292,15 +292,21 @@ def test_speech_input_follows_the_ctranslate2_builds():
 
 
 def test_music_follows_the_pytorch_builds_and_the_memory_gate(matrix):
+    """ACE-Step 1.5 (MIT) on AbstractMusic's own runtime: 5.5 GB resident, measured on MPS."""
     intel = _cls(matrix, "intel_mac")["entries"]["music"]
     assert intel["status"] == "unavailable" and "PyTorch" in intel["reason"] and "2.2.2" in intel["reason"]
     nvidia = _cls(matrix, "nvidia")["entries"]["music"]
-    assert (nvidia["status"], nvidia["provider"], nvidia["device"]) == ("recommended", "acestep", "NVIDIA GPU (CUDA)")
-    small = _apple_class_for(matrix, 16)["entries"]["music"]
-    assert small["status"] == "unavailable" and "(estimated)" in small["reason"]
+    assert (nvidia["status"], nvidia["provider"], nvidia["model"], nvidia["device"]) == (
+        "recommended", "acestep15", "ACE-Step/Ace-Step1.5", "NVIDIA GPU (CUDA)")
+    assert nvidia["memory_need_source"] == "measured" and nvidia["memory_need_bytes"] == 5_500_000_000
+    assert nvidia["notes"] == ["The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured."]
+    tiny = _apple_class_for(matrix, 8)["entries"]["music"]
+    assert tiny["status"] == "unavailable" and "measured with AbstractMusic/acestep15" in tiny["reason"]
+    assert _apple_class_for(matrix, 16)["entries"]["music"]["status"] == "recommended"  # 5.5 GB fits a 16 GB Mac
     assert _apple_class_for(matrix, 24)["entries"]["music"]["status"] == "recommended"
-    cpu = _cls(matrix, "cpu")["entries"]["music"]
-    assert cpu["notes"] == ["On the processor AbstractMusic runs it in float32: about twice the memory shown."]
+    cpu = _cls(matrix, "cpu")["entries"]["music"]  # validated on MPS, runs on CUDA; float32 on the processor
+    assert cpu["status"] == "unavailable" and "on the processor it runs in float32" in cpu["reason"]
+    assert "remote music backend" in cpu["reason"]
 
 
 def test_every_recommended_artifact_is_a_catalog_row_with_a_verified_size():
@@ -361,7 +367,7 @@ def test_cli_host_answers_for_this_machine(capsys, monkeypatch):
     assert payload["entries"]["text"]["artifact"] == "mlx-community/Qwen3.8-Flash-Next-4bit"
     assert payload["entries"]["video"]["status"] == "recommended"
     assert main(["models", "recommendations", "--host"]) == 0
-    assert "Music generation: acestep" in capsys.readouterr().out
+    assert "Music generation: acestep15" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
