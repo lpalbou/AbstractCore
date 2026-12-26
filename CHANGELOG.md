@@ -10,6 +10,91 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
+## [2.44.0] - 2026-12-26
+
+### Added
+
+- **A recommended sound-effect model: MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own
+  runtime** (`config/capability_defaults.py`, `config/recommendations.py`, `config/route_engines.py`,
+  `assets/model_downloads_catalog.json`, `docs/recommended-models.md`). `output.sound` recommends
+  `moss-soundeffect` with `OpenMOSS-Team/MOSS-SoundEffect-v2.0`: 1 to 30 s of 48 kHz mono sound from a
+  text description in any language its tokenizer covers, with a negative prompt. Like music it is a
+  recommendation you apply yourself (`abstractcore config set-default output.sound --provider
+  moss-soundeffect --model OpenMOSS-Team/MOSS-SoundEffect-v2.0`, then `abstractcore models download
+  moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0`, 11.2 GB). The row is fit-gated on the memory
+  AbstractMusic measured on Apple MPS (6.6 GB of weights resident, 12.4 GB at the peak of a request):
+  recommended from a 24 GB Mac and on a 16 GB NVIDIA GPU, on a GPU only; where it does not fit the
+  entry names AbstractMusic's smaller Stable Audio 3 Small SFX. `abstractcore models recommendations`
+  and its JSON (`model_recommendations_v1`) gain the `sound` capability (route `output.sound`).
+
+### Changed
+
+- **Music docs describe the backends AbstractMusic registers today** (`README.md`, `docs/capabilities.md`,
+  `docs/server.md`). No music backend is chosen for a request: it names one (`provider`, any name the
+  plugin registers, now including `acestep15` and `heartmula`) or a model one backend declares, or the host
+  sets `music_backend`. The hosted ACE Music service is retired: the remote backends are `elevenlabs-music`
+  and `acemusic` with a self-hosted server URL. The `/v1/audio/music` table lists the typed request fields
+  the song models take (`positive_styles`, `negative_styles`, `bpm`, `keyscale`, `timesignature`,
+  `vocal_language`, `composition_plan`, `negative_prompt`); the server already forwarded them.
+- **Requires `abstractmusic>=0.7.0`** (`pyproject.toml`, base and the `apple` / `gpu` settings): the
+  release that ships the `moss-soundeffect` backend, whose plugin lists `lyrics_to_music` for every
+  lyrics model, refuses a host-configured length the model cannot make, and carries the
+  `dependency_missing` contract the server reads.
+- **The recommended music model is ACE-Step 1.5 (MIT) on AbstractMusic's own runtime**
+  (`config/capability_defaults.py`, `config/recommendations.py`, `config/route_engines.py`,
+  `assets/model_downloads_catalog.json`, `docs/recommended-models.md`). `output.music` recommends
+  `acestep15` with `ACE-Step/Ace-Step1.5`: songs with lyrics or instrumentals, 10 s to 10 minutes,
+  48 kHz stereo WAV; the download is the 6.3 GB the runtime reads (`abstractcore models download
+  acestep15 ACE-Step/Ace-Step1.5`), and the model stays resident at 5.5 GB measured on Apple MPS, so
+  it is recommended from a 16 GB Mac (the Diffusers ACE-Step 1.5 XL turbo needed an estimated
+  10.9 GiB). It is recommended on a GPU (Apple MPS or CUDA); on the processor it runs in float32 at
+  about twice that memory and is not timed, so the processor-only row names the remote backends
+  instead. The XL turbo checkpoint stays in the catalog and runs as before on `acestep`.
+
+### Fixed
+
+- **The AbstractMusic selection tests follow the plugin's engine table** (`tests/test_music_backend_selection_abstractmusic.py`).
+  Two tests asserted the 0.3.0 inventory (seven backends, four download plans) and failed with
+  abstractmusic 0.4.0 and later, which register `acestep15` and `heartmula`; they now read
+  `abstractmusic.engines.ENGINES` (0.6.0) and skip on an older AbstractMusic.
+- **The music metadata header is bounded, never dropped whole** (`server/audio_endpoints.py`). Over
+  4 KiB, `X-AbstractCore-Music-Metadata` carries the keys that fit (what ran first: `model_id`,
+  `model_id_source`, `backend`, `runtime`, `task`, the length, ...), with `truncated: true` and
+  `omitted` naming the keys left out; it was absent.
+- **`POST /v1/audio/music` answers JSON on request** (`server/audio_endpoints.py`). With
+  `Accept: application/json` (and no `audio/*` type) the route returns `audio_base64`,
+  `content_type`, `format`, `backend_id`, `model` and the whole `metadata`, uncapped; the audio
+  bytes with headers remain the answer for `audio/*` and `*/*`.
+- **A music task the host does not know is refused, not "install abstractcore"** (`capabilities/registry.py`,
+  `server/audio_endpoints.py`). `llm.music.generate(task="foo")` and `POST /v1/audio/music {"task": "foo"}` are
+  request refusals (`400`, `named_by_source: task`) naming the tasks the host takes: `text_to_music` (aliases
+  `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` and `text_to_audio` (aliases `sound`, `sfx`,
+  `sound_generation`, `audio_generation`). They were `501 not_implemented` with an install hint.
+- **`lyrics_to_music` reaches the plugin as its own operation on every path** (`core/output_specs.py`,
+  `providers/base.py`, `config/capability_defaults.py`). `generate(output={"task": "lyrics_to_music"})` and the
+  server route folded it into `text_to_music`, while `list_operations` advertised it; the plugin now receives
+  the task the request named. The generated item's task stays `music_generation`.
+- **The host's `music_*` configuration keys are refused as request fields and route options**
+  (`capabilities/registry.py`, `providers/base.py`). `music_duration_s=20` sent as a request field, or set as an
+  `output.music` route option, reached the backend as an unread request field and changed nothing. It is now
+  refused by name: `400` from the request, `409` (`named_by: stored_route`) from the route. `music_model_id` is
+  no longer a request model selector (`model`, synonym `model_id`), and `model` and `model_id` that disagree
+  are refused, as `provider`/`backend` already were.
+- **`format` and `response_format` that disagree are refused** (`server/audio_endpoints.py`, `providers/base.py`)
+  with `400`, as `seconds`/`duration_s` already were; `format` silently won.
+- **A music backend whose runtime this install lacks is answered `501`** (`server/audio_endpoints.py`), as the
+  docs said, when the plugin's error carries `dependency_missing` (AbstractMusic's
+  `OptionalDependencyMissingError`, 0.6.2); it was `500`.
+- **The music discovery routes list every task unless one is asked** (`server/app.py`). `/v1/audio/music/models`,
+  `/providers` and `/provider-details` filtered on `text_to_music` by default, hiding the sound-effect models and
+  providers that `/v1/capabilities/music/models` showed; `task` is now optional on both families alike.
+- **Load-time body keys are not forwarded as request fields** (`server/audio_endpoints.py`). `device`,
+  `torch_dtype`, `pipeline_class` and `revision` configure the capability core for the request and no longer
+  travel to the backend as well. The unread `text_planner` body key is gone; `text_planner_mode` is the
+  request field, forwarded to the plugin.
+- **The recommended ACE-Step download names the route's backend** (`docs/recommended-models.md`):
+  `abstractcore models download acestep ACE-Step/acestep-v15-xl-turbo-diffusers`.
+
 ## [2.43.2] - 2026-12-12
 
 ### Changed
