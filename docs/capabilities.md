@@ -451,9 +451,9 @@ The server exposes the same deep catalogs through:
 - `POST /v1/vision/jobs/videos/generations`
 - `POST /v1/vision/jobs/videos/edits`
 
-A music request names its backend (`provider`, any name AbstractMusic registers: `acestep15`,
-`heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`,
-`elevenlabs-music`, `acemusic`) or a model one backend declares, or the host sets
+A music or sound-effect request names its backend (`provider`, any name AbstractMusic registers:
+`acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`,
+`stable-audio`, `diffusers`, `elevenlabs-music`, `acemusic`) or a model one backend declares, or the host sets
 `music_backend`; no backend is chosen for you. The remote backends are `elevenlabs-music`
 (`ELEVENLABS_API_KEY`) and `acemusic` with `music_acemusic_base_url` pointing at a self-hosted
 ACE-Step API server (the hosted ACE Music service is retired). The server music route accepts

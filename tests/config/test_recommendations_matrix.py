@@ -29,7 +29,7 @@ from abstractcore.config import recommendations as rec
 from tests.models_engines_fakes import synthetic_host
 
 ROOT = Path(__file__).resolve().parents[2]
-CAPABILITY_IDS = ["text", "vision", "speech_output", "speech_input", "image", "video", "music", "embeddings"]
+CAPABILITY_IDS = ["text", "vision", "speech_output", "speech_input", "image", "video", "music", "sound", "embeddings"]
 STATUSES = {"recommended", "covered", "unavailable"}
 
 
@@ -150,7 +150,7 @@ def test_the_starter_set_the_writers_use_is_unchanged():
     }
     # ...and they are views of the one table, never a second copy.
     assert {k for k, r in cd.RECOMMENDED_MODELS.items() if r.starter} == set(cd.RECOMMENDED_MODEL_DOWNLOADS)
-    assert {k for k, r in cd.RECOMMENDED_MODELS.items() if not r.starter} == {"output.music"}
+    assert {k for k, r in cd.RECOMMENDED_MODELS.items() if not r.starter} == {"output.music", "output.sound"}
 
 
 def _hosts(matrix):
@@ -309,6 +309,34 @@ def test_music_follows_the_pytorch_builds_and_the_memory_gate(matrix):
     assert "remote music backend" in cpu["reason"]
 
 
+def test_sound_effects_follow_the_pytorch_builds_and_the_memory_gate(matrix):
+    """MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own runtime: 6.6 GB of weights resident and
+    12.4 GB held by the Metal driver at the peak of a request, measured on MPS; the peak is the need."""
+    MOSS = "OpenMOSS-Team/MOSS-SoundEffect-v2.0"
+    intel = _cls(matrix, "intel_mac")["entries"]["sound"]
+    assert intel["status"] == "unavailable" and "PyTorch" in intel["reason"] and "2.2.2" in intel["reason"]
+    assert "no sound-effect engine in AbstractFramework runs without PyTorch" in intel["reason"]
+    nvidia = _cls(matrix, "nvidia")["entries"]["sound"]
+    assert (nvidia["status"], nvidia["provider"], nvidia["model"], nvidia["device"]) == (
+        "recommended", "moss-soundeffect", MOSS, "NVIDIA GPU (CUDA)")
+    assert nvidia["engine"] == "MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime)"
+    assert nvidia["memory_need_source"] == "measured" and nvidia["memory_need_bytes"] == 12_400_000_000
+    assert nvidia["download_bytes"] == 11_225_706_220 and nvidia["download_provider"] == "huggingface"
+    assert nvidia["notes"] == ["The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured."]
+    assert _cls(matrix, "nvidia_16gb")["entries"]["sound"]["status"] == "recommended"  # 11.5 GiB in 16 GiB
+    for gib in (8, 16):  # the request peak does not fit macOS's GPU memory limit on these Macs
+        small = _apple_class_for(matrix, gib)["entries"]["sound"]
+        assert small["status"] == "unavailable" and "measured with AbstractMusic/moss-soundeffect" in small["reason"]
+        assert "stabilityai/stable-audio-3-small-sfx" in small["reason"]  # the smaller sound-effect model
+    assert _apple_class_for(matrix, 24)["entries"]["sound"]["status"] == "recommended"
+    assert _apple_class_for(matrix, 128)["entries"]["sound"]["status"] == "recommended"
+    cpu = _cls(matrix, "cpu")["entries"]["sound"]  # validated on MPS, runs on CUDA; float32 on the processor
+    assert cpu["status"] == "unavailable" and "on the processor it runs in float32" in cpu["reason"]
+    # Sound effects are not a starter row: opt in like music, never seeded or applied by itself.
+    assert cpu["starter"] is False and nvidia["starter"] is False
+    assert "output.sound" not in cd.recommended_capability_default_routes(synthetic_host("metal128"))
+
+
 def test_every_recommended_artifact_is_a_catalog_row_with_a_verified_size():
     for key, r in cd.RECOMMENDED_MODELS.items():
         if key == "input.text":
@@ -367,7 +395,8 @@ def test_cli_host_answers_for_this_machine(capsys, monkeypatch):
     assert payload["entries"]["text"]["artifact"] == "mlx-community/Qwen3.8-Flash-Next-4bit"
     assert payload["entries"]["video"]["status"] == "recommended"
     assert main(["models", "recommendations", "--host"]) == 0
-    assert "Music generation: acestep15" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Music generation: acestep15" in out and "Sound effects: moss-soundeffect" in out
 
 
 # ---------------------------------------------------------------------------

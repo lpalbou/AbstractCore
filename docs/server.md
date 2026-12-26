@@ -1392,8 +1392,8 @@ backend without these methods answers `501` naming the missing method, including
 | Field | Required | Notes |
 |---|---:|---|
 | `prompt` or `input` or `text` | yes | Music generation prompt. |
-| `provider` | no | Music backend selector: any name AbstractMusic registers, by full id or short name, for example `acestep15`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`, `elevenlabs-music` or `acemusic`. The provider-scoped path can also select a backend, e.g. `/acestep15/v1/audio/music`. A name no registered backend has is `400`. |
-| `model` | no | Music model id: a Hugging Face repo id one registered backend declares (`ACE-Step/Ace-Step1.5`, `stabilityai/stable-audio-3-small-sfx`); named alone it selects that backend. `acemusic/ace-step-api` for a self-hosted ACE-Step API server. |
+| `provider` | no | Music backend selector: any name AbstractMusic registers, by full id or short name, for example `acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`, `elevenlabs-music` or `acemusic`. The provider-scoped path can also select a backend, e.g. `/acestep15/v1/audio/music`. A name no registered backend has is `400`. |
+| `model` | no | Music model id: a Hugging Face repo id one registered backend declares (`ACE-Step/Ace-Step1.5`, `OpenMOSS-Team/MOSS-SoundEffect-v2.0`); named alone it selects that backend. `acemusic/ace-step-api` for a self-hosted ACE-Step API server. |
 | `lyrics` | no | Optional lyrics for vocal music backends. |
 | `task` | no | `text_to_music` (default) or `text_to_audio` for a sound effect. A sound effect is answered from the `sound` output. |
 | `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it a sound effect is 5 seconds and music keeps the backend default (30 seconds for Stable Audio 3); the model's maximum still applies. |
@@ -1405,7 +1405,7 @@ backend without these methods answers `501` naming the missing method, including
 | `bpm` / `keyscale` / `timesignature` | no | Tempo (whole number), key (`F major`, `Am`) and metre (`4/4`) for the song models that take them (ACE-Step 1.5, HeartMuLa, MiniMax-Music3). |
 | `vocal_language` | no | Language code (ISO 639-1 such as `en`, `fr`; `yue` for Cantonese) or an English language name for sung lyrics. |
 | `composition_plan` | no | A plan object (`sections` with `name`, `duration_ms`, `lines`; `positive_global_styles`, `negative_global_styles`): rendered into section-tagged lyrics, styles and the length for the local song models, sent as written to ElevenLabs. |
-| `negative_prompt` | no | For the models that have one (the ACE-Step XL checkpoints). |
+| `negative_prompt` | no | For the models that have one (MOSS-SoundEffect, the ACE-Step XL checkpoints). |
 | `enhance_prompt` / `structure_prompt` / `auto_lyrics` | no | Prompt/lyrics planning controls for compatible music backends. |
 | `text_planner_mode` | no | Host/plugin text-planning mode such as `auto`, `on`, or `off`. |
 | `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. Both given and different: `400`. |
@@ -1416,8 +1416,8 @@ backend without these methods answers `501` naming the missing method, including
 The base install includes AbstractMusic's remote backends: `elevenlabs-music`
 (`ELEVENLABS_API_KEY`) and `acemusic`, which needs `music_acemusic_base_url` pointing at a
 self-hosted ACE-Step API server (the hosted ACE Music service is retired; `ACEMUSIC_API_KEY`
-is that server's key). The local engines (`acestep15`, `heartmula`, `minimax-music3`, `acestep`,
-`stable-audio-3`, `stable-audio`, `diffusers`) come with `abstractcore[apple]` or
+is that server's key). The local engines (`acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`,
+`acestep`, `stable-audio-3`, `stable-audio`, `diffusers`) come with `abstractcore[apple]` or
 `abstractcore[gpu]`; `GET /v1/audio/music/provider-details` says which can run on this machine
 and `abstractcore models download <backend> <model>` fetches declared weights.
 

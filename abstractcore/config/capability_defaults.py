@@ -483,6 +483,18 @@ RECOMMENDED_MODELS: Dict[str, RecommendedModel] = {
         download={"provider": "huggingface", "artifact": "ACE-Step/Ace-Step1.5"},
         starter=False,
     ),
+    # Sound effects: MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime
+    # (`moss-soundeffect`, AbstractMusic 0.7.0): 1 to 30 s of 48 kHz mono audio from a text
+    # description in any language its tokenizer covers, with a negative prompt. Not a starter row
+    # (opt in, like music); fit-gated on the memory AbstractMusic measured on Apple MPS in bfloat16
+    # (6.6 GB of weights resident, 12.4 GB held by the Metal driver at the peak of a request).
+    # Recommended on a GPU (Apple MPS or CUDA), like ACE-Step 1.5. AbstractMusic loads it from the
+    # local Hugging Face cache only: the download is the 11.2 GB its runtime reads.
+    "output.sound": RecommendedModel(
+        route=CapabilityRouteDefault(provider="moss-soundeffect", model="OpenMOSS-Team/MOSS-SoundEffect-v2.0"),
+        download={"provider": "huggingface", "artifact": "OpenMOSS-Team/MOSS-SoundEffect-v2.0"},
+        starter=False,
+    ),
     # Text embeddings: Qwen3 Embedding 0.6B on every host (operator ruling 2026-11-18: THE
     # default embedding model of every install), on AbstractCore's own embedder (Sentence
     # Transformers on PyTorch: CUDA, Apple MPS or the processor). The route stores the
@@ -524,7 +536,7 @@ RECOMMENDED_MODEL_DOWNLOADS: Dict[str, Dict[str, str]] = {
 #     as a route that fails at first use. It is reported instead, with the
 #     reason, by `recommended_unavailable_routes()` -- the grid then shows the
 #     row unset with that reason and apply-recommended reports it;
-#   - a FIT-GATED row (`_FIT_GATED_ROUTES`: image, video, music) is also
+#   - a FIT-GATED row (`_FIT_GATED_ROUTES`: image, video, music, sound) is also
 #     dropped, the same way, where the catalog's fit estimate says its model
 #     does not fit the host's memory (a CONFIGURED route on those rows is
 #     judged by the same verdict: `configured_routes_unavailable`). Text is
@@ -571,6 +583,7 @@ _RECOMMENDED_PROVIDER_ENGINE = {
     "mlx-whisper": "mlx",
     "acestep": "torch",
     "acestep15": "torch",
+    "moss-soundeffect": "torch",
     "diffusers": "torch",
     # As a ROUTE provider a recommendation names it only for text embeddings
     # (`embedding.text`): AbstractCore's embedder, Sentence Transformers on PyTorch.
@@ -583,6 +596,7 @@ _ENGINE_VIA = {
     "mlx-whisper": "mlx-whisper speech input runs on MLX, and ",
     "acestep": "ACE-Step music generation runs on PyTorch, and ",
     "acestep15": "ACE-Step 1.5 music generation runs on PyTorch, and ",
+    "moss-soundeffect": "MOSS-SoundEffect sound effect generation runs on PyTorch, and ",
     "diffusers": "Diffusers image generation runs on PyTorch, and ",
     "huggingface": "The embedding model runs on PyTorch (Sentence Transformers), and ",
 }
@@ -635,6 +649,13 @@ _UNAVAILABLE_NEXT_STEP = {
         "set output.music to a remote music backend: elevenlabs-music (with its API key), or acemusic "
         "with music_acemusic_base_url pointing at a self-hosted ACE-Step API server"
     ),
+    # Every sound-effect backend AbstractMusic has (moss-soundeffect, stable-audio-3, stable-audio)
+    # runs on PyTorch, and no remote one makes sound effects: a host without PyTorch has no path.
+    "output.sound": (
+        "no sound-effect engine in AbstractFramework runs without PyTorch today (AbstractMusic's "
+        "moss-soundeffect, stable-audio-3 and stable-audio backends all run on it, and no remote backend "
+        "makes sound effects); generate sound effects on a computer with Apple silicon or an NVIDIA GPU"
+    ),
 }
 # output.image names only the three settings (operator ruling 2026-09-29). Apple
 # silicon never reaches this (MLX-Gen runs there), nor does an NVIDIA GPU (its
@@ -668,6 +689,14 @@ _TOO_LARGE_NEXT_STEP = {
         "use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), "
         "or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server"
     ),
+    # Backend and model ids are abstractmusic's. Stable Audio 3 Small SFX is far smaller (the
+    # provider measured about 2 GB of GPU memory; AbstractMusic has not measured it) under the
+    # Stability AI Community License, which is not a permissive licence.
+    "output.sound": (
+        "use a computer with more memory, or AbstractMusic's smaller sound-effect model: set output.sound to "
+        "stable-audio-3 with stabilityai/stable-audio-3-small-sfx (Stability AI Community License; about 2 GB "
+        "of GPU memory, the provider's figure)"
+    ),
 }
 # The same, where the host's accelerator words it differently (the key is
 # `(accelerator, route)`): an NVIDIA GPU's image pick is judged against GPU
@@ -680,7 +709,7 @@ _TOO_LARGE_NEXT_STEP_BY_ACCELERATOR = {
 # says the model fits this host's memory.
 # Image joined 2026-09-28 (operator ruling: a recommendation must fit): FLUX.2
 # klein 4B needs ~8.5 GiB, which an 8 GB Mac cannot give a model.
-_FIT_GATED_ROUTES = frozenset({"output.image", "output.video", "output.music"})
+_FIT_GATED_ROUTES = frozenset({"output.image", "output.video", "output.music", "output.sound"})
 # What each mlx-gen route generates, for the reason sentence.
 _MLX_GEN_WORK = {"output.image": "image generation", "output.video": "video generation"}
 
@@ -748,6 +777,14 @@ def recommended_route_unavailable_reason(
             return (
                 "ACE-Step 1.5 on AbstractMusic's runtime is recommended on a GPU (Apple MPS or CUDA): on the "
                 "processor it runs in float32, about twice the 5.5 GB measured on MPS, and is not timed"
+            )
+        if pid == "moss-soundeffect" and accelerator not in ("metal", "cuda"):
+            # Validated on Apple MPS (bfloat16, 6.6 GB of weights resident, measured); CUDA runs it. On
+            # the processor AbstractMusic runs the transformers in float32, about twice that, and has
+            # not timed it: not a recommendation there.
+            return (
+                "MOSS-SoundEffect on AbstractMusic's runtime is recommended on a GPU (Apple MPS or CUDA): on the "
+                "processor it runs in float32, about twice the 6.6 GB of weights measured on MPS, and is not timed"
             )
         return None
     if pid == "mlx-gen":
@@ -957,7 +994,7 @@ def recommended_unavailable_routes(host: Optional[Mapping[str, Any]] = None) -> 
     `output.image` except on an NVIDIA GPU, whose image pick is Diffusers
     (`by_accelerator`; there it is here only where the catalog says it does
     not fit the GPU's memory). On Apple
-    silicon the memory-gated rows (`_FIT_GATED_ROUTES`: image, video) are here
+    silicon the memory-gated rows (`_FIT_GATED_ROUTES`: image, video, music, sound) are here
     where the catalog says their model does not fit: `output.image` on an 8 GB
     Mac (FLUX.2 klein 4B needs ~8.5 GiB), `output.video` below 32 GiB of
     unified memory (a 24 GiB Mac only after raising the GPU memory limit). Such a route stays UNSET with this reason rather than
@@ -1474,7 +1511,7 @@ def iter_capability_default_specs() -> Iterable[CapabilityDefaultSpec]:
         ("output", "video.text_to_video", "Video Generation", "text_to_video", "abstractvideo or abstractvision", {}),
         ("output", "video.image_to_video", "Image To Video", "image_to_video", "abstractvideo or abstractvision", {}),
         ("output", "voice", "Voice Output", "text_to_speech", "abstractvoice", {"voice": "default"}),
-        ("output", "sound", "Sound Effects Output", "sound_generation", "abstractsound or abstractmusic", {}),
+        ("output", "sound", "Sound Effects Output", "sound_generation", "abstractmusic", {}),
         ("output", "music", "Music Output", "music_generation", "abstractmusic", {}),
         ("output", "scene3d", "3D Scene Output", "scene3d_generation", "abstract3d", {}),
         ("output", "scene3d.text_to_scene3d", "Text To 3D", "text_to_scene3d", "abstract3d", {}),

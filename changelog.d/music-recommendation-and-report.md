@@ -10,9 +10,6 @@
   10.9 GiB). It is recommended on a GPU (Apple MPS or CUDA); on the processor it runs in float32 at
   about twice that memory and is not timed, so the processor-only row names the remote backends
   instead. The XL turbo checkpoint stays in the catalog and runs as before on `acestep`.
-- **Requires `abstractmusic>=0.6.2`** (`pyproject.toml`, base and the `apple` / `gpu` settings): the
-  release whose plugin lists `lyrics_to_music` for every lyrics model, refuses a host-configured
-  length the model cannot make, and carries the `dependency_missing` contract the server reads.
 
 ### Fixed
 

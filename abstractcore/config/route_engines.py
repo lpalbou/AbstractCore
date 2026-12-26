@@ -288,7 +288,7 @@ def _dist_version(dist: str) -> str:
 # the Apple speech-input pick names it only where `mlx_whisper` is importable (round 16).
 def provider_engine_installed(provider: Any) -> Optional[bool]:
     """True / False for an in-process provider a recommendation can name (mlx, mlx-gen,
-    diffusers, acestep, acestep15, mlx-whisper), None for any other provider (not judged).
+    diffusers, acestep, acestep15, moss-soundeffect, mlx-whisper), None for any other provider (not judged).
     Lookups only."""
 
     pid = str(provider or "").strip().lower()
@@ -298,7 +298,7 @@ def provider_engine_installed(provider: Any) -> Optional[bool]:
         return _importable("mlx_whisper")
     if pid == "mlx-gen":
         return _distributed("abstractvision") and _distributed("mlx-gen")
-    if pid in ("diffusers", "acestep", "acestep15"):
+    if pid in ("diffusers", "acestep", "acestep15", "moss-soundeffect"):
         return _importable("torch")
     if pid == "huggingface":
         # The one recommendation that names it as a route provider is text embeddings.
@@ -310,7 +310,7 @@ def provider_engines_installed() -> Dict[str, bool]:
     """`{provider: installed}` for every provider `provider_engine_installed` judges."""
 
     out: Dict[str, bool] = {}
-    for pid in ("mlx", "mlx-gen", "diffusers", "acestep", "acestep15", "mlx-whisper", "huggingface"):
+    for pid in ("mlx", "mlx-gen", "diffusers", "acestep", "acestep15", "moss-soundeffect", "mlx-whisper", "huggingface"):
         value = provider_engine_installed(pid)
         if value is not None:
             out[pid] = bool(value)
