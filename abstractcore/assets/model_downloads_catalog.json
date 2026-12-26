@@ -6047,6 +6047,52 @@
       "notes": "The AbstractFramework recommended music model (output.music): ACE-Step 1.5 under the MIT licence, run by AbstractMusic's own PyTorch runtime (acestep15: CUDA, Apple MPS in bfloat16, or the processor in float32), songs with lyrics or instrumentals from 10 s to 10 minutes as 48 kHz stereo WAV. AbstractMusic loads it from the local Hugging Face cache only: download it first (abstractcore models download acestep15 ACE-Step/Ace-Step1.5). Its memory need is measured on MPS."
     },
     {
+      "id": "moss-soundeffect-v2",
+      "family": "moss-soundeffect",
+      "display_name": "MOSS-SoundEffect v2.0 (sound effects)",
+      "vendor": "OpenMOSS",
+      "params_total": null,
+      "params_active": null,
+      "license": "apache-2.0",
+      "capabilities_key": null,
+      "tags": [
+        "sound"
+      ],
+      "starter": false,
+      "artifacts": [
+        {
+          "provider": "huggingface",
+          "artifact": "OpenMOSS-Team/MOSS-SoundEffect-v2.0",
+          "quant": "bf16",
+          "download_bytes": 11225706220,
+          "size_source": "catalog",
+          "verified": true,
+          "route": {
+            "key": "output.sound",
+            "provider": "moss-soundeffect",
+            "model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0"
+          },
+          "upstream": {
+            "method": "hf_api",
+            "checked": "2026-12-26",
+            "revision": "517659da401f2702565ddafda9379efc7ccfc6ab"
+          },
+          "resident": {
+            "bytes": 12400000000,
+            "source": "torch.mps.driver_allocated_memory 12.4 GB at the peak of a request (the activations of the 1500 frames it always renders), with 6.6 GB of weights resident (torch.mps.current_allocated_memory after loading the three networks: Qwen3-1.7B text encoder 3.4 GB bfloat16, DiT 2.9 GB bfloat16, VAE decoder 0.3 GB float32), the same after 3 s, 8 s, 10 s and 30 s requests: Apple M5 Max 128 GB, macOS, torch 2.12 (MPS), abstractmusic 0.7.0 runtime moss-soundeffect, 2026-12-26 (AbstractMusic's capability registry, runtime.memory_gb.resident_bfloat16 and memory_measured_on)",
+            "measured_with": "AbstractMusic/moss-soundeffect on Apple MPS in bfloat16"
+          },
+          "note": "11,225,706,220 bytes: the eleven files AbstractMusic's moss-soundeffect runtime reads (model_index.json, scheduler/, text_encoder/ weights, config and index, tokenizer/tokenizer.json, transformer/ weights and config, vae/) at revision 517659da, read with the Hugging Face model API on 2026-12-26; its declared download plan fetches exactly these (the repository's README, .gitattributes and the tokenizer's split vocabulary files are left out). BF16 transformers, float32 VAE decoder."
+        }
+      ],
+      "capabilities_override": {
+        "text": false,
+        "vision": false,
+        "sound_generation": true
+      },
+      "notes": "The AbstractFramework recommended sound-effect model (output.sound): MOSS-SoundEffect v2.0 under the Apache-2.0 licence, run by AbstractMusic's own PyTorch runtime (moss-soundeffect: CUDA, Apple MPS in bfloat16, or the processor in float32), 0.1 to 30 s of sound from an English or Chinese description, with a negative prompt, as 48 kHz mono WAV; it always renders 30 s and crops. AbstractMusic loads it from the local Hugging Face cache only: download it first (abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0). Its memory need is measured on MPS."
+    },
+    {
       "id": "acestep-v15-xl-turbo",
       "family": "ace-step",
       "display_name": "ACE-Step 1.5 XL turbo (music)",

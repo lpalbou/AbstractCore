@@ -65,7 +65,7 @@ engine's own table:
 | `piper` | `en_US-amy-medium` (or a language: `en`) | AbstractVoice's Piper voice folder (`~/.piper/models`); fetch with `abstractvoice-prefetch --piper en` |
 | `f5_tts`, `chroma` | any | AbstractVoice's cloning folders (`~/.cache/abstractvoice/openf5`, `.../chroma`); fetch with `abstractvoice-prefetch --openf5` / `--chroma` |
 | `supertonic` | `supertonic-3` | AbstractVoice's Supertonic cache |
-| `acestep15`, `heartmula`, `minimax-music3`, `stable-audio-3`, `stable-audio`, `acestep`, `diffusers` | a repo id | the Hugging Face cache (`acemusic` and `elevenlabs-music` are remote) |
+| `acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `stable-audio-3`, `stable-audio`, `acestep`, `diffusers` | a repo id | the Hugging Face cache (`acemusic` and `elevenlabs-music` are remote) |
 | `mlx-gen`, `mflux`, `sdcpp` | a repo id, or an AbstractVision preset name (`klein-4b`, `FLUX.2-dev`) | the preset's repository in the Hugging Face cache; `sdcpp` also takes a local GGUF file |
 | `triposr`, `trellis2`, `step1x`, `hunyuan3d` (and their `abstract3d:` ids) | a repo id | the Hugging Face cache |
 | `mlx`, `mlx-vlm`, `huggingface`, `transformers` | a repo id (`:QUANT` for GGUF) | the Hugging Face cache (MLX also checks its MTP companion) |

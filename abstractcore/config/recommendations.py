@@ -2,7 +2,7 @@
 
 `recommended_models(host)` is THE per-host answer for every capability the
 framework recommends a model for: text, image input (vision), speech output,
-speech input, image generation, video generation, music and text embeddings. It adds no
+speech input, image generation, video generation, music, sound effects and text embeddings. It adds no
 recommendation of its own; it reads the ones that exist:
 
     text           `model_catalog.recommended_text_model()` (Apple silicon:
@@ -58,6 +58,7 @@ RECOMMENDATION_CAPABILITIES: Tuple[Tuple[str, str, str, Tuple[str, ...]], ...] =
     ("image", "output.image", "Image generation", ("text_to_image",)),
     ("video", "output.video", "Video generation", ("text_to_video", "image_to_video")),
     ("music", "output.music", "Music generation", ("text_to_music",)),
+    ("sound", "output.sound", "Sound effects", ("text_to_audio",)),
     ("embeddings", "embedding.text", "Text embeddings", ("text_embedding",)),
 )
 
@@ -129,6 +130,7 @@ _ENGINE_LABEL = {
     "mlx-whisper": "mlx-whisper on MLX (AbstractVoice)",
     "acestep": "ACE-Step on Diffusers and PyTorch (AbstractMusic)",
     "acestep15": "ACE-Step 1.5 on PyTorch (AbstractMusic's own runtime)",
+    "moss-soundeffect": "MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime)",
     "diffusers": "Diffusers on PyTorch (AbstractVision)",
     "huggingface": "Sentence Transformers on PyTorch (AbstractCore)",
 }
@@ -139,6 +141,7 @@ _MEASURED_WITH = {
     "mlx-gen": "AbstractVision/mlx-gen",
     "diffusers": "AbstractVision/diffusers with model CPU offload",
     "acestep15": "AbstractMusic/acestep15 on Apple MPS in bfloat16",
+    "moss-soundeffect": "AbstractMusic/moss-soundeffect on Apple MPS in bfloat16",
 }
 
 
@@ -161,8 +164,8 @@ def _device(provider: str, accelerator: str) -> str:
     if provider == "huggingface":
         # AbstractCore's embedder (the route option `device: gpu`): CUDA, then MPS, then the processor.
         return {"metal": "Apple GPU (MPS)", "cuda": "NVIDIA GPU (CUDA)"}.get(accelerator, "processor")
-    if provider in ("acestep", "acestep15"):
-        # abstractmusic acestep / acestep15: CUDA, then MPS (bfloat16), then CPU (float32).
+    if provider in ("acestep", "acestep15", "moss-soundeffect"):
+        # abstractmusic acestep / acestep15 / moss-soundeffect: CUDA, then MPS (bfloat16), then CPU (float32).
         return {"metal": "Apple GPU (MPS, bfloat16)", "cuda": "NVIDIA GPU (CUDA)"}.get(accelerator, "processor (float32)")
     if provider == "diffusers":
         # abstractvision diffusers, device "auto": CUDA, then MPS, then CPU.
@@ -191,7 +194,7 @@ def _device_notes(provider: str, accelerator: str) -> List[str]:
         ]
     if provider == "acestep" and accelerator not in ("metal", "cuda"):
         return ["On the processor AbstractMusic runs it in float32: about twice the memory shown."]
-    if provider == "acestep15" and accelerator == "cuda":
+    if provider in ("acestep15", "moss-soundeffect") and accelerator == "cuda":
         return ["The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured."]
     if provider == "diffusers" and accelerator == "cuda":
         # abstractvision `_cuda_offload_decision` (cpu_offload "auto", >= 0.3.32).
@@ -775,7 +778,7 @@ def add_recommendations_parser(sub: Any) -> None:
         help="The recommended model for every capability, per machine class (or for this machine)",
         description=(
             "Print the recommended model for every capability (text, image input, speech output, "
-            "speech input, image, video, music) on every machine class: Apple silicon by unified "
+            "speech input, image, video, music, sound effects) on every machine class: Apple silicon by unified "
             "memory, Linux or Windows with an NVIDIA GPU, processor-only Linux or Windows, Intel Macs. "
             "Unavailable cells say why. Reads only: nothing is probed but the catalog, nothing is "
             "downloaded. --host answers for this machine instead."

@@ -1,7 +1,8 @@
 # Recommended models
 
 AbstractCore recommends one model for each capability of the framework: text and chat, image
-input (vision), speech output, speech input, image generation, video generation and music. The
+input (vision), speech output, speech input, image generation, video generation, music and sound
+effects. The
 recommendation depends on the machine: its platform, its GPU, and on Apple silicon its unified
 memory. This page lists every recommendation for every kind of machine, explains how each one is
 chosen, and shows how to read the same data from the CLI, from Python and as JSON.
@@ -63,13 +64,21 @@ website.
   runtimes that offload those parts need far less (Wan 2.2 runs TI2V-5B at 720p on one 24 GB GPU
   with offloading). The recommendation follows AbstractVision's default canvas; where only
   832x480 fits (64 GB Macs) the table says so and you set the route yourself.
-- **Music** is ACE-Step 1.5 XL turbo on AbstractMusic's `acestep` backend (Diffusers on PyTorch:
-  CUDA, Apple MPS in bfloat16, or the processor in float32).
+- **Music** is ACE-Step 1.5 (MIT) on AbstractMusic's own PyTorch runtime, the `acestep15` backend
+  (CUDA or Apple MPS in bfloat16; on the processor it runs in float32 and is not recommended).
+- **Sound effects** are MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime,
+  the `moss-soundeffect` backend (CUDA or Apple MPS in bfloat16; on the processor it runs in float32
+  and is not recommended): 0.1 to 30 seconds of 48 kHz mono audio from an English or Chinese
+  description, with a negative prompt. The memory figure is AbstractMusic's,
+  measured on Apple MPS: 6.6 GB of weights stay resident and the Metal driver holds 12.4 GB at the
+  peak of a request, so it is recommended from a 24 GB Mac and on a 16 GB NVIDIA GPU. Where it does
+  not fit, the entry names AbstractMusic's smaller sound-effect model, Stable Audio 3 Small SFX
+  (`stable-audio-3`, Stability AI Community License).
 
 A capability is **not available** on a machine when its engine has no build for the platform, when
 the engine runs in-process and is not installed in your Python environment (MLX-Gen or PyTorch on
 the light install profile; the reason names the install command), or,
-for image, video and music, when the model does not fit the machine's memory; the entry then says
+for image, video, music and sound effects, when the model does not fit the machine's memory; the entry then says
 why and what to use instead. Text always has an entry: a tier whose estimate doubts it (8 GB) is
 still the tier, with its warning.
 
@@ -81,18 +90,24 @@ writes them as capability defaults where the machine can run them, and `apply-re
 (`seeded: recommended-v1`) gains speech input the next time it loads, unless you set that route
 yourself. Select speech input alone with `abstractcore config apply-recommended --only stt`.
 
-Music is a recommendation you apply yourself:
+Music and sound effects are recommendations you apply yourself:
 
 ```bash
 abstractcore config set-default output.music --provider acestep15 --model ACE-Step/Ace-Step1.5
 abstractcore models download acestep15 ACE-Step/Ace-Step1.5
+abstractcore config set-default output.sound --provider moss-soundeffect --model OpenMOSS-Team/MOSS-SoundEffect-v2.0
+abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0
 ```
 
 The recommended music model is ACE-Step 1.5 (MIT) on AbstractMusic's own PyTorch runtime: songs
 with lyrics or instrumentals from 10 s to 10 minutes as 48 kHz stereo WAV. The download fetches the
 6.3 GB the runtime reads; the model stays resident at 5.5 GB (measured on Apple MPS), so it runs on
-a 16 GB Mac. faster-whisper downloads Whisper base on first use. AbstractMusic loads ACE-Step from
-the local Hugging Face cache only, so download it first. Both engines are local: they install with
+a 16 GB Mac. The recommended sound-effect model is MOSS-SoundEffect v2.0 (Apache-2.0) on the same
+kind of runtime: 0.1 to 30 s of 48 kHz mono sound from an English or Chinese description, with a
+negative prompt; the
+download is the 11.2 GB the runtime reads, 6.6 GB of weights stay resident and a request peaks at
+12.4 GB (measured on Apple MPS), so it runs from a 24 GB Mac. AbstractMusic loads both from the local
+Hugging Face cache only, so download them first. Both engines are local: they install with
 `pip install "abstractcore[apple]"` (Apple silicon) or `pip install "abstractcore[gpu]"` (NVIDIA / AMD).
 
 ### Fit verdicts on this page
@@ -263,6 +278,27 @@ Route `output.music` (text to music).
 - Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory: The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured.
 - Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together): The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured.
 
+### Sound effects
+
+Route `output.sound` (text to audio).
+
+| Machine | Recommended model | Engine, device | Download | Memory need | Fit |
+|---|---|---|---|---|---|
+| Apple silicon Mac, 8 GB | Not available: MOSS-SoundEffect v2.0 (sound effects) needs about 11.5 GiB of memory while it generates (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16; this engine's figure, not the model's minimum), and macOS's GPU memory limit on this Mac is about 6.0 GiB, about 4.0 GiB of it left for a model after working buffers; use a computer with more memory, or AbstractMusic's smaller sound-effect model: set output.sound to stable-audio-3 with stabilityai/stable-audio-3-small-sfx (gated weights, Stability AI Community License; Stability measured about 2 GB of GPU memory in float16 on CUDA, AbstractMusic runs it in float32 on a Mac and has not measured it) | | | | |
+| Apple silicon Mac, 16 GB | Not available: MOSS-SoundEffect v2.0 (sound effects) needs about 11.5 GiB of memory while it generates (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16; this engine's figure, not the model's minimum), and macOS's GPU memory limit on this Mac is about 12.0 GiB, about 10.0 GiB of it left for a model after working buffers; use a computer with more memory, or AbstractMusic's smaller sound-effect model: set output.sound to stable-audio-3 with stabilityai/stable-audio-3-small-sfx (gated weights, Stability AI Community License; Stability measured about 2 GB of GPU memory in float16 on CUDA, AbstractMusic runs it in float32 on a Mac and has not measured it) | | | | |
+| Apple silicon Mac, 18 GB | Not available: MOSS-SoundEffect v2.0 (sound effects) needs about 11.5 GiB of memory while it generates (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16; this engine's figure, not the model's minimum), and macOS's GPU memory limit on this Mac is about 13.5 GiB, about 11.5 GiB of it left for a model after working buffers. It fits once macOS lets the GPU use 14 GiB: run `sudo sysctl iogpu.wired_limit_mb=14336` in a terminal (asks for your password; lasts until the Mac restarts), then load it. | | | | |
+| Apple silicon Mac, 24 GB | `OpenMOSS-Team/MOSS-SoundEffect-v2.0` | MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 10.5 GiB | 11.5 GiB (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 32 GB, 36 GB, 48 GB, 64 GB or 96 GB | `OpenMOSS-Team/MOSS-SoundEffect-v2.0` | MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 10.5 GiB | 11.5 GiB (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 128 GB | `OpenMOSS-Team/MOSS-SoundEffect-v2.0` | MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 10.5 GiB | 11.5 GiB (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16) | fits |
+| Apple silicon Mac, 192 GB, 256 GB or 512 GB | `OpenMOSS-Team/MOSS-SoundEffect-v2.0` | MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime), Apple GPU (MPS, bfloat16) | 10.5 GiB | 11.5 GiB (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16) | fits |
+| Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory | `OpenMOSS-Team/MOSS-SoundEffect-v2.0` | MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime), NVIDIA GPU (CUDA) | 10.5 GiB | 11.5 GiB (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16) | fits, tightly |
+| Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together) | `OpenMOSS-Team/MOSS-SoundEffect-v2.0` | MOSS-SoundEffect v2.0 on PyTorch (AbstractMusic's own runtime), NVIDIA GPU (CUDA) | 10.5 GiB | 11.5 GiB (measured with AbstractMusic/moss-soundeffect on Apple MPS in bfloat16) | fits |
+| Linux or Windows, processor only | Not available: MOSS-SoundEffect on AbstractMusic's runtime is recommended on a GPU (Apple MPS or CUDA): on the processor it runs in float32, about twice the 6.6 GB of weights measured on MPS, and is not timed; generate sound effects on a computer with Apple silicon or an NVIDIA GPU | | | | |
+| Intel Mac | Not available: MOSS-SoundEffect sound effect generation runs on PyTorch, and current PyTorch builds for macOS require Apple Silicon (arm64); the last Intel-Mac build is 2.2.2; generate sound effects on a computer with Apple silicon or an NVIDIA GPU | | | | |
+
+- Linux or Windows with an NVIDIA GPU, less than 22 GB of GPU memory: The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured.
+- Linux or Windows with an NVIDIA GPU, 22 GB of GPU memory or more (one GPU, or several together): The memory shown was measured on Apple MPS in bfloat16; CUDA is not measured.
+
 ### Text embeddings
 
 Route `embedding.text` (text embedding).
@@ -351,7 +387,7 @@ sudo sysctl iogpu.wired_limit_mb=0
 `abstractcore models recommendations --json` emits `model_recommendations_v1`:
 
 - `capabilities[]`: `{id, route, label, tasks}` in display order. The ids are `text`, `vision`,
-  `speech_output`, `speech_input`, `image`, `video` and `music`.
+  `speech_output`, `speech_input`, `image`, `video`, `music` and `sound`.
 - `classes[]`: `{id, family, label, reference, platform: {os, arch, accelerator}, entries}`.
   Apple silicon bands also carry `memory_gib` (the sizes the row covers), `memory_gib_min` and
   `memory_gib_below` (the next row's first size, `null` for the last). The other classes carry
