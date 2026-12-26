@@ -6090,7 +6090,7 @@
         "vision": false,
         "sound_generation": true
       },
-      "notes": "The AbstractFramework recommended sound-effect model (output.sound): MOSS-SoundEffect v2.0 under the Apache-2.0 licence, run by AbstractMusic's own PyTorch runtime (moss-soundeffect: CUDA, Apple MPS in bfloat16, or the processor in float32), 1 to 30 s of sound from a text description in any language its tokenizer covers, with a negative prompt, as 48 kHz mono WAV; it always renders 30 s and crops. AbstractMusic loads it from the local Hugging Face cache only: download it first (abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0). Its memory need is measured on MPS."
+      "notes": "The AbstractFramework recommended sound-effect model (output.sound): MOSS-SoundEffect v2.0 under the Apache-2.0 licence, run by AbstractMusic's own PyTorch runtime (moss-soundeffect: CUDA, Apple MPS in bfloat16, or the processor in float32), 0.1 to 30 s of sound from an English or Chinese description, with a negative prompt, as 48 kHz mono WAV; it always renders 30 s and crops. AbstractMusic loads it from the local Hugging Face cache only: download it first (abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0). Its memory need is measured on MPS."
     },
     {
       "id": "acestep-v15-xl-turbo",

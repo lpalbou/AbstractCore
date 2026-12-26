@@ -233,8 +233,8 @@ class AudioMusicRequest(BaseModel):
         default=None,
         description=(
             "Optional music backend selector: a registered music backend id or its short name, "
-            "for example `acestep`, `minimax-music3`, `stable-audio-3`, `stable-audio`, `diffusers`, "
-            "`elevenlabs-music` or `acemusic` (AbstractMusic's). A name no registered backend has is "
+            "for example `acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, "
+            "`stable-audio`, `diffusers`, `elevenlabs-music` or `acemusic` (AbstractMusic's). A name no registered backend has is "
             "refused (400) with the registered list; no other backend is used in its place."
         ),
         examples=["acestep15", "acemusic"],

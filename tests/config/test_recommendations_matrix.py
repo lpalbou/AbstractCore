@@ -315,7 +315,7 @@ def test_sound_effects_follow_the_pytorch_builds_and_the_memory_gate(matrix):
     MOSS = "OpenMOSS-Team/MOSS-SoundEffect-v2.0"
     intel = _cls(matrix, "intel_mac")["entries"]["sound"]
     assert intel["status"] == "unavailable" and "PyTorch" in intel["reason"] and "2.2.2" in intel["reason"]
-    assert "no sound-effect engine in AbstractFramework runs without PyTorch" in intel["reason"]
+    assert "Apple silicon or an NVIDIA GPU" in intel["reason"]
     nvidia = _cls(matrix, "nvidia")["entries"]["sound"]
     assert (nvidia["status"], nvidia["provider"], nvidia["model"], nvidia["device"]) == (
         "recommended", "moss-soundeffect", MOSS, "NVIDIA GPU (CUDA)")

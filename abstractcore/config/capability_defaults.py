@@ -484,8 +484,8 @@ RECOMMENDED_MODELS: Dict[str, RecommendedModel] = {
         starter=False,
     ),
     # Sound effects: MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime
-    # (`moss-soundeffect`, AbstractMusic 0.7.0): 1 to 30 s of 48 kHz mono audio from a text
-    # description in any language its tokenizer covers, with a negative prompt. Not a starter row
+    # (`moss-soundeffect`, AbstractMusic 0.7.0): 0.1 to 30 s of 48 kHz mono audio from an
+    # English or Chinese description, with a negative prompt. Not a starter row
     # (opt in, like music); fit-gated on the memory AbstractMusic measured on Apple MPS in bfloat16
     # (6.6 GB of weights resident, 12.4 GB held by the Metal driver at the peak of a request).
     # Recommended on a GPU (Apple MPS or CUDA), like ACE-Step 1.5. AbstractMusic loads it from the
@@ -651,11 +651,7 @@ _UNAVAILABLE_NEXT_STEP = {
     ),
     # Every sound-effect backend AbstractMusic has (moss-soundeffect, stable-audio-3, stable-audio)
     # runs on PyTorch, and no remote one makes sound effects: a host without PyTorch has no path.
-    "output.sound": (
-        "no sound-effect engine in AbstractFramework runs without PyTorch today (AbstractMusic's "
-        "moss-soundeffect, stable-audio-3 and stable-audio backends all run on it, and no remote backend "
-        "makes sound effects); generate sound effects on a computer with Apple silicon or an NVIDIA GPU"
-    ),
+    "output.sound": "generate sound effects on a computer with Apple silicon or an NVIDIA GPU",
 }
 # output.image names only the three settings (operator ruling 2026-09-29). Apple
 # silicon never reaches this (MLX-Gen runs there), nor does an NVIDIA GPU (its
@@ -689,13 +685,14 @@ _TOO_LARGE_NEXT_STEP = {
         "use a computer with more memory, or a remote music backend: elevenlabs-music (with its API key), "
         "or acemusic with music_acemusic_base_url pointing at a self-hosted ACE-Step API server"
     ),
-    # Backend and model ids are abstractmusic's. Stable Audio 3 Small SFX is far smaller (the
-    # provider measured about 2 GB of GPU memory; AbstractMusic has not measured it) under the
-    # Stability AI Community License, which is not a permissive licence.
+    # Backend and model ids are abstractmusic's. Stable Audio 3 Small SFX is far smaller (Stability
+    # measured about 2 GB of GPU memory in float16 on CUDA; AbstractMusic runs it in float32 on a Mac
+    # and has not measured it); gated weights under the Stability AI Community License.
     "output.sound": (
         "use a computer with more memory, or AbstractMusic's smaller sound-effect model: set output.sound to "
-        "stable-audio-3 with stabilityai/stable-audio-3-small-sfx (Stability AI Community License; about 2 GB "
-        "of GPU memory, the provider's figure)"
+        "stable-audio-3 with stabilityai/stable-audio-3-small-sfx (gated weights, Stability AI Community "
+        "License; Stability measured about 2 GB of GPU memory in float16 on CUDA, AbstractMusic runs it in "
+        "float32 on a Mac and has not measured it)"
     ),
 }
 # The same, where the host's accelerator words it differently (the key is
