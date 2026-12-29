@@ -32,6 +32,28 @@ resp = llm.generate(
 clip = resp.outputs["sound"][0]
 ```
 
+`music` names the capability, not a task. A request that names no task hands none to the backend,
+which runs the selected model's own task and reports it in the item's metadata (`task`,
+`task_source`): a music model makes music (`outputs["music"]`), a sound-effect model such as
+MOSS-SoundEffect makes a sound effect (`outputs["sound"]`), so naming the model is enough:
+
+```python
+resp = llm.generate(
+    text="a door slams",
+    output={"modality": "music", "model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "seconds": 2},
+)
+clip = resp.outputs["sound"][0]  # task "sound_generation"; metadata["task"] == "text_to_audio"
+```
+
+A named task (`sound`, `sfx`, `text_to_audio`; `song`, `text_to_music`; `lyrics_to_music`) is sent as
+named, and a model that does not do it refuses the request (it is never replaced by another). With
+nothing named at any level (request, host, stored route), a request that names a task goes to the
+highest-priority backend that lists it; one that names none goes to the highest-priority backend.
+The stored route a request inherits follows what the request names, not what the model turns out to
+do: `output.music` (its options included) when no task or a music task is named, `output.sound` for
+a named sound-effect task; name `task: "sfx"` to inherit the sound route. A backend that reports no
+task for a request that named none is read as music.
+
 `request=` and the legacy `prompt` / `text` / `messages` / `media` kwargs normalize to the same
 internal contract. This keeps the public API compatible while giving Core one stable semantic
 request shape under the hood.

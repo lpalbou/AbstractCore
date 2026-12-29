@@ -95,11 +95,14 @@ class _BackendRegistration:
 
 
 class BackendSelection(NamedTuple):
-    """What `CapabilityRegistry.select` decided for one call: the backend that serves it
-    and the model to hand it (None: the backend's own default)."""
+    """What `CapabilityRegistry.select` decided for one call: the backend that serves it,
+    the model to hand it (None: the backend's own default) and the level whose name decided
+    the backend (`NAMED_BY_REQUEST`, `NAMED_BY_HOST`, `NAMED_BY_STORED_ROUTE`; None: nothing
+    named one, the highest priority was taken)."""
 
     backend_id: str
     model: Optional[str]
+    named_by: Optional[str] = None
 
 
 def _preferences(value: Any, argument: str) -> Dict[str, Any]:
@@ -1128,32 +1131,39 @@ class CapabilityRegistry:
         if backend is not None:
             bid = self.resolve_backend_id(cap, backend, named_by_source="provider")
             if model is not None:
-                return BackendSelection(bid, same_level(bid, model, NAMED_BY_REQUEST, "model"))
-            return BackendSelection(bid, declared_lower(bid, host_model, route_model))
+                return BackendSelection(bid, same_level(bid, model, NAMED_BY_REQUEST, "model"), NAMED_BY_REQUEST)
+            return BackendSelection(bid, declared_lower(bid, host_model, route_model), NAMED_BY_REQUEST)
         if model is not None:
             bid = self._backend_for_model(
                 cap, model.strip(), named_by=NAMED_BY_REQUEST, source="model", preferred=host_backend, route_backend=route_backend
             )
-            return BackendSelection(bid, self._model_for(cap, bid, model))
+            return BackendSelection(bid, self._model_for(cap, bid, model), NAMED_BY_REQUEST)
         if host_backend is not None:
             bid = self._resolve_stored(cap, host_backend, NAMED_BY_HOST)
             if host_model is not None:
-                return BackendSelection(bid, same_level(bid, host_model, NAMED_BY_HOST, host_model_source))
-            return BackendSelection(bid, declared_lower(bid, route_model))
+                return BackendSelection(bid, same_level(bid, host_model, NAMED_BY_HOST, host_model_source), NAMED_BY_HOST)
+            return BackendSelection(bid, declared_lower(bid, route_model), NAMED_BY_HOST)
         if host_model is not None:
             bid = self._backend_for_model(
                 cap, host_model.strip(), named_by=NAMED_BY_HOST, source=host_model_source, preferred=None, route_backend=route_backend
             )
-            return BackendSelection(bid, self._model_for(cap, bid, host_model))
+            return BackendSelection(bid, self._model_for(cap, bid, host_model), NAMED_BY_HOST)
         if route_backend is not None:
             bid = self._resolve_stored(cap, route_backend, NAMED_BY_STORED_ROUTE)
-            return BackendSelection(bid, same_level(bid, route_model, NAMED_BY_STORED_ROUTE, f"output.{cap} route"))
+            return BackendSelection(bid, same_level(bid, route_model, NAMED_BY_STORED_ROUTE, f"output.{cap} route"), NAMED_BY_STORED_ROUTE)
         if route_model is not None:
             bid = self._backend_for_model(
                 cap, route_model.strip(), named_by=NAMED_BY_STORED_ROUTE, source=f"output.{cap} route", preferred=None, route_backend=None
             )
-            return BackendSelection(bid, self._model_for(cap, bid, route_model))
-        return BackendSelection(min(regs, key=lambda b: (-int(regs[b].info.priority), b)), None)
+            return BackendSelection(bid, self._model_for(cap, bid, route_model), NAMED_BY_STORED_ROUTE)
+        return BackendSelection(self.backend_ids_by_priority(cap)[0], None, None)
+
+    def backend_ids_by_priority(self, capability: str) -> List[str]:
+        """The registered backends of `capability`, highest priority first (ties by id): the
+        order the priority default and discovery use."""
+        self._ensure_plugins_loaded()
+        regs = self._registrations.get(str(capability or "").strip()) or {}
+        return sorted(regs, key=lambda b: (-int(regs[b].info.priority), b))
 
     def select_backend_id(self, capability: str, **selectors: Any) -> str:
         """`select(capability, **selectors).backend_id`."""
@@ -1320,7 +1330,7 @@ class CapabilityRegistry:
         self._ensure_plugins_loaded()
         cap = str(capability or "").strip()
         regs = self._registrations.get(cap) or {}
-        ordered = sorted(regs, key=lambda b: (-int(regs[b].info.priority), b))
+        ordered = self.backend_ids_by_priority(cap)
         try:
             first_id = self._select_as_configured(cap).backend_id
         except CapabilityUnavailableError:
@@ -1339,8 +1349,18 @@ class CapabilityRegistry:
                 chosen.append(bid)
         return [self._get_instance_for_backend_id(cap, bid) for bid in chosen]
 
+    def discovery_task(self, capability: str, task: Any) -> Optional[str]:
+        """The task a discovery call of `capability` filters by, in the backends' vocabulary.
+        For music it is the request's name resolved exactly as a generation resolves it
+        (`music_task_name`: the host's aliases, another name refused), so what discovery lists
+        for a task is what a generation naming that task runs on."""
+        if str(capability or "").strip() == "music":
+            return music_task_name(task)
+        return task
+
     def available_providers(self, capability: str, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
         cap = str(capability or "").strip()
+        task = self.discovery_task(cap, task)
         out: List[Dict[str, Any]] = []
         seen = set()
         for index, backend in enumerate(self._discovery_backends(cap)):
@@ -1373,6 +1393,7 @@ class CapabilityRegistry:
         provider_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         cap = str(capability or "").strip()
+        task = self.discovery_task(cap, task)
         provider_s = provider_id or provider
         out: List[Dict[str, Any]] = []
         seen = set()
@@ -1405,6 +1426,7 @@ class CapabilityRegistry:
 
     def list_operations(self, capability: str, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
         cap = str(capability or "").strip()
+        task = self.discovery_task(cap, task)
         backend = self._discovery_backends(cap)[0]
         method = getattr(backend, "list_operations", None)
         if not callable(method):
@@ -2528,6 +2550,7 @@ class _MusicFacade:
         `metadata.cached_models`); core passes its records through untouched
         rather than normalizing fields away.
         """
+        task = music_task_name(task)
         out: List[Dict[str, Any]] = []
         seen = set()
         for index, backend in enumerate(self._registry._discovery_backends("music")):
@@ -2590,8 +2613,9 @@ class _MusicFacade:
             out["selection_error"] = problem
         return out
 
-    def _route(self, kwargs: Mapping[str, Any], stored_route: Any) -> Tuple[Any, BackendSelection, Dict[str, Any]]:
-        """`(backend, selection, call_kwargs)` for one music call (`CapabilityRegistry.select`).
+    def _route(self, kwargs: Mapping[str, Any], stored_route: Any, task: Optional[str] = None) -> Tuple[Any, BackendSelection, Dict[str, Any]]:
+        """`(backend, selection, call_kwargs)` for one music call (`CapabilityRegistry.select`),
+        `task` the task the call names in the backends' vocabulary (None: none named).
 
         The request names its backend with `provider` or its synonym `backend` (two naming
         different backends are refused) and its model with `model` or its synonym `model_id`
@@ -2626,14 +2650,20 @@ class _MusicFacade:
         route = _stored_route(stored_route, "music")
         selection = self._registry.select("music", backend=selectors, model=model, route_backend=route.provider, route_model=route.model)
         backend = self._registry._get_instance_for_backend_id("music", selection.backend_id)
+        if selection.named_by is None and task is not None:
+            backend, selection = self._priority_default_for_task(task, backend, selection)
         call_kwargs = {k: v for k, v in kwargs.items() if k not in _ROUTING_KEYS and k not in _MODEL_KEYS}
         if selection.model:
             call_kwargs["model"] = selection.model
         return backend, selection, call_kwargs
 
     def t2m(self, prompt: str, *, stored_route: Any = None, **kwargs: Any) -> Any:
-        """The plugin's `t2m` (its own result, unchanged), on the backend the call selects."""
-        backend, _selection, call_kwargs = self._route(kwargs, stored_route)
+        """The plugin's `t2m` (its own result, unchanged), on the backend the call selects; a
+        `task` is resolved as `generate` resolves it (`music_task_name`)."""
+        task = music_task_name(kwargs.pop("task", None))
+        backend, _selection, call_kwargs = self._route(kwargs, stored_route, task)
+        if task is not None:
+            call_kwargs["task"] = task
         return backend.t2m(prompt, **call_kwargs)
 
     def generate(self, prompt: str, *, task: Optional[str] = None, stored_route: Any = None, **kwargs: Any) -> Any:
@@ -2644,22 +2674,41 @@ class _MusicFacade:
         plugin's result claims), `metadata` what the backend reported about the run, and
         `requested_model` the model it was handed (None: its own default).
         """
-        normalized_task = str(task or kwargs.pop("operation", "") or "text_to_music").strip().lower()
-        normalized_task = MUSIC_TASKS.get(normalized_task.replace("-", "_"))
-        if normalized_task is None:
-            raise selection_refusal(
-                "music",
-                f"Unsupported music task {task!r}: use text_to_music, lyrics_to_music or text_to_audio.",
-                named_by=NAMED_BY_REQUEST,
-                named_by_source="task",
-            )
-        backend, selection, call_kwargs = self._route(kwargs, stored_route)
+        # The task as named (`music_task_name`: the host's aliases resolved, another name refused);
+        # none named: none is sent, and the backend runs its model's own task and reports it.
+        operation = kwargs.pop("operation", None)
+        normalized_task = music_task_name(task or operation)
+        backend, selection, call_kwargs = self._route(kwargs, stored_route, normalized_task)
         method = getattr(backend, "generate", None)
         if callable(method):
             out = method(prompt, task=normalized_task, **call_kwargs)
         else:
             out = backend.t2m(prompt, **call_kwargs)
         return _report_music_result(out, selection)
+
+    def _priority_default_for_task(self, task: str, backend: Any, selection: BackendSelection) -> Tuple[Any, BackendSelection]:
+        """The priority default when the request names a task: the highest-priority backend
+        that lists an operation for it (`list_operations(task=...)`), not the highest priority
+        regardless (a sound effect with nothing named goes to a sound-effect backend, not to
+        a song model that refuses it); none lists it -> refused naming the task. A backend
+        that does not list its operations is taken at its word and used. A backend NAMED at
+        any level is never set aside here: it runs the task or refuses it itself."""
+        if _lists_task(backend, task) is not False:
+            return backend, selection
+        for bid in self._registry.backend_ids_by_priority("music"):
+            if bid == selection.backend_id:
+                continue
+            candidate = self._registry._get_instance_for_backend_id("music", bid)
+            if _lists_task(candidate, task) is not False:
+                return candidate, BackendSelection(bid, None, None)
+        raise selection_refusal(
+            "music",
+            f"No registered music backend does the task {task!r} (registered: "
+            f"{', '.join(self._registry.backend_ids_by_priority('music'))}); name one that does with `provider`, "
+            f"a model that does it with `model`, or configure the output route for this task.",
+            named_by=NAMED_BY_REQUEST,
+            named_by_source="task",
+        )
 
 
 class StoredRoute(NamedTuple):
@@ -2685,9 +2734,9 @@ def _stored_route(value: Any, capability: str) -> StoredRoute:
 
 _MODEL_KEYS = ("model", "model_id")
 #: The music tasks a request may name (the host's vocabulary and its aliases) -> the task
-#: handed to the backend. Anything else is refused by name.
+#: handed to the backend. Anything else is refused by name; a request that names none sends
+#: none (the backend runs its model's own task).
 MUSIC_TASKS = {
-    "": "text_to_music",
     "music": "text_to_music",
     "song": "text_to_music",
     "t2m": "text_to_music",
@@ -2700,6 +2749,27 @@ MUSIC_TASKS = {
     "audio_generation": "text_to_audio",
     "text_to_audio": "text_to_audio",
 }
+
+
+def music_task_name(task: Any) -> Optional[str]:
+    """The task handed to a music backend for the name a request gives (`MUSIC_TASKS`: the
+    host's vocabulary and its aliases, case and `-`/`_` insensitive); None when none is named.
+    Another name is refused (`selection_refusal`, named by the request's `task`). Generation
+    and discovery both resolve through here, so they agree on what a task is called."""
+    named = str(task or "").strip().lower().replace("-", "_")
+    if not named:
+        return None
+    normalized = MUSIC_TASKS.get(named)
+    if normalized is None:
+        raise selection_refusal(
+            "music",
+            f"Unsupported music task {task!r}: use text_to_music, lyrics_to_music or text_to_audio.",
+            named_by=NAMED_BY_REQUEST,
+            named_by_source="task",
+        )
+    return normalized
+
+
 #: Request keywords that name a backend or the host's own setting: resolved or refused,
 #: never handed to a backend.
 _ROUTING_KEYS = ("provider", "backend", "music_backend", "scene3d_backend", "backend_id", "provider_id", "engine")
@@ -2733,6 +2803,15 @@ def request_selectors(registry: "CapabilityRegistry", capability: str, kwargs: M
                 + ". Name one.",
             )
     return next(iter(named.values()), None)
+
+
+def _lists_task(backend: Any, task: str) -> Optional[bool]:
+    """Whether `backend` lists an operation for `task` (`list_operations(task=...)` non-empty);
+    None when it does not list its operations at all."""
+    method = getattr(backend, "list_operations", None)
+    if not callable(method):
+        return None
+    return bool(method(task=task))
 
 
 def _report_music_result(out: Any, selection: BackendSelection) -> Dict[str, Any]:

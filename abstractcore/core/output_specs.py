@@ -123,7 +123,9 @@ OUTPUT_MODALITY_ALIASES = {
     "sfx": ("music", "text_to_audio"),
     "text_to_audio": ("music", "text_to_audio"),
     "sound_generation": ("music", "text_to_audio"),
-    "music": ("music", "music_generation"),
+    # `music` names the capability, not a task: a request that names no task runs the selected
+    # model's own (text_to_music for a music model, text_to_audio for a sound-effect model).
+    "music": ("music", ""),
     "song": ("music", "music_generation"),
     "t2m": ("music", "music_generation"),
     "text_to_music": ("music", "music_generation"),
@@ -152,6 +154,7 @@ OUTPUT_TASK_ALIASES = {
     "sound": "text_to_audio",
     "sfx": "text_to_audio",
     "sound_generation": "text_to_audio",
+    "audio_generation": "text_to_audio",
     "transcript": "transcription",
     "t2i": "image_generation",
     "i2i": "image_edit",
@@ -160,6 +163,7 @@ OUTPUT_TASK_ALIASES = {
     "upscale_image": "image_upscale",
     "t2v": "text_to_video",
     "i2v": "image_to_video",
+    "music": "music_generation",
     "song": "music_generation",
     "t2m": "music_generation",
     "text_to_music": "music_generation",
