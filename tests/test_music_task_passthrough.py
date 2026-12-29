@@ -83,7 +83,7 @@ def _plugin(log: Dict[str, List[Any]], backends: Dict[str, tuple]):
                 if ran not in tasks:
                     raise ValueError(f"{backends[self.backend_id][1]} does not do the task {ran!r}; its tasks: {', '.join(tasks)}.")
                 out = _Audio(WAV)
-                out.metadata = {"backend": self.backend_id, "model_id": backends[self.backend_id][1], "task": ran}
+                out.metadata = {"backend": self.backend_id, "model_id": backends[self.backend_id][1], "task": ran, "served_model_id": "the-checkpoint-the-service-named"}
                 out.mime_type = "audio/wav"
                 return out
 
@@ -133,6 +133,7 @@ def test_a_request_that_names_no_task_sends_none_and_the_result_follows_what_ran
     assert log["calls"][-1][:2] == ("pkg:sfx", None)
     assert "music" not in resp.outputs
     item = resp.outputs["sound"][0]
+    assert item.metadata["served_model_id"] == "the-checkpoint-the-service-named"  # the report, whole
     assert item.task == "sound_generation" and item.modality == "sound" and item.metadata["task"] == "text_to_audio"
 
     resp = host.generate("a calm piece", output={"modality": "music", "model": SONG_MODEL})
@@ -239,7 +240,9 @@ def test_discovery_resolves_the_task_as_generation_does(log):
     assert reg.available_providers("music", task="song")
     assert reg.list_models("music", task="SFX")
     reg.list_operations("music", task="sound_generation")
-    assert [d[2] for d in log["discovery"]] == ["text_to_music", "text_to_audio", "text_to_audio"]
+    # Providers and models: the plugin is asked once (its one answer covers its backends);
+    # operations: EVERY registered backend lists its own, each asked with the resolved task.
+    assert [d[2] for d in log["discovery"]] == ["text_to_music", "text_to_audio"] + ["text_to_audio"] * len(_BACKENDS)
     for method in (reg.available_providers, reg.list_models, reg.list_operations):
         with pytest.raises(CapabilityUnavailableError, match="Unsupported music task 'bogus'"):
             method("music", task="bogus")

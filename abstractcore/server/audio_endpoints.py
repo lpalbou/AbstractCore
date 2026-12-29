@@ -2785,7 +2785,7 @@ _AUDIO_MUSIC_RESPONSES = {
                 "schema": {"type": "string"},
             },
             "X-AbstractCore-Music-Model": {
-                "description": "The model that ran, as the backend reports it (absent when it reports none); printable ASCII, non-ASCII percent-encoded, at most 1 KiB.",
+                "description": "The model the backend reports it ran by (absent when it reports none; for a remote API the id the request ran by, the checkpoint the service names being `metadata.served_model_id`); printable ASCII, non-ASCII percent-encoded, at most 1 KiB.",
                 "schema": {"type": "string"},
             },
             "X-AbstractCore-Music-Metadata": {

@@ -399,8 +399,8 @@ discovery endpoints accept an `api_key` query parameter for tooling/Swagger UI c
 | Camera | POST | `/v1/camera/detection` | Arm detection (motion/lightning/meteor) | detection fields; optional `camera` |
 | Camera | POST | `/v1/camera/detection/stop` | Disarm detection | optional `camera` |
 | Camera | GET | `/v1/camera/events` | Camera event log (cursor-paginated) | optional `camera`, cursor params |
-| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
-| Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`), `provider`, `model` |
+| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`, `music` or `sound` and their aliases), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
+| Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`, and `music` or `sound` and their aliases), `provider`, `model` |
 | Runtime | POST | `/acore/models/unload` | Unload a task-specific runtime and eject the model from every holder in the server process; a locked runtime returns `409` unless `force` | `runtime_id` or `provider` + `model`, optional `task`, `base_url`, `force`, `options` |
 | Runtime | POST | `/acore/models/lock` | Lock a resident text runtime against unloading, adopting a sweep-resident model when no runtime is managed for it (`409 model_not_resident` otherwise) | `runtime_id` or `provider` + `model`, optional `base_url` |
 | Runtime | POST | `/acore/models/unlock` | Clear a text runtime's lock (works even after eviction) | `runtime_id` or `provider` + `model`, optional `base_url` |
@@ -2211,6 +2211,37 @@ through the shared AbstractVoice capability core when the selected plugin
 exposes residency hooks. Remote OpenAI-compatible image/video/audio providers
 are reported as configured rather than locally loaded unless the upstream
 exposes a real loaded-state signal.
+
+Music and sound effects are one capability (AbstractMusic), so one residency
+task covers both: `task` `music` (aliases `song`, `t2m`, `text_to_music`,
+`music_generation`), `lyrics_to_music`, or `sound` (aliases `sfx`,
+`sound_generation`, `audio_generation`, `text_to_audio`) all reach the music
+capability of the shared capability core, the one `/v1/audio/music` generates
+from, so the next generation reuses the loaded weights. A load names its model
+(`model`: a repo id one registered backend declares, which selects that
+backend; `provider` names the backend) and the task is not handed to the
+plugin: the plugin loads the named model and records that model's own task in
+the record's `task` (`text_to_audio` for MOSS-SoundEffect, `text_to_music` for
+ACE-Step). The record is the plugin's, with `runtime_id` set to its `load_id`
+(the plugin's word for the same identifier, kept): `state` (`loaded`; `failed`;
+`not_resident` for a memory mode that keeps nothing between generations;
+`stateless` for a remote backend), `loaded_new`, and on a failed load
+`error.code` (`weights_missing`: the weights are not on this machine; `in_use`:
+a generation is running on the backend) as data in a `200` answer. A `provider`
+or `model` that selects no registered music backend, or a model the selected
+backend refuses, is the refusal contract (`400`, or `409` when the server's
+configuration named the refused value), as `/v1/audio/music` answers it. A music
+residency request takes `task`, `provider` and `model` (`runtime_id` to unload);
+any other field it sends (`pin`, `lock`, `ttl_s`, `base_url`, `timeout_s`,
+`force`, a non-empty `options`) has no reading for a music model, which stays
+resident until it is unloaded, and is refused by name (`400`, the refusal
+contract, `named_by_source` the field). `GET /acore/models/loaded` lists the resident music models with a
+music or sound `task` filter and in the unfiltered listing (where a music
+backend that cannot be read is reported in `warnings`, never as nothing
+resident). `POST /acore/models/unload` takes `runtime_id` (unloaded from
+whichever backend holds it; a listing row's `runtime_id` also works without a
+`task`) or `model` (a model selects its backend); neither is `400`, and an id or
+model nothing holds is `404 not_found`, as for a text runtime.
 
 `loaded_new` is an event signal for the load call, not a synonym for `loaded`.
 For capability-backed tasks it is true only when the backend reports or clearly
