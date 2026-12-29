@@ -147,6 +147,9 @@ class CapabilityOperationInfo:
     required_parameters: List[str] = field(default_factory=list)
     artifact_output: Optional[bool] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    #: The registered backend that lists this operation (a capability's listing is the union
+    #: over its backends, each operation under the backend that does it).
+    backend_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -156,6 +159,8 @@ class CapabilityOperationInfo:
             "input_modalities": list(self.input_modalities or []),
             "output_modalities": list(self.output_modalities or []),
         }
+        if self.backend_id is not None:
+            out["backend_id"] = self.backend_id
         if self.parameter_schema is not None:
             out["parameter_schema"] = dict(self.parameter_schema)
         if self.required_parameters:

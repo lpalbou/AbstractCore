@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dataclass_replace
 import importlib
 import inspect
 import re
@@ -1425,23 +1425,34 @@ class CapabilityRegistry:
         return out
 
     def list_operations(self, capability: str, *, task: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The operations of `capability`: the union, over EVERY registered backend in priority
+        order (`backend_ids_by_priority`), of what each lists for `task` (`list_operations` or
+        `get_capabilities`), one record per (backend, operation) with `backend_id` the backend
+        that does it. A backend lists only what its own models do (AbstractMusic: a sound-effect
+        backend lists `text_to_audio`, a song backend does not), so asking the selected backend
+        alone answered `[]` for a task another registered backend does. A backend without a
+        listing method lists nothing. Nothing registered is the capability's "not installed"."""
         cap = str(capability or "").strip()
         task = self.discovery_task(cap, task)
-        backend = self._discovery_backends(cap)[0]
-        method = getattr(backend, "list_operations", None)
-        if not callable(method):
-            method = getattr(backend, "get_capabilities", None)
-        if not callable(method):
-            return []
-        raw = _call_capability_discovery_method(method, task=task, kind=task)
-        return [
-            item.to_dict()
-            for item in _normalize_operation_records(
-                raw,
-                capability=cap,
-                task=task,
-            )
-        ]
+        ordered = self.backend_ids_by_priority(cap)
+        if not ordered:
+            raise CapabilityUnavailableError(capability=cap, reason="No backends registered", install_hint=self._default_install_hint(cap))
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for bid in ordered:
+            backend = self._get_instance_for_backend_id(cap, bid)
+            method = getattr(backend, "list_operations", None)
+            if not callable(method):
+                method = getattr(backend, "get_capabilities", None)
+            if not callable(method):
+                continue
+            raw = _call_capability_discovery_method(method, task=task, kind=task)
+            for item in _normalize_operation_records(raw, capability=cap, task=task, backend_id=bid):
+                key = (item.backend_id, item.operation_id)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(item.to_dict())
+        return out
 
     def status(self) -> Dict[str, Any]:
         """Return a JSON-safe capability availability snapshot."""
@@ -1736,11 +1747,16 @@ def _normalize_model_records(
     return out
 
 
-def _normalize_operation_records(raw: Any, *, capability: str, task: Optional[str]) -> List[CapabilityOperationInfo]:
+def _normalize_operation_records(
+    raw: Any, *, capability: str, task: Optional[str], backend_id: Any = None
+) -> List[CapabilityOperationInfo]:
+    """`raw` (a backend's `list_operations` answer) as operation records; `backend_id` is the
+    backend that answered, kept on each record that does not name its own (AbstractMusic
+    names it in `metadata.backend_id`)."""
     out: List[CapabilityOperationInfo] = []
     for item in _list_from_payload(raw):
         if isinstance(item, CapabilityOperationInfo):
-            out.append(item)
+            out.append(item if item.backend_id is not None else _dataclass_replace(item, backend_id=str(backend_id or "") or None))
             continue
         if isinstance(item, str):
             operation_id = item.strip()
@@ -1752,11 +1768,13 @@ def _normalize_operation_records(raw: Any, *, capability: str, task: Optional[st
             continue
         if not operation_id:
             continue
+        meta = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
         out.append(
             CapabilityOperationInfo(
                 operation_id=operation_id,
                 capability=str(data.get("capability") or capability),
                 task=str(data.get("task") or task or operation_id),
+                backend_id=str(data.get("backend_id") or meta.get("backend_id") or backend_id or "") or None,
                 input_modalities=_str_list(data.get("input_modalities")),
                 output_modalities=_str_list(data.get("output_modalities")),
                 parameter_schema=dict(data.get("parameter_schema")) if isinstance(data.get("parameter_schema"), dict) else None,
@@ -2501,12 +2519,55 @@ class _MusicFacade:
 
     def unload_resident_model(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Unload the model of the backend the request selects; the backend's record is
-        returned as given (`error.code` `in_use` while a generation runs on it)."""
+        returned as given (`error.code` `in_use` while a generation runs on it). A request
+        that names only a record's `load_id` (no `provider` / `backend` / `model`) is for the
+        built backend that lists that load (each backend holds its own models); when none
+        does, no backend is asked: the id is answered as not loaded (a backend's own record
+        would name ITS model under the requested id)."""
+        payload = dict(request or {})
+        load_id = _blank_to_none(payload.get("load_id"))
+        if load_id is not None and not _names_residency_target(payload):
+            holder = self._backend_holding(str(load_id))
+            if holder is None:
+                return {
+                    "load_id": str(load_id),
+                    "task": None,
+                    "provider": None,
+                    "model": None,
+                    "state": "not_loaded",
+                    "resident": False,
+                    "loaded": False,
+                    "unloadable": False,
+                    "error": None,
+                }
+            return _call_residency_mapping_method(
+                holder, "music", ("unload_resident_model", "unload_model"), payload,
+                install_hint=self._registry._default_install_hint("music"),
+            )
         backend, payload = self._residency_target(request)
         return _call_residency_mapping_method(
             backend, "music", ("unload_resident_model", "unload_model"), payload,
             install_hint=self._registry._default_install_hint("music"),
         )
+
+    def _backend_holding(self, load_id: str) -> Optional[Any]:
+        """The built music backend whose loaded models include `load_id`, or None."""
+        for backend in self._built_backends():
+            if not callable(getattr(backend, "list_loaded_models", None)):
+                continue
+            records = _call_residency_list_method(
+                backend, "music", ("list_loaded_models",), {"load_id": load_id},
+                install_hint=self._registry._default_install_hint("music"),
+            )
+            if any(str(record.get("load_id") or "") == load_id for record in records):
+                return backend
+        return None
+
+    def _built_backends(self) -> List[Any]:
+        """The music backends built so far, by id (a backend never built holds nothing)."""
+        reg = self._registry
+        reg._ensure_plugins_loaded()
+        return [inst for (cap, _bid), inst in sorted(reg._instances.items(), key=lambda kv: kv[0][1]) if cap == "music"]
 
     def list_loaded_models(self, filters: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
         """The models loaded by the music backends built so far (a backend never built has
@@ -2519,15 +2580,13 @@ class _MusicFacade:
 
     def _list_residency(self, filters: Optional[Mapping[str, Any]], methods: Tuple[str, ...]) -> List[Dict[str, Any]]:
         reg = self._registry
-        reg._ensure_plugins_loaded()
         wanted = dict(filters or {})
-        named = any(_blank_to_none(wanted.get(k)) is not None for k in ("provider", "backend", "model"))
-        if named:
+        if _names_residency_target(wanted):
             backend, payload = self._residency_target(wanted)
             built = [backend]
         else:
             payload = wanted
-            built = [inst for (cap, _bid), inst in sorted(reg._instances.items(), key=lambda kv: kv[0][1]) if cap == "music"]
+            built = self._built_backends()
         out: List[Dict[str, Any]] = []
         for backend in built:
             if not any(callable(getattr(backend, m, None)) for m in methods):
@@ -2709,6 +2768,13 @@ class _MusicFacade:
             named_by=NAMED_BY_REQUEST,
             named_by_source="task",
         )
+
+
+def _names_residency_target(request: Mapping[str, Any]) -> bool:
+    """Whether a residency request names its backend or model (`provider` / `backend` /
+    `model`, non-blank): selected as a generation selects; otherwise the call is for the
+    backends built so far (listing) or the one the configured selection gives."""
+    return any(_blank_to_none(request.get(key)) is not None for key in ("provider", "backend", "model"))
 
 
 class StoredRoute(NamedTuple):

@@ -61,7 +61,7 @@ def _plugin(calls):
                 if task not in (None, "text_to_audio"):
                     raise _Refused(f"{SFX_MODEL} does not do the task {task!r}; its tasks: text_to_audio.")
                 out = _Audio(b"RIFF....WAVE")
-                out.metadata = {"model_id": SFX_MODEL, "backend": "fake-sfx", "task": "text_to_audio", "task_source": "model_default" if task is None else "request"}
+                out.metadata = {"model_id": SFX_MODEL, "backend": "fake-sfx", "task": "text_to_audio", "task_source": "model_default" if task is None else "request", "served_model_id": "served-by-the-service"}
                 out.mime_type = "audio/wav"
                 return out
 
@@ -96,6 +96,7 @@ def test_a_request_that_names_a_model_and_no_task_runs_the_models_own_task(clien
     body = r.json()
     assert body["backend_id"] == "fake-sfx" and body["metadata"]["task"] == "text_to_audio"
     assert body["metadata"]["task_source"] == "model_default"
+    assert body["metadata"]["served_model_id"] == "served-by-the-service"  # the backend's report, whole
 
 
 @pytest.mark.basic
