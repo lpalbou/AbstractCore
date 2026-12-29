@@ -644,9 +644,6 @@ def _infer_output_specs(request: GenerateRequest, output: Any) -> list[dict[str,
         if modality == "voice" and not task:
             spec["task"] = "voice_clone" if has_audio else "tts"
             continue
-        if modality == "music" and not task:
-            spec["task"] = "music_generation"
-            continue
         if modality == "decision" and not task:
             spec["task"] = "decision"
             continue

@@ -23,6 +23,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from abstractcore.capabilities.backend_selectors import NAMED_BY_REQUEST
 from abstractcore.capabilities.errors import CapabilityUnavailableError
 from abstractcore.capabilities.music_selectors import resolve_music_backend_id
 from abstractcore.capabilities.registry import CapabilityRegistry, StoredRoute
@@ -1218,7 +1219,8 @@ def test_model_ids_compare_case_insensitively_and_a_collision_is_an_ambiguity(mo
     with pytest.raises(CapabilityUnavailableError) as e:
         reg.select("music", model="ORG/MODEL")
     assert e.value.details["candidates"] == sorted([MM, HIGH])
-    assert CapabilityRegistry(object(), preferred_backends={"music": "stub-high"}).select("music", model=" org/MODEL ") == (HIGH, "org/model")
+    picked = CapabilityRegistry(object(), preferred_backends={"music": "stub-high"}).select("music", model=" org/MODEL ")
+    assert (picked.backend_id, picked.model, picked.named_by) == (HIGH, "org/model", NAMED_BY_REQUEST)
 
 
 @pytest.mark.basic

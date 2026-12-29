@@ -8111,6 +8111,14 @@ def _server_capability_registry(
 
 
 def _capability_error_response(error: Exception, *, operation: str) -> JSONResponse:
+    """A discovery route's error answer: a request refusal (the refusal contract, e.g. an
+    unsupported `task` filter) is 400 with the refusal's fields, a capability that is not
+    available is 501, anything else 500."""
+    from .audio_endpoints import refusal_http_exception
+
+    refused = refusal_http_exception(error, str(error))
+    if refused is not None:
+        return JSONResponse(status_code=refused.status_code, content={"ok": False, "operation": operation, **refused.detail})
     if isinstance(error, CapabilityUnavailableError):
         return JSONResponse(status_code=501, content={"ok": False, "operation": operation, "error": str(error)})
     return JSONResponse(status_code=500, content={"ok": False, "operation": operation, "error": str(error)})

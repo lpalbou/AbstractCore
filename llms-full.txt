@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.44.0
+Package version: 2.45.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -95,6 +95,8 @@ The linked source pages are canonical. Fenced examples retain their source forma
 
 Unified LLM Interface
 > Write once, run everywhere
+
+What's new in 2.45.0: the music task reaches AbstractMusic as the request names it, or not at all. A request that names no task (`output="music"`, `llm.music.generate(prompt)`, `POST /v1/audio/music` without `task`) runs the selected model's own task and the result follows what ran (`sound` or `music`), so naming a sound-effect model such as `OpenMOSS-Team/MOSS-SoundEffect-v2.0` is enough to get a sound effect. With nothing named, a request that names a task goes to the highest-priority backend that does it, and discovery (`/v1/audio/music/providers?task=`, `llm.music.list_models(task=)`) resolves the task exactly as a generation does; an unknown task is refused by name on every surface. Requires `abstractmusic>=0.7.1`. See [CHANGELOG.md](CHANGELOG.md#2450---2026-12-29).
 
 What's new in 2.44.0: AbstractCore recommends a sound-effect model, MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime: `output.sound` recommends `moss-soundeffect` with `OpenMOSS-Team/MOSS-SoundEffect-v2.0`, 0.1 to 30 s of 48 kHz sound from an English or Chinese description, with a negative prompt. Like music it is applied by you (`abstractcore config set-default output.sound --provider moss-soundeffect --model OpenMOSS-Team/MOSS-SoundEffect-v2.0`, then `abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0`), recommended on a GPU from a 24 GB Mac or a 16 GB NVIDIA GPU (its memory is measured on Apple MPS); `abstractcore models recommendations` gains the `sound` capability. Requires `abstractmusic>=0.7.0`. See [CHANGELOG.md](CHANGELOG.md#2440---2026-12-26).
 
@@ -10202,6 +10204,28 @@ resp = llm.generate(
 )
 clip = resp.outputs["sound"][0]
 ```
+
+`music` names the capability, not a task. A request that names no task hands none to the backend,
+which runs the selected model's own task and reports it in the item's metadata (`task`,
+`task_source`): a music model makes music (`outputs["music"]`), a sound-effect model such as
+MOSS-SoundEffect makes a sound effect (`outputs["sound"]`), so naming the model is enough:
+
+```python
+resp = llm.generate(
+    text="a door slams",
+    output={"modality": "music", "model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "seconds": 2},
+)
+clip = resp.outputs["sound"][0]  # task "sound_generation"; metadata["task"] == "text_to_audio"
+```
+
+A named task (`sound`, `sfx`, `text_to_audio`; `song`, `text_to_music`; `lyrics_to_music`) is sent as
+named, and a model that does not do it refuses the request (it is never replaced by another). With
+nothing named at any level (request, host, stored route), a request that names a task goes to the
+highest-priority backend that lists it; one that names none goes to the highest-priority backend.
+The stored route a request inherits follows what the request names, not what the model turns out to
+do: `output.music` (its options included) when no task or a music task is named, `output.sound` for
+a named sound-effect task; name `task: "sfx"` to inherit the sound route. A backend that reports no
+task for a request that named none is read as music.
 
 `request=` and the legacy `prompt` / `text` / `messages` / `media` kwargs normalize to the same
 internal contract. This keeps the public API compatible while giving Core one stable semantic
@@ -27728,8 +27752,8 @@ backend without these methods answers `501` naming the missing method, including
 | `provider` | no | Music backend selector: any name AbstractMusic registers, by full id or short name, for example `acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`, `elevenlabs-music` or `acemusic`. The provider-scoped path can also select a backend, e.g. `/acestep15/v1/audio/music`. A name no registered backend has is `400`. |
 | `model` | no | Music model id: a Hugging Face repo id one registered backend declares (`ACE-Step/Ace-Step1.5`, `OpenMOSS-Team/MOSS-SoundEffect-v2.0`); named alone it selects that backend. `acemusic/ace-step-api` for a self-hosted ACE-Step API server. |
 | `lyrics` | no | Optional lyrics for vocal music backends. |
-| `task` | no | `text_to_music` (default) or `text_to_audio` for a sound effect. A sound effect is answered from the `sound` output. |
-| `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it a sound effect is 5 seconds and music keeps the backend default (30 seconds for Stable Audio 3); the model's maximum still applies. |
+| `task` | no | `text_to_music` (aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`) for a sound effect; anything else is `400`. Not given: the selected model's own task runs (`text_to_music` for a music model, `text_to_audio` for a sound-effect model such as MOSS-SoundEffect), so `{"model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "prompt": "a door slams"}` is a sound effect. A sound effect is answered from the `sound` output; the report's `task` and `task_source` say what ran and why. |
+| `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it the model's own default length applies (5 s for Stable Audio 3 Small SFX, 10 s for MOSS-SoundEffect, 30 s for the Stable Audio 3 music checkpoint); the model's maximum still applies. |
 | `seed` | no | Deterministic seed when supported. |
 | `num_inference_steps` | no | Diffusion/sampling step count when supported. |
 | `guidance_scale` | no | Guidance scale when supported. |
@@ -27743,7 +27767,6 @@ backend without these methods answers `501` naming the missing method, including
 | `text_planner_mode` | no | Host/plugin text-planning mode such as `auto`, `on`, or `off`. |
 | `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. Both given and different: `400`. |
 | `Accept` header | no | `audio/*` or `*/*` (curl's default): the audio bytes, with `X-AbstractCore-Music-Backend`, `-Model` and `-Metadata` headers (the metadata at most 4 KiB: over it the keys that fit, marked `truncated: true` with `omitted`). `application/json` (and no `audio/*`): a JSON answer with `audio_base64`, `content_type`, `format`, `backend_id`, `model` and the whole `metadata`. |
-| `task` | no | `text_to_music` (default; aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`). Anything else: `400`. |
 | extra top-level fields | no | Forwarded as request fields to the installed music capability plugin, which resolves or refuses them. The host's `music_*` configuration keys (`music_model_id`, `music_duration_s`) are refused by name (`400`); `device`, `torch_dtype`, `pipeline_class` and `revision` configure how the backend is loaded and are not forwarded. |
 
 The base install includes AbstractMusic's remote backends: `elevenlabs-music`
