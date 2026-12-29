@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.45.0
+Package version: 2.46.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -95,6 +95,8 @@ The linked source pages are canonical. Fenced examples retain their source forma
 
 Unified LLM Interface
 > Write once, run everywhere
+
+What's new in 2.46.0: music and sound-effect models are loaded, listed and unloaded through `POST /acore/models/load`, `GET /acore/models/loaded` and `POST /acore/models/unload` like text runtimes (`task: music` or `sound`; a load names its `model`; records carry `runtime_id`; a field the music capability does not take is refused by name), and a capability's operations are listed across every registered backend (`CapabilityRegistry.list_operations`, records carry `backend_id`). Needs `abstractmusic>=0.8.0`, which names the model that ran and who named it in every result, completes the refusal contract (`named_by`, `named_by_source`) and parses its registry once per process. See [CHANGELOG.md](CHANGELOG.md#2460---2026-12-29).
 
 What's new in 2.45.0: the music task reaches AbstractMusic as the request names it, or not at all. A request that names no task (`output="music"`, `llm.music.generate(prompt)`, `POST /v1/audio/music` without `task`) runs the selected model's own task and the result follows what ran (`sound` or `music`), so naming a sound-effect model such as `OpenMOSS-Team/MOSS-SoundEffect-v2.0` is enough to get a sound effect. With nothing named, a request that names a task goes to the highest-priority backend that does it, and discovery (`/v1/audio/music/providers?task=`, `llm.music.list_models(task=)`) resolves the task exactly as a generation does; an unknown task is refused by name on every surface. Requires `abstractmusic>=0.7.1`. See [CHANGELOG.md](CHANGELOG.md#2450---2026-12-29).
 
