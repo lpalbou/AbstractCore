@@ -114,7 +114,7 @@ def test_an_unknown_task_is_a_request_refusal_not_a_missing_install(monkeypatch)
 @pytest.mark.parametrize(
     ("task", "handed"),
     [
-        (None, "text_to_music"), ("song", "text_to_music"), ("music_generation", "text_to_music"),
+        (None, None), ("song", "text_to_music"), ("music_generation", "text_to_music"),
         ("lyrics_to_music", "lyrics_to_music"), ("sfx", "text_to_audio"), ("sound_generation", "text_to_audio"),
     ],
 )
@@ -181,7 +181,7 @@ def test_a_host_key_among_the_route_options_is_refused_naming_the_route(monkeypa
     # A request field as a route option is forwarded as that field.
     host = _host(monkeypatch, {"output.music": {"provider": "fake-music", "options": {"duration_s": 20}}})
     host.generate(text="p", output={"modality": "music"})
-    assert calls[-1]["duration_s"] == 20 and calls[-1]["task"] == "text_to_music"
+    assert calls[-1]["duration_s"] == 20 and calls[-1]["task"] is None  # no task named: none is sent
 
 
 @pytest.mark.basic

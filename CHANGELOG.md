@@ -10,65 +10,90 @@ Unreleased changes live in [`changelog.d/`](changelog.d/README.md), one file per
 
 ## [Unreleased]
 
-## [2.45.0] - 2026-12-30
+## [2.46.0] - 2026-12-29
 
 ### Added
 
-- **Music models are listed and unloaded through the runtime control plane** (`server/app.py`,
-  `server/audio_endpoints.py`, `docs/server.md`). `GET /acore/models/loaded` lists the models the music
-  backends hold (the unfiltered listing and `task=music_generation`, aliases `music`, `text_to_music`,
-  `lyrics_to_music`, `text_to_audio`, `sound`, `sfx`), `POST /acore/models/load` with a music task warms a
-  model in the shared capability core `/v1/audio/music` generates with, and `POST /acore/models/unload`
-  releases them: named by `provider` + `model` or the listing's id, or every resident music model when
-  the request names none (`affected_models` one record per model, `unloaded` true only when every one left
-  memory; a model a generation runs on stays, `failed` with `error.code` `in_use`). Listing and unloading
-  read every capability core built so far, the shared one and the cores built for requests with load-time
-  options (`music_resident_cores`), and build none. Before, a music task answered `501 not implemented`
-  and the only way to free an ACE-Step or Stable Audio checkpoint was to restart the server.
-- **A dedicated oMLX provider** (`providers/omlx_provider.py`, `providers/registry.py`, `providers/README.md`,
-  `docs/api-reference.md`). `create_llm("omlx", model=...)` talks to an [oMLX](https://github.com/jundot/omlx)
-  server (Apple-silicon MLX, OpenAI-compatible) at `http://localhost:8000/v1` by default; `base_url=` points it
-  elsewhere, and `$OMLX_API_KEY` carries the credential when the server requires one. oMLX reads vLLM-style
-  top-level `chat_template_kwargs` and `reasoning_effort` request fields, so AbstractCore's thinking controls
-  now have a real transport on this provider (the same gate LM Studio uses). Two admin verbs are bound for
-  LM Studio parity — `load_model(model_id)` and `unload_model(model_id)` against `/admin/api/models/{id}/load|unload`
-  with the same Bearer key — and deliberately nothing more: oMLX ships its own dashboard at `{server}/admin`
-  for per-model settings and profiles, and mirroring that fast-moving surface here would create a second
-  source of truth that drifts. Before, oMLX was reachable only as a generic `openai-compatible` endpoint
-  with no thinking-control transport and no load/unload.
-- **Undelivered output is now a machine-readable signal, not a silent empty answer**
-  (`providers/base.py`, `core/types.py`). When a non-streaming completion finishes with a plain `stop`,
-  no content and no tool calls, but usage arithmetic says the model produced materially more output
-  tokens than reasoning tokens (gap > 16), the response now carries
-  `metadata["undelivered_output"] = {"output_tokens", "reasoning_tokens", "undelivered_tokens"}` plus a
-  warning in `metadata["warnings"]` (the `tool_call_error` precedent): the model generated an answer the
-  server's parser dropped — a server-side bug worth reporting, not a transient failure worth retrying.
-  Responses truncated by `length`, responses that genuinely stopped after thinking, and responses with
-  delivered content or tool calls are not flagged. `GenerateResponse.reasoning_tokens` is a new property
-  that normalizes the three provider spellings (top-level `reasoning_tokens`,
-  `completion_tokens_details.reasoning_tokens`, `output_tokens_details.reasoning_tokens`) and returns
-  `None` — never a fabricated 0 — when the provider reports nothing. Motivated by the Muse Glimmer 1.5 /
-  oMLX incident of 2026-12-30, where harmony-format answers on the commentary channel were parsed to
-  empty strings and surfaced as blank turns.
-- **Four newly released models in the capability registry, three new architectures**
-  (`assets/model_capabilities.json`, `assets/architecture_formats.json`). `qwen4-35b-a3b` and the hosted
-  `qwen4-max` (architecture `qwen4_moe`: 1M context, vision+video, `reasoning_effort`
-  off/low/high/xhigh), `glm-5.4` (architecture `glm_loop`: Z.ai's 754B Loop Transformer, 1M context,
-  128K output, `reasoning_effort` low/high/max), and `muse-glimmer-1.5-30b` (architecture `muse_glimmer`:
-  Meta Superintelligence Labs' 30B dense vision model, harmony-style template, `reasoning_effort`
-  low/medium/high/xhigh). The Muse entry records the server-side parsing trap its tool-channel messages
-  set for OpenAI-compatible servers. Detection verified against the existing registry: no new pattern
-  steals an existing model's architecture.
+- **Music and sound-effect model residency through the server routes** (`server/app.py`,
+  `capabilities/registry.py`). `POST /acore/models/load`, `GET /acore/models/loaded` and
+  `POST /acore/models/unload` take the music capability's residency tasks: `music` (aliases
+  `song`, `t2m`, `text_to_music`, `music_generation`), `lyrics_to_music` and `sound` (aliases
+  `sfx`, `sound_generation`, `audio_generation`, `text_to_audio`) are one capability (one
+  plugin covers music and sound effects), served by the music facade of the shared capability
+  core `/v1/audio/music` generates from, so a loaded model is the one the next generation
+  reuses. A load names its `model` (and optionally `provider`); no task is handed to the
+  plugin, which records the loaded model's own task. The record is the plugin's, with
+  `runtime_id` set to its `load_id`: `state`, `loaded_new`, and on a failed load
+  `error.code` (`weights_missing`, `in_use`) as data in a `200` answer; a `provider` / `model`
+  that selects no registered backend, or a model the backend refuses, is the refusal
+  contract (`400`, `409` when the configuration named it); a music residency request takes
+  `task`, `provider`, `model` (`runtime_id` to unload) and any other field it sends (`pin`,
+  `lock`, `ttl_s`, `base_url`, `timeout_s`, a non-empty `options`) is refused by name. The
+  unfiltered listing includes
+  the resident music models (a music backend that cannot be read is a `warnings` entry); an
+  unload by `runtime_id` reaches the backend that holds the load (a listing row's id works
+  without a `task`), an id or model nothing holds is `404`, no target is `400`
+  (`_MusicFacade.unload_resident_model` answers an id no built backend holds as not loaded
+  without asking a backend). Before, a music load answered `501 not implemented` and `sound`
+  was an unknown residency task.
+- **Operation records say which backend lists them** (`capabilities/types.py`).
+  `CapabilityOperationInfo.backend_id` (in `to_dict()` when known): the record's own
+  `backend_id`, its `metadata.backend_id` (AbstractMusic), else the backend that answered.
 
 ### Changed
 
-- **The console rides abstracttui 0.13** (`console-tui/`, crate `abstractcore-console` 0.9.0). Typed
-  toasts replace the single-face notice chip: the console's own glyph vocabulary (`✓` success, `✗`
-  failure, `?` not-proven, `⟳` in-flight) maps to abstracttui tones with per-tone durations, and the
-  footer notice line inks by the same tone. Dirty-form protection now also covers clicking outside a
-  modal (abstracttui 0.8 made outside-press close modals; the console routes it through the same
-  discard guard as Esc). The `$ABSTRACTTUI_THEME` environment fallback is gone — `--theme` is the one
-  way to pick a theme. Headless tests drive engine timers with a synthetic clock instead of sleeping.
+- **The music model a result reports** (`docs/capabilities.md`, the `X-AbstractCore-Music-Model`
+  description) is the id the backend ran by; for a remote API the checkpoint the service says
+  made the audio is the report's `served_model_id` (AbstractMusic's ACE Music API backend),
+  carried whole in the result's `metadata` as before.
+
+### Fixed
+
+- **A capability's operations are listed across all its backends** (`capabilities/registry.py`).
+  `CapabilityRegistry.list_operations(capability, task=...)` is the union, in priority order,
+  of what EVERY registered backend lists (one record per backend and operation); a backend
+  lists only what its own models do, so asking the selected backend alone answered `[]` for
+  `task="text_to_audio"` although MOSS-SoundEffect and Stable Audio 3 list it. The music
+  facade's `list_operations` and `capability_catalog(task=...)` list the union too.
+- **Needs `abstractmusic>=0.8.0`** (`pyproject.toml`). The residency records carry the model's own
+  task (`text_to_audio` for a sound-effect model that is not loaded, where 0.7.1 answered
+  `text_to_music`), a refusal names who named the refused value and the field or key
+  (`named_by`, `named_by_source`, where 0.7.1 answered `null`), every result names the model that
+  ran under `model_id` with `model_id_source` (`request`, `host_config`, `backend_default`), the
+  ACE-Step API backend's served checkpoint is `served_model_id`, and the operations union costs one
+  parse of AbstractMusic's registry per process instead of two per backend.
+
+## [2.45.0] - 2026-12-29
+
+### Changed
+
+- **The music task reaches AbstractMusic as the request names it, or not at all** (`core/output_specs.py`,
+  `core/generate_contract.py`, `providers/base.py`, `capabilities/registry.py`, `server/audio_endpoints.py`).
+  AbstractCore no longer fills in `text_to_music` for a request that names no task: `output="music"`
+  (the capability), `llm.music.generate(prompt)` and `POST /v1/audio/music` without `task` hand no task
+  to the backend, which runs the selected model's own task and reports it (`metadata["task"]`,
+  `task_source`). A request that names only a sound-effect model
+  (`{"model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0"}`) is therefore a sound effect, answered from the
+  `sound` output, where it was refused as "does not do the task 'text_to_music'". The result's modality
+  (`sound` or `music`) follows the task that ran; a named task is still resolved (`MUSIC_TASKS`) or
+  refused, and a backend named at any level that cannot do it still refuses it (never replaced).
+  Needs `abstractmusic>=0.7.1`, which takes its text-planning decision and load notes from the same rule.
+- **The priority default does the task** (`capabilities/registry.py`). With nothing named at any level
+  (request, host, stored route) and a task named, the music facade's default is the highest-priority
+  backend that lists an operation for that task, not the highest priority regardless: a sound effect
+  with no `output.sound` route goes to a sound-effect backend instead of being refused by a song model
+  the request never named; no backend doing the task is a refusal naming it. `BackendSelection` gains
+  `named_by` (the level whose name decided the backend; `None` for the priority default) and the registry
+  `backend_ids_by_priority(capability)`, the one priority order selection and discovery use.
+- **Discovery resolves the task as a generation does** (`capabilities/registry.py`, `server/app.py`). The music
+  facade's `available_providers`, `list_models`, `list_operations` and `provider_details`, and the server's
+  `/v1/audio/music/providers|models|provider-details?task=`, resolve the task filter through the same table as
+  `generate` (`music_task_name`: `song`, `sfx`, `sound_generation` ... in any case), where `?task=song` listed
+  nothing while `POST {"task": "song"}` generated. An unknown task filter is refused (400 on the server, with
+  the refusal contract) instead of listing nothing. `llm.music.t2m(prompt, task=...)` resolves its task and takes the
+  task-aware default like `generate`. The task aliases `music` and `audio_generation` are canonical before the
+  stored route is looked up, so they inherit `output.music` / `output.sound` like the other aliases.
+- **Pin**: `abstractmusic>=0.7.1`.
 
 ## [2.44.0] - 2026-12-26
 

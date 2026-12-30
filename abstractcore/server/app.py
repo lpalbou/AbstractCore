@@ -46,7 +46,7 @@ import fnmatch
 import posixpath
 import hmac
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Literal, Union, Iterator, Tuple, Annotated
+from typing import List, Dict, Any, Optional, Literal, Union, Iterator, Tuple, Annotated, Set
 from enum import Enum
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, HTTPException, Request, Query, Body, Path as FastAPIPath
@@ -70,7 +70,8 @@ from ..core.bloc_kv import (
     prune_bloc_kv_artifacts,
     read_bloc_kv_manifest,
 )
-from ..capabilities.registry import CapabilityRegistry
+from ..capabilities.backend_selectors import NAMED_BY_REQUEST, refusal_attributes, selection_refusal
+from ..capabilities.registry import MUSIC_TASKS, CapabilityRegistry
 from abstractvision.errors import CapabilityNotSupportedError
 
 from ..capabilities.errors import CapabilityUnavailableError
@@ -1975,7 +1976,7 @@ class OpenAIResponsesRequest(BaseModel):
     base_url: Optional[str] = Field(
         default=None,
         description="Base URL for the provider API endpoint (AbstractCore-specific feature). "
-                    "Useful for OpenAI-compatible providers (lmstudio, omlx, vllm, openrouter, portkey, openai-compatible) and custom/proxied endpoints. "
+                    "Useful for OpenAI-compatible providers (lmstudio, vllm, openrouter, portkey, openai-compatible) and custom/proxied endpoints. "
                     "Example: 'http://localhost:1234/v1' for LMStudio, 'http://localhost:8080/v1' for llama.cpp. "
                     "If not specified, uses provider's default or environment variable.",
         example="http://localhost:1234/v1",
@@ -2230,7 +2231,7 @@ class ChatCompletionRequest(BaseModel):
     base_url: Optional[str] = Field(
         default=None,
         description="Base URL for the provider API endpoint (AbstractCore-specific feature). "
-                    "Useful for OpenAI-compatible providers (lmstudio, omlx, vllm, openrouter, portkey, openai-compatible) and custom/proxied endpoints. "
+                    "Useful for OpenAI-compatible providers (lmstudio, vllm, openrouter, portkey, openai-compatible) and custom/proxied endpoints. "
                     "Example: 'http://localhost:1234/v1' for LMStudio, 'http://localhost:8080/v1' for llama.cpp. "
                     "If not specified, uses provider's default or environment variable.",
         example="http://localhost:1234/v1"
@@ -5108,16 +5109,11 @@ def _normalize_model_residency_task(task: Optional[str]) -> str:
         "audio_transcription": "stt",
         "audio_transcriptions": "stt",
         "stt": "stt",
-        "music": "music_generation",
-        "music_generation": "music_generation",
-        "text_to_music": "music_generation",
-        "t2m": "music_generation",
-        "song": "music_generation",
-        "lyrics_to_music": "music_generation",
-        "text_to_audio": "music_generation",
-        "sound": "music_generation",
-        "sfx": "music_generation",
-        "sound_generation": "music_generation",
+        # The music capability covers music AND sound effects (one plugin, one facade): every
+        # task name a music generation takes (`MUSIC_TASKS`: `music`, `song`, `t2m`,
+        # `text_to_music`, `lyrics_to_music`, `sound`, `sfx`, `sound_generation`,
+        # `text_to_audio`, ...) names its one residency task.
+        **{alias: _MUSIC_RESIDENCY_TASK for alias in MUSIC_TASKS},
         "scene3d": "scene3d_generation",
         "scene3d_generation": "scene3d_generation",
         "text_to_scene3d": "text_to_scene3d",
@@ -5154,11 +5150,15 @@ _SCENE3D_RESIDENCY_TASKS = {
     "image_to_scene3d",
 }
 
-# The music capability's models: songs (`text_to_music`, `lyrics_to_music`) and sounds
-# (`text_to_audio`) are one residency task, the backends' records keep their own task names.
-_MUSIC_RESIDENCY_TASKS = {
-    "music_generation",
-}
+#: The residency task the routes dispatch the music capability on (music and sound effects:
+#: one plugin). It is a label of these routes, never handed to the plugin: a music residency
+#: call names a MODEL, and the plugin records the loaded model's own task.
+_MUSIC_RESIDENCY_TASK = "music_generation"
+#: The fields a music residency request takes: the task label, the backend and the model
+#: (`runtime_id`, a record's `load_id`, to unload). Any other field the request SENDS (a
+#: text runtime's `pin`, `lock`, `ttl_s`, `base_url`, `timeout_s`, a non-empty `options`, a
+#: field added later) is refused by name, never ignored.
+_MUSIC_RESIDENCY_FIELDS = frozenset({"task", "provider", "model", "runtime_id"})
 
 
 def _model_residency_payload(req: BaseModel) -> Dict[str, Any]:
@@ -5177,6 +5177,17 @@ def _capability_residency_core_for_request(task: str, http_request: Request) -> 
         provider_key = _provider_api_key_from_request(http_request)
         if provider_key:
             return _audio_catalog_core(http_request, base_url=base_url, api_key=provider_key)
+        return _get_capability_core()
+    if task == _MUSIC_RESIDENCY_TASK:
+        from .audio_endpoints import _get_capability_core
+
+        # The shared capability core: the one `/v1/audio/music` generates from when the
+        # request sets no load-time option and brings no key
+        # (`_music_capability_core_for_request`), built from `_capability_config()` (config
+        # wins over env) and rebuilt when that changes. Residency warms THAT core's backends,
+        # so the next generation reuses the loaded weights and the listing (the backends built
+        # in its registry) sees them; a core built per request would load weights no request
+        # is served from.
         return _get_capability_core()
     from .capability_generation import create_capability_generation_core
 
@@ -5327,9 +5338,127 @@ def _decision_residency_loaded(filters: Dict[str, Any]) -> list[Dict[str, Any]]:
     ]
 
 
-def _capability_residency_load(task: str, payload: Dict[str, Any], http_request: Request) -> Dict[str, Any]:
+def _music_residency_request(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The request the music facade takes for a residency call: the routes' `task` label is
+    dropped (a music residency call names a model, not a task: the plugin records the loaded
+    model's own task, and a task the model does not do would be refused), and the server's
+    `runtime_id` is the record's `load_id` (what `/acore/models/load` answered for the model).
+    `provider` and `model` travel as given: the facade selects the backend by them."""
+    request = {key: value for key, value in payload.items() if key not in ("task", "runtime_id")}
+    runtime_id = str(payload.get("runtime_id") or "").strip()
+    if runtime_id:
+        request["load_id"] = runtime_id
+    return request
+
+
+def _refuse_fields_music_does_not_take(payload: Dict[str, Any], given: Set[str]) -> None:
+    """A music residency request that sends a field outside `_MUSIC_RESIDENCY_FIELDS` (`given`:
+    the fields the request set, so a field's default is not read as sent; an explicit empty
+    `options` names nothing) is refused by name with the refusal contract: the music
+    capability has no pin, lock, TTL, base URL, timeout or load options (a loaded model stays
+    resident until it is unloaded), and a field it cannot honour is never accepted silently."""
+    from .audio_endpoints import refusal_http_exception
+
+    for field in sorted(set(given) - _MUSIC_RESIDENCY_FIELDS):
+        if field == "options" and not payload.get("options"):
+            continue
+        message = (
+            f"`{field}` is not a music residency field: a music residency request takes `task`, `provider` and `model` "
+            "(`runtime_id` to unload); the music capability has no pin, lock, TTL, base URL, timeout or load options "
+            "(a loaded model stays resident until `/acore/models/unload`)."
+        )
+        raise refusal_http_exception(selection_refusal("music", message, named_by=NAMED_BY_REQUEST, named_by_source=field), message)
+
+
+def _music_residency_record(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """A music residency record as the server lists it: the plugin's record with `loaded` the
+    one loaded-state boolean and `runtime_id` set to its `load_id` (the identifier every
+    listing row is unloaded by; `load_id`, the plugin's word, stays)."""
+    out = _normalize_model_residency_loaded_fields(dict(entry))
+    if out.get("load_id") and not out.get("runtime_id"):
+        out["runtime_id"] = out["load_id"]
+    return out
+
+
+def _music_residency_error(exc: Exception, *, task: str) -> HTTPException:
+    """A music residency failure as its HTTP answer: a refusal (a `provider` / `model` that
+    selects no registered backend, the plugin's `request_refused`) is 400, or 409 when the
+    server's configuration named the refused value, with the refusal contract as
+    `/v1/audio/music` answers it; anything else as the other capabilities' residency errors
+    (501 capability unavailable, 500 otherwise)."""
+    from .audio_endpoints import refusal_http_exception
+
+    refused = refusal_http_exception(exc, str(exc))
+    return refused if refused is not None else _capability_residency_error(exc, task=task)
+
+
+def _music_residency(method_name: str, request: Dict[str, Any], http_request: Request) -> Dict[str, Any]:
+    """`load_resident_model` / `unload_resident_model` on the music capability of the shared
+    core with `request` (`_music_residency_request`); the record is the plugin's (a failed
+    load is data: `state: failed`, `error.code` `weights_missing` or `in_use`)."""
+    music = _capability_residency_core_for_request(_MUSIC_RESIDENCY_TASK, http_request).music
+    method = getattr(music, method_name, None)
+    if not callable(method):
+        raise HTTPException(
+            status_code=501,
+            detail={"error": {"message": f"{_MUSIC_RESIDENCY_TASK} capability does not expose {method_name}.", "type": "not_implemented"}},
+        )
+    try:
+        runtime = method(request)
+    except Exception as e:
+        raise _music_residency_error(e, task=_MUSIC_RESIDENCY_TASK) from e
+    return _music_residency_record(runtime)
+
+
+def _music_residency_loaded(
+    filters: Dict[str, Any], http_request: Request, *, named_task: bool, warnings: Optional[list[str]] = None
+) -> list[Dict[str, Any]]:
+    """The music models resident in the shared core (asked of the plugin's loaded state: nothing
+    is loaded by listing). `named_task`: the listing asked for a music task, so a failure is
+    its answer (a filter the music capability refuses is the refusal). The "all" listing goes
+    on without music: its `provider` / `model` filter may name another capability's provider
+    or model (`?provider=mlx`), which the music capability REFUSES (the refusal contract) and
+    for which it has no records (that is the answer, not a failure); any other failure, a
+    registered music backend that fails to build included, is reported in `warnings`, never
+    read as "nothing resident"."""
+    request = _music_residency_request(filters)
+    try:
+        music = _capability_residency_core_for_request(_MUSIC_RESIDENCY_TASK, http_request).music
+        method = getattr(music, "list_loaded_models", None)
+        if not callable(method):
+            return []
+        entries = method(request)
+    except Exception as e:
+        if named_task:
+            raise _music_residency_error(e, task=_MUSIC_RESIDENCY_TASK) from e
+        if refusal_attributes(e) and any(request.get(key) for key in ("provider", "model")):
+            return []
+        if warnings is not None:
+            warnings.append(
+                f"music residency could not be read ({type(e).__name__}: {e}); resident music and sound-effect models are not listed"
+            )
+        return []
+    return [_music_residency_record(entry) for entry in entries if isinstance(entry, dict)]
+
+
+def _capability_residency_load(
+    task: str, payload: Dict[str, Any], http_request: Request, given: Optional[Set[str]] = None
+) -> Dict[str, Any]:
+    """Load through the capability that owns `task`; `given` names the fields the request set
+    (None: every field of `payload`), for the capabilities that refuse fields they have no
+    reading of."""
     if task == "decision":
         return _decision_residency_load(payload)
+    if task == _MUSIC_RESIDENCY_TASK:
+        _refuse_fields_music_does_not_take(payload, set(payload) if given is None else set(given))
+        runtime_out = _music_residency("load_resident_model", _music_residency_request(payload), http_request)
+        return {
+            "ok": True,
+            "success": True,
+            "loaded_new": _model_residency_loaded_new(runtime_out),
+            "runtime": runtime_out,
+            "affected_models": [runtime_out],
+        }
     if task in _VISION_RESIDENCY_TASKS:
         from . import vision_endpoints as _vision_endpoints
 
@@ -5393,165 +5522,31 @@ def _capability_residency_load(task: str, payload: Dict[str, Any], http_request:
             "affected_models": [runtime_out],
         }
 
-    if task in _MUSIC_RESIDENCY_TASKS:
-        # Warmed in the SHARED core, the one `/v1/audio/music` generates with (a request without
-        # load-time options): a model warmed in a core nobody generates with is only memory spent.
-        from .audio_endpoints import _get_capability_core
-
-        target = _get_capability_core().music
-        method = getattr(target, "load_resident_model", None)
-        if not callable(method):
-            raise HTTPException(
-                status_code=501,
-                detail={"error": {"message": f"{task} capability does not expose load_resident_model.", "type": "not_implemented"}},
-            )
-        try:
-            runtime = method(payload)
-        except Exception as e:
-            raise _capability_residency_error(e, task=task) from e
-        runtime_out = _normalize_model_residency_loaded_fields(dict(runtime))
-        return {
-            "ok": True,
-            "success": True,
-            "loaded_new": _model_residency_loaded_new(runtime_out),
-            "runtime": runtime_out,
-            "affected_models": [runtime_out],
-        }
-
     raise HTTPException(
         status_code=501,
         detail={"error": {"message": f"Model residency task {task!r} is not implemented yet.", "type": "not_implemented"}},
     )
 
 
-def _music_residency_loaded_on(core: Any, filters: Dict[str, Any]) -> list[Dict[str, Any]]:
-    """The music models one core's backends hold in memory now (`list_loaded_models`, else
-    `list_resident_models`), normalized; a core whose music facade has no listing holds none."""
-    target = core.music
-    method = getattr(target, "list_loaded_models", None)
-    if not callable(method):
-        method = getattr(target, "list_resident_models", None)
-    if not callable(method):
-        return []
-    return [
-        _normalize_model_residency_loaded_fields(dict(entry))
-        for entry in list(method(filters) or [])
-        if isinstance(entry, dict)
-    ]
-
-
-def _music_residency_loaded(filters: Dict[str, Any]) -> list[Dict[str, Any]]:
-    """What the music backends built so far hold in memory, over every core that may hold one
-    (`audio_endpoints.music_resident_cores`: the shared core and the request cores); a core whose
-    listing fails is skipped, as the other capabilities' are."""
-    from .audio_endpoints import music_resident_cores
-
-    records: list[Dict[str, Any]] = []
-    for core in music_resident_cores():
-        try:
-            records.extend(_music_residency_loaded_on(core, filters))
-        except Exception:
-            continue
-    return records
-
-
-def _music_record_unloaded(record: Dict[str, Any]) -> bool:
-    """Whether a music residency answer says the model left memory: its `unloaded` flag when the
-    backend gives one, else its state (`unloaded`; `not_loaded` and `failed` are not a release)."""
-    if "unloaded" in record:
-        return bool(_model_residency_bool(record.get("unloaded")))
-    return str(record.get("state") or "").strip().lower() == "unloaded"
-
-
-def _music_residency_unload(task: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Unload resident music models over every core that may hold one (`music_resident_cores`).
-
-    A payload that names a model (`provider`/`backend`, `model`, `load_id`, or the listing's
-    `runtime_id`) is handed to each core's music facade until one answers for a resident model (a
-    state other than `not_loaded`); when no core holds it, the last answer (`not_loaded`) is
-    returned with `unloaded` false. A payload that names none releases EVERY resident music model,
-    each by its own provider and model: `affected_models` lists one record per model and
-    `unloaded` is true only when every one ended `unloaded`. A record `failed` with `error.code`
-    `in_use` (a generation runs on that model; the backend never drops it under a generation)
-    passes through as the other tasks' do, HTTP 200 with `unloaded` false. Nothing resident and
-    nothing named is `ok` with no affected model and `unloaded` true: nothing was left to release."""
-    from .audio_endpoints import music_resident_cores
-
-    def unload_on(core: Any, request: Dict[str, Any]) -> Dict[str, Any]:
-        method = getattr(core.music, "unload_resident_model", None)
-        if not callable(method):
-            raise HTTPException(
-                status_code=501,
-                detail={"error": {"message": f"{task} capability does not expose unload_resident_model.", "type": "not_implemented"}},
-            )
-        try:
-            return _normalize_model_residency_loaded_fields(dict(method(request)))
-        except Exception as e:
-            raise _capability_residency_error(e, task=task) from e
-
-    def answer(records: list[Dict[str, Any]]) -> Dict[str, Any]:
-        return {
-            "ok": True,
-            "success": True,
-            "runtime": records[0] if records else None,
-            "unloaded": all(_music_record_unloaded(record) for record in records),
-            "affected_models": records,
-        }
-
-    cores = music_resident_cores()
-    request = {key: value for key, value in payload.items() if key not in ("options", "force", "base_url")}
-    runtime_id = str(payload.get("runtime_id") or "").strip()
-    if runtime_id and not str(payload.get("load_id") or "").strip():
-        request["load_id"] = runtime_id  # the listing's id, under the name the backends know
-    request.pop("runtime_id", None)
-    named = any(str(request.get(key) or "").strip() for key in ("load_id", "id", "provider", "backend", "model"))
-
-    if named:
-        last: Optional[Dict[str, Any]] = None
-        for core in cores:
-            last = unload_on(core, dict(request))
-            if str(last.get("state") or "").strip().lower() != "not_loaded":
-                break
-        if last is None:
-            last = {
-                "task": task,
-                "provider": request.get("provider") or request.get("backend"),
-                "model": request.get("model"),
-                "load_id": request.get("load_id"),
-                "state": "not_loaded",
-                "loaded": False,
-            }
-        return answer([last])
-
-    records: list[Dict[str, Any]] = []
-    for core in cores:
-        try:
-            resident = [entry for entry in _music_residency_loaded_on(core, {}) if entry.get("loaded") is not False]
-        except Exception:
-            continue
-        for entry in resident:
-            one = {"task": task, "provider": entry.get("provider"), "model": entry.get("model")}
-            if entry.get("load_id"):
-                one["load_id"] = entry["load_id"]
-            records.append(unload_on(core, one))
-    return answer(records)
-
-
-def _capability_residency_loaded(task: Optional[str], filters: Dict[str, Any], http_request: Request) -> list[Dict[str, Any]]:
+def _capability_residency_loaded(
+    task: Optional[str], filters: Dict[str, Any], http_request: Request, warnings: Optional[list[str]] = None
+) -> list[Dict[str, Any]]:
+    """The capability-owned residency records for `task` (None: every capability's, for the
+    unfiltered listing; a capability that cannot be read then adds to `warnings`)."""
     records: list[Dict[str, Any]] = []
     if task is None:
         from . import vision_endpoints as _vision_endpoints
 
         records.extend(_vision_endpoints.list_server_vision_loaded_models(filters))
-        tasks = ["tts", "stt", "decision", "music_generation"]
+        tasks = ["tts", "stt", "decision", _MUSIC_RESIDENCY_TASK]
     else:
         tasks = [task]
     for item_task in tasks:
         if item_task == "decision":
             records.extend(_decision_residency_loaded(filters))
             continue
-        if item_task in _MUSIC_RESIDENCY_TASKS:
-            records.extend(_music_residency_loaded(filters))
+        if item_task == _MUSIC_RESIDENCY_TASK:
+            records.extend(_music_residency_loaded(filters, http_request, named_task=task is not None, warnings=warnings))
             continue
         if item_task in _VISION_RESIDENCY_TASKS:
             from . import vision_endpoints as _vision_endpoints
@@ -5595,9 +5590,43 @@ def _capability_residency_loaded(task: Optional[str], filters: Dict[str, Any], h
     return records
 
 
-def _capability_residency_unload(task: str, payload: Dict[str, Any], http_request: Request) -> Dict[str, Any]:
+def _capability_residency_unload(
+    task: str, payload: Dict[str, Any], http_request: Request, given: Optional[Set[str]] = None
+) -> Dict[str, Any]:
+    """Unload through the capability that owns `task`; `given` names the fields the request set
+    (None: every field of `payload`), for the capabilities that refuse fields they have no
+    reading of."""
     if task == "decision":
         return _decision_residency_unload(payload)
+    if task == _MUSIC_RESIDENCY_TASK:
+        _refuse_fields_music_does_not_take(payload, set(payload) if given is None else set(given))
+        request = _music_residency_request(payload)
+        if not (request.get("load_id") or request.get("model")):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": "Provide runtime_id or model to unload a music model (a model selects its backend; `provider` alone names no model).",
+                        "type": "invalid_request",
+                    }
+                },
+            )
+        runtime_out = _music_residency("unload_resident_model", request, http_request)
+        if runtime_out.get("state") == "not_loaded":
+            # Nothing resident under that id or model: the text lane's answer for the same situation.
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"message": "Loaded model runtime not found.", "type": "not_found", "task": task}},
+            )
+        return {
+            "ok": True,
+            "success": True,
+            "runtime": runtime_out,
+            # The plugin's record says what happened: `state` `unloaded`, or `failed` with
+            # `error.code` (`in_use`: a generation is running on it).
+            "unloaded": bool(runtime_out.get("unloaded", runtime_out.get("state") == "unloaded")),
+            "affected_models": [runtime_out],
+        }
     if task in _VISION_RESIDENCY_TASKS:
         from . import vision_endpoints as _vision_endpoints
 
@@ -5656,9 +5685,6 @@ def _capability_residency_unload(task: str, payload: Dict[str, Any], http_reques
             "unloaded": bool(runtime_out.get("unloaded", True)),
             "affected_models": [runtime_out],
         }
-
-    if task in _MUSIC_RESIDENCY_TASKS:
-        return _music_residency_unload(task, payload)
 
     raise HTTPException(
         status_code=501,
@@ -5923,7 +5949,7 @@ def _merge_provider_server_sweep(
 )
 def acore_models_loaded(
     http_request: Request,
-    task: Optional[str] = Query(None, description="Optional task filter. Omit to include text, image, TTS, STT, decision and music residency records.", example="image_generation"),
+    task: Optional[str] = Query(None, description="Optional task filter. Omit to include text, image, TTS, STT, music/sound-effect and decision residency records.", example="image_generation"),
     provider: Optional[str] = Query(None, description="Optional provider filter.", example="mlx"),
     model: Optional[str] = Query(None, description="Optional exact model filter.", example="mlx-community/Qwen3.6-27B-4bit"),
 ):
@@ -5931,6 +5957,7 @@ def acore_models_loaded(
     provider_filter = str(provider or "").strip().lower()
     model_filter = str(model or "").strip()
     runtimes: list[Dict[str, Any]] = []
+    listing_warnings: list[str] = []
     if task_filter in {None, "text_generation"}:
         with _GATEWAY_RUNTIME_LOCK:
             runtimes.extend(
@@ -5943,12 +5970,11 @@ def acore_models_loaded(
         filters = {"provider": provider_filter, "model": model_filter}
         if task_filter:
             filters["task"] = task_filter
-        runtimes.extend(_capability_residency_loaded(task_filter, filters, http_request))
+        runtimes.extend(_capability_residency_loaded(task_filter, filters, http_request, listing_warnings))
     if task_filter in {None, "text_generation"}:
         _merge_provider_server_sweep(
             runtimes, provider_filter=provider_filter, model_filter=model_filter
         )
-    listing_warnings: list[str] = []
     if task_filter in {None, "text_generation", "embedding"}:
         # Every in-process model whose weights are alive, whoever holds them.
         # A failing probe is reported, never read as "nothing resident".
@@ -6032,7 +6058,7 @@ def _validated_request_base_url_override(
     summary="Load Gateway Runtime",
     description=(
         "Load a task-specific provider/model into the gateway runtime registry so subsequent text, image, "
-        "voice, and transcription calls can reuse warm in-process providers when supported. "
+        "voice, transcription, and music/sound-effect calls can reuse warm in-process providers when supported. "
         "Note: the `locked`/`pinned` fields on the returned record reflect the GATEWAY-managed lock only "
         "(set via `lock: true` or `/acore/models/lock`). The default `pin: true` still applies "
         "provider-side residency hints where supported (Ollama keep_alive=-1) — that server-side state "
@@ -6044,7 +6070,7 @@ def acore_models_load(req: LoadedModelRequest, http_request: Request):
     payload = _model_residency_payload(req)
     payload["task"] = task
     if task != "text_generation":
-        return _capability_residency_load(task, payload, http_request)
+        return _capability_residency_load(task, payload, http_request, given=set(req.model_fields_set))
 
     provider = str(req.provider or "").strip().lower()
     model = str(req.model or "").strip()
@@ -6152,7 +6178,7 @@ def acore_models_unload(req: UnloadModelRequest, http_request: Request):
         return _decision_residency_unload(payload)
     if task and task != "text_generation":
         payload["task"] = task
-        return _capability_residency_unload(task, payload, http_request)
+        return _capability_residency_unload(task, payload, http_request, given=set(req.model_fields_set))
     if str(req.runtime_id or "").startswith("process:text_generation:"):
         # `process:text_generation:<provider>:<model>` (a listing row no managed runtime owns).
         _, _, rest = str(req.runtime_id).partition("process:text_generation:")
@@ -6232,10 +6258,15 @@ def acore_models_unload(req: UnloadModelRequest, http_request: Request):
         if process_only is not None:
             return process_only
     if task is None:
-        for candidate_task in ("image_generation", "video_generation", "tts", "stt"):
+        candidates = ["image_generation", "video_generation", "tts", "stt"]
+        if runtime_id and not (provider or model):
+            # A listing row's `runtime_id` with no task: a music row's is its `load_id`. A
+            # provider/model here names a text runtime, which the music capability would refuse.
+            candidates.append(_MUSIC_RESIDENCY_TASK)
+        for candidate_task in candidates:
             try:
                 payload["task"] = candidate_task
-                return _capability_residency_unload(candidate_task, payload, http_request)
+                return _capability_residency_unload(candidate_task, payload, http_request, given=set(req.model_fields_set))
             except HTTPException as exc:
                 if exc.status_code not in {404, 501}:
                     raise
@@ -8267,6 +8298,14 @@ def _server_capability_registry(
 
 
 def _capability_error_response(error: Exception, *, operation: str) -> JSONResponse:
+    """A discovery route's error answer: a request refusal (the refusal contract, e.g. an
+    unsupported `task` filter) is 400 with the refusal's fields, a capability that is not
+    available is 501, anything else 500."""
+    from .audio_endpoints import refusal_http_exception
+
+    refused = refusal_http_exception(error, str(error))
+    if refused is not None:
+        return JSONResponse(status_code=refused.status_code, content={"ok": False, "operation": operation, **refused.detail})
     if isinstance(error, CapabilityUnavailableError):
         return JSONResponse(status_code=501, content={"ok": False, "operation": operation, "error": str(error)})
     return JSONResponse(status_code=500, content={"ok": False, "operation": operation, "error": str(error)})

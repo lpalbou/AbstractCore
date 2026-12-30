@@ -241,7 +241,12 @@ class AudioMusicRequest(BaseModel):
     )
     task: Optional[str] = Field(
         default=None,
-        description="Optional music task selector. Defaults to `music_generation` / text-to-music.",
+        description=(
+            "Optional music task: `text_to_music` (aliases `music`, `song`, `t2m`, `music_generation`), "
+            "`lyrics_to_music`, or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`) for a sound effect. "
+            "Not given: the selected model's own task (text_to_music for a music model, text_to_audio for a "
+            "sound-effect model such as MOSS-SoundEffect)."
+        ),
         examples=["text_to_music"],
     )
     prompt: Optional[str] = Field(
@@ -256,8 +261,9 @@ class AudioMusicRequest(BaseModel):
     seconds: Optional[float] = Field(
         default=None,
         description=(
-            "Requested length in seconds (the same value as `duration_s`; send one). Without it a sound effect "
-            "(`task=text_to_audio`) is 5 s and music keeps the backend's default (30 s for Stable Audio 3)."
+            "Requested length in seconds (the same value as `duration_s`; send one). Without it the model's own "
+            "default length applies (5 s for Stable Audio 3 Small SFX, 10 s for MOSS-SoundEffect, 30 s for the "
+            "Stable Audio 3 music checkpoint)."
         ),
         examples=[3.0],
     )
@@ -2793,7 +2799,7 @@ _AUDIO_MUSIC_RESPONSES = {
                 "schema": {"type": "string"},
             },
             "X-AbstractCore-Music-Model": {
-                "description": "The model that ran, as the backend reports it (absent when it reports none); printable ASCII, non-ASCII percent-encoded, at most 1 KiB.",
+                "description": "The model the backend reports it ran by (absent when it reports none; for a remote API the id the request ran by, the checkpoint the service names being `metadata.served_model_id`); printable ASCII, non-ASCII percent-encoded, at most 1 KiB.",
                 "schema": {"type": "string"},
             },
             "X-AbstractCore-Music-Metadata": {
@@ -3080,13 +3086,11 @@ def _audio_music_impl(request: Request, payload: AudioMusicRequest, *, path_prov
         }
         and v is not None
     }
-    output_spec.update(
-        {
-            "modality": "music",
-            "task": str(data.get("task") or "music_generation"),
-            "lyrics": lyrics,
-        }
-    )
+    output_spec.update({"modality": "music", "lyrics": lyrics})
+    if data.get("task"):
+        # Named: resolved or refused by the music facade. Not named: the selected model's own
+        # task runs (a sound-effect model makes a sound effect), answered from the `sound` output.
+        output_spec["task"] = str(data["task"])
     if fmt is not None:
         output_spec["format"] = fmt
     if data.get("duration_s") is not None:

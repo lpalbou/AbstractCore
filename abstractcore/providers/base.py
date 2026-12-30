@@ -737,6 +737,9 @@ def _release_cancelled_frames(error: BaseException) -> None:
             pass
         err = err.__cause__ or err.__context__
 
+#: The music tasks that are a sound effect (the `sound` output), in the request's vocabulary and
+#: the backend's (`text_to_audio`).
+_SOUND_TASK_NAMES = frozenset({"sound", "sfx", "sound_generation", "audio_generation", "text_to_audio"})
 _AUDIO_FORMAT_BY_CONTENT_TYPE = {
     "audio/wav": "wav",
     "audio/x-wav": "wav",
@@ -3830,37 +3833,23 @@ class BaseProvider(AbstractCoreInterface, ABC):
         if fmt is not None:
             kwargs["format"] = fmt
 
-        provider_task = (
-            str(spec.get("task") or "music_generation").strip().lower().replace("-", "_")
-            or "music_generation"
-        )
-        if provider_task in {
-            "music",
-            "song",
-            "t2m",
-            "music_generation",
-            "text_to_music",
-        }:
-            provider_task = "text_to_music"
-        # `lyrics_to_music` stays as named: the plugin's own operation, not folded into text_to_music.
-        elif provider_task in {
-            "sound",
-            "sfx",
-            "sound_generation",
-            "audio_generation",
-            "text_to_audio",
-        }:
-            provider_task = "text_to_audio"
-        result_task = "sound_generation" if provider_task == "text_to_audio" else "music_generation"
-        result_modality = "sound" if result_task == "sound_generation" else "music"
-
+        # The task as the request names it (the music facade resolves its aliases, `MUSIC_TASKS`,
+        # or refuses the name); none named: none is sent, and the backend runs the selected
+        # model's own task (text_to_music for a music model, text_to_audio for a sound-effect
+        # model such as MOSS-SoundEffect) and reports it (`metadata["task"]`).
+        named_task = str(spec.get("task") or "").strip().lower().replace("-", "_") or None
         raw = self.music.generate(
             prompt,
-            task=provider_task,
+            task=named_task,
             lyrics=spec.get("lyrics"),
             **kwargs,
         )
         data, artifact_ref, metadata = self._artifact_or_data(raw)
+        # A sound effect comes back as the `sound` output; music (text_to_music, lyrics_to_music)
+        # as `music`: decided by the task that RAN, else the one named.
+        ran_task = str(metadata.get("task") or "").strip().lower().replace("-", "_") or named_task or ""
+        result_task = "sound_generation" if ran_task in _SOUND_TASK_NAMES else "music_generation"
+        result_modality = "sound" if result_task == "sound_generation" else "music"
         content_type = str(
             metadata.get("content_type")
             or metadata.get("mime_type")

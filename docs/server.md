@@ -399,8 +399,8 @@ discovery endpoints accept an `api_key` query parameter for tooling/Swagger UI c
 | Camera | POST | `/v1/camera/detection` | Arm detection (motion/lightning/meteor) | detection fields; optional `camera` |
 | Camera | POST | `/v1/camera/detection/stop` | Disarm detection | optional `camera` |
 | Camera | GET | `/v1/camera/events` | Camera event log (cursor-paginated) | optional `camera`, cursor params |
-| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`, `music_generation`), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
-| Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`), `provider`, `model` |
+| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`, `music` or `sound` and their aliases), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
+| Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`, and `music` or `sound` and their aliases), `provider`, `model` |
 | Runtime | POST | `/acore/models/unload` | Unload a task-specific runtime and eject the model from every holder in the server process; a locked runtime returns `409` unless `force` | `runtime_id` or `provider` + `model`, optional `task`, `base_url`, `force`, `options` |
 | Runtime | POST | `/acore/models/lock` | Lock a resident text runtime against unloading, adopting a sweep-resident model when no runtime is managed for it (`409 model_not_resident` otherwise) | `runtime_id` or `provider` + `model`, optional `base_url` |
 | Runtime | POST | `/acore/models/unlock` | Clear a text runtime's lock (works even after eviction) | `runtime_id` or `provider` + `model`, optional `base_url` |
@@ -1395,8 +1395,8 @@ backend without these methods answers `501` naming the missing method, including
 | `provider` | no | Music backend selector: any name AbstractMusic registers, by full id or short name, for example `acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`, `elevenlabs-music` or `acemusic`. The provider-scoped path can also select a backend, e.g. `/acestep15/v1/audio/music`. A name no registered backend has is `400`. |
 | `model` | no | Music model id: a Hugging Face repo id one registered backend declares (`ACE-Step/Ace-Step1.5`, `OpenMOSS-Team/MOSS-SoundEffect-v2.0`); named alone it selects that backend. `acemusic/ace-step-api` for a self-hosted ACE-Step API server. |
 | `lyrics` | no | Optional lyrics for vocal music backends. |
-| `task` | no | `text_to_music` (default) or `text_to_audio` for a sound effect. A sound effect is answered from the `sound` output. |
-| `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it a sound effect is 5 seconds and music keeps the backend default (30 seconds for Stable Audio 3); the model's maximum still applies. |
+| `task` | no | `text_to_music` (aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`) for a sound effect; anything else is `400`. Not given: the selected model's own task runs (`text_to_music` for a music model, `text_to_audio` for a sound-effect model such as MOSS-SoundEffect), so `{"model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "prompt": "a door slams"}` is a sound effect. A sound effect is answered from the `sound` output; the report's `task` and `task_source` say what ran and why. |
+| `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it the model's own default length applies (5 s for Stable Audio 3 Small SFX, 10 s for MOSS-SoundEffect, 30 s for the Stable Audio 3 music checkpoint); the model's maximum still applies. |
 | `seed` | no | Deterministic seed when supported. |
 | `num_inference_steps` | no | Diffusion/sampling step count when supported. |
 | `guidance_scale` | no | Guidance scale when supported. |
@@ -1410,7 +1410,6 @@ backend without these methods answers `501` naming the missing method, including
 | `text_planner_mode` | no | Host/plugin text-planning mode such as `auto`, `on`, or `off`. |
 | `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. Both given and different: `400`. |
 | `Accept` header | no | `audio/*` or `*/*` (curl's default): the audio bytes, with `X-AbstractCore-Music-Backend`, `-Model` and `-Metadata` headers (the metadata at most 4 KiB: over it the keys that fit, marked `truncated: true` with `omitted`). `application/json` (and no `audio/*`): a JSON answer with `audio_base64`, `content_type`, `format`, `backend_id`, `model` and the whole `metadata`. |
-| `task` | no | `text_to_music` (default; aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`). Anything else: `400`. |
 | extra top-level fields | no | Forwarded as request fields to the installed music capability plugin, which resolves or refuses them. The host's `music_*` configuration keys (`music_model_id`, `music_duration_s`) are refused by name (`400`); `device`, `torch_dtype`, `pipeline_class` and `revision` configure how the backend is loaded and are not forwarded. |
 
 The base install includes AbstractMusic's remote backends: `elevenlabs-music`
@@ -2213,19 +2212,36 @@ exposes residency hooks. Remote OpenAI-compatible image/video/audio providers
 are reported as configured rather than locally loaded unless the upstream
 exposes a real loaded-state signal.
 
-`music_generation` (aliases `music`, `text_to_music`, `lyrics_to_music`, `text_to_audio`,
-`sound`, `sfx`) covers every model of the music capability, songs and sounds alike; the
-records keep the backend's own task names (`text_to_music`, `text_to_audio`). The models
-live in the capability cores `/v1/audio/music` generates with: the shared core and the cores
-built for requests with load-time options. `GET /acore/models/loaded` lists them over every
-core built so far (an unfiltered listing includes them), `POST /acore/models/load` warms a
-model in the shared core, and `POST /acore/models/unload` releases them over every core: named
-(`provider` + `model`, or the listing's `load_id` as `runtime_id`), the answer is the record
-of the core that held it (`state: "not_loaded"` and `unloaded: false` when none did); naming
-nothing releases every resident music model, one record per model in `affected_models`, and
-`unloaded` is true only when every one left memory. A model a generation is running on stays,
-its record `failed` with `error.code: "in_use"` (HTTP 200, `unloaded: false`); nothing
-resident and nothing named answers `ok` with no affected model.
+Music and sound effects are one capability (AbstractMusic), so one residency
+task covers both: `task` `music` (aliases `song`, `t2m`, `text_to_music`,
+`music_generation`), `lyrics_to_music`, or `sound` (aliases `sfx`,
+`sound_generation`, `audio_generation`, `text_to_audio`) all reach the music
+capability of the shared capability core, the one `/v1/audio/music` generates
+from, so the next generation reuses the loaded weights. A load names its model
+(`model`: a repo id one registered backend declares, which selects that
+backend; `provider` names the backend) and the task is not handed to the
+plugin: the plugin loads the named model and records that model's own task in
+the record's `task` (`text_to_audio` for MOSS-SoundEffect, `text_to_music` for
+ACE-Step). The record is the plugin's, with `runtime_id` set to its `load_id`
+(the plugin's word for the same identifier, kept): `state` (`loaded`; `failed`;
+`not_resident` for a memory mode that keeps nothing between generations;
+`stateless` for a remote backend), `loaded_new`, and on a failed load
+`error.code` (`weights_missing`: the weights are not on this machine; `in_use`:
+a generation is running on the backend) as data in a `200` answer. A `provider`
+or `model` that selects no registered music backend, or a model the selected
+backend refuses, is the refusal contract (`400`, or `409` when the server's
+configuration named the refused value), as `/v1/audio/music` answers it. A music
+residency request takes `task`, `provider` and `model` (`runtime_id` to unload);
+any other field it sends (`pin`, `lock`, `ttl_s`, `base_url`, `timeout_s`,
+`force`, a non-empty `options`) has no reading for a music model, which stays
+resident until it is unloaded, and is refused by name (`400`, the refusal
+contract, `named_by_source` the field). `GET /acore/models/loaded` lists the resident music models with a
+music or sound `task` filter and in the unfiltered listing (where a music
+backend that cannot be read is reported in `warnings`, never as nothing
+resident). `POST /acore/models/unload` takes `runtime_id` (unloaded from
+whichever backend holds it; a listing row's `runtime_id` also works without a
+`task`) or `model` (a model selects its backend); neither is `400`, and an id or
+model nothing holds is `404 not_found`, as for a text runtime.
 
 `loaded_new` is an event signal for the load call, not a synonym for `loaded`.
 For capability-backed tasks it is true only when the backend reports or clearly

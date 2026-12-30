@@ -61,7 +61,7 @@ def test_public_selector_matches_base_provider_wrapper(value, expected):
         ("image_upscale", [{"modality": "image", "task": "image_upscale"}]),
         ("video", [{"modality": "video", "task": "video_generation"}]),
         ("t2v", [{"modality": "video", "task": "text_to_video"}]),
-        ("music", [{"modality": "music", "task": "music_generation"}]),
+        ("music", [{"modality": "music"}]),
         ("text_to_music", [{"modality": "music", "task": "music_generation"}]),
         ("sound", [{"modality": "music", "task": "text_to_audio"}]),
         ("text_to_audio", [{"modality": "music", "task": "text_to_audio"}]),

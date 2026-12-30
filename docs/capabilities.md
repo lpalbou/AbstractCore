@@ -79,9 +79,15 @@ as request fields or `output.music` route options, a miscased `Provider`, two mo
 against what is registered, and by type, when the capability is used; the host's config is
 never rewritten.
 
-Discovery (`available_providers`, `list_models`, `list_operations`, the server's
-discovery routes) asks the selected backend, then the highest-priority backend of every
-other plugin that registered backends for the capability. When the host's preference,
+Discovery (`available_providers`, `list_models`, the server's discovery routes) asks the
+selected backend, then the highest-priority backend of every other plugin that registered
+backends for the capability (a plugin's answer covers its backends). `list_operations` asks
+EVERY registered backend, in priority order, and lists one record per backend and
+operation (`backend_id` says which): a backend lists only what its own models do, so
+`list_operations("music", task="text_to_audio")` names the sound-effect backends although
+the selected backend is a song model's. It builds every registered backend's capability
+object (cached afterwards), so one backend whose factory fails fails the whole listing,
+loudly, rather than listing the rest as if it did not exist. When the host's preference,
 or the configured route, selects nothing, discovery still lists what is registered and
 reports the problem
 (`registry.selection_problem(...)`, `selection_error` in the server payloads and in
@@ -172,10 +178,12 @@ reused with its backends; a changed configuration rebuilds it.
   the highest priority.
 
 **What ran is reported.** A music result's `backend_id` is the backend the registry
-selected (never a plugin's claim), its `model` the model the backend reported it ran
-(absent when it reported none; the model it was handed is `metadata["requested_model"]`),
-and its `metadata` the backend's own report (AbstractMusic: `model_id`,
-`model_id_source`, `backend`, `runtime`, `settings_sources`), whether the backend returned
+selected (never a plugin's claim), its `model` the model the backend reports it ran by
+(absent when it reports none; the model it was handed is `metadata["requested_model"]`;
+for a remote API this is the id the request ran by, and the checkpoint the service says
+made the audio, when it says, is `metadata["served_model_id"]`), and its `metadata` the
+backend's own report, whole (AbstractMusic: `model_id`, `model_id_source`, `backend`,
+`runtime`, `settings_sources`, `served_model_id` for a remote API), whether the backend returned
 bytes or stored an artifact itself. `/v1/audio/music` answers the audio bytes with the
 headers `X-AbstractCore-Music-Backend`, `X-AbstractCore-Music-Model` (printable ASCII,
 non-ASCII percent-encoded, at most 1 KiB; left out over it) and `X-AbstractCore-Music-Metadata`
@@ -460,7 +468,7 @@ ACE-Step API server (the hosted ACE Music service is retired). The server music 
 `wav`, `mp3`, and `flac`; individual backends may support fewer formats. The request fields a
 model takes (lyrics, `instrumental`, `positive_styles`, `negative_styles`, `bpm`, `keyscale`,
 `timesignature`, `vocal_language`, `composition_plan`, `negative_prompt`, the length) are
-listed per operation by `llm.music.list_operations()`; a field the selected model has no
+listed per backend and operation by `llm.music.list_operations()`; a field the selected model has no
 channel for is refused by name (400 on the server).
 
 Every capability discovery payload carries what the registered backends declared:

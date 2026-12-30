@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.45.0
+Package version: 2.46.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -96,7 +96,9 @@ The linked source pages are canonical. Fenced examples retain their source forma
 Unified LLM Interface
 > Write once, run everywhere
 
-What's new in 2.45.0: a dedicated `omlx` provider for [oMLX](https://github.com/jundot/omlx) servers on Apple silicon — thinking controls travel as oMLX's top-level `chat_template_kwargs`/`reasoning_effort`, and `load_model()`/`unload_model()` drive its admin API. A completion whose answer the serving stack dropped is now detectable: `metadata["undelivered_output"]` carries the output-vs-reasoning token counts with a warning, and `response.reasoning_tokens` normalizes the provider spellings. The capability registry adds Qwen4-35B-A3B, qwen4-max, GLM-5.4 and Muse Glimmer 1.5 (architectures `qwen4_moe`, `glm_loop`, `muse_glimmer`). Music models are listed and unloaded through the runtime control plane (`GET /acore/models/loaded`, `POST /acore/models/load|unload` with music tasks). The terminal console rides abstracttui 0.13 with tone-typed toasts. See [CHANGELOG.md](CHANGELOG.md#2450---2026-12-30).
+What's new in 2.46.0: music and sound-effect models are loaded, listed and unloaded through `POST /acore/models/load`, `GET /acore/models/loaded` and `POST /acore/models/unload` like text runtimes (`task: music` or `sound`; a load names its `model`; records carry `runtime_id`; a field the music capability does not take is refused by name), and a capability's operations are listed across every registered backend (`CapabilityRegistry.list_operations`, records carry `backend_id`). Needs `abstractmusic>=0.8.0`, which names the model that ran and who named it in every result, completes the refusal contract (`named_by`, `named_by_source`) and parses its registry once per process. See [CHANGELOG.md](CHANGELOG.md#2460---2026-12-29).
+
+What's new in 2.45.0: the music task reaches AbstractMusic as the request names it, or not at all. A request that names no task (`output="music"`, `llm.music.generate(prompt)`, `POST /v1/audio/music` without `task`) runs the selected model's own task and the result follows what ran (`sound` or `music`), so naming a sound-effect model such as `OpenMOSS-Team/MOSS-SoundEffect-v2.0` is enough to get a sound effect. With nothing named, a request that names a task goes to the highest-priority backend that does it, and discovery (`/v1/audio/music/providers?task=`, `llm.music.list_models(task=)`) resolves the task exactly as a generation does; an unknown task is refused by name on every surface. Requires `abstractmusic>=0.7.1`. See [CHANGELOG.md](CHANGELOG.md#2450---2026-12-29).
 
 What's new in 2.44.0: AbstractCore recommends a sound-effect model, MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime: `output.sound` recommends `moss-soundeffect` with `OpenMOSS-Team/MOSS-SoundEffect-v2.0`, 0.1 to 30 s of 48 kHz sound from an English or Chinese description, with a negative prompt. Like music it is applied by you (`abstractcore config set-default output.sound --provider moss-soundeffect --model OpenMOSS-Team/MOSS-SoundEffect-v2.0`, then `abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0`), recommended on a GPU from a 24 GB Mac or a 16 GB NVIDIA GPU (its memory is measured on Apple MPS); `abstractcore models recommendations` gains the `sound` capability. Requires `abstractmusic>=0.7.0`. See [CHANGELOG.md](CHANGELOG.md#2440---2026-12-26).
 
@@ -390,7 +392,7 @@ llm = create_llm(
 
 ## Providers (common)
 
-Open-source-first: local providers (Ollama, LMStudio, oMLX, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
+Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
 
 - `openai`: `OPENAI_API_KEY`, optional `OPENAI_BASE_URL`
 - `anthropic`: `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`
@@ -398,7 +400,6 @@ Open-source-first: local providers (Ollama, LMStudio, oMLX, vLLM, openai-compati
 - `portkey`: `PORTKEY_API_KEY`, `PORTKEY_CONFIG` (config id), optional `PORTKEY_BASE_URL` (default: `https://api.portkey.ai/v1`)
 - `ollama`: local server at `OLLAMA_BASE_URL` (or legacy `OLLAMA_HOST`)
 - `lmstudio`: OpenAI-compatible local server at `LMSTUDIO_BASE_URL` (default: `http://localhost:1234/v1`)
-- `omlx`: [oMLX](https://github.com/jundot/omlx) Apple-silicon MLX server (default: `http://localhost:8000/v1`; pass `base_url=` for another address, `OMLX_API_KEY` when the server requires a key; `load_model()`/`unload_model()` drive its admin API)
 - `vllm`: OpenAI-compatible server at `VLLM_BASE_URL` (default: `http://localhost:8000/v1`)
 - `openai-compatible`: generic OpenAI-compatible endpoints via `OPENAI_BASE_URL` (default: `http://localhost:1234/v1`)
 - `huggingface`: local models via Transformers (optional `HUGGINGFACE_TOKEN` for gated downloads)
@@ -2450,7 +2451,7 @@ llm = create_llm("openai", model="gpt-4o-mini")
 
 Tip: you can omit `model=...`, but it’s usually better to pass an explicit model to avoid surprises when defaults change.
 
-Open-source-first: start with local providers (Ollama, LMStudio, oMLX, MLX, HuggingFace), then add cloud or gateway providers as needed.
+Open-source-first: start with local providers (Ollama, LMStudio, MLX, HuggingFace), then add cloud or gateway providers as needed.
 
 Gateway providers (OpenRouter, Portkey) examples:
 
@@ -4268,7 +4269,7 @@ resp = llm.generate("Hello!")
 print(resp.content)
 ```
 
-Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `omlx`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](docs/decision-models.md).
+Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](docs/decision-models.md).
 
 ### Native MLX scheduling and MTP
 
@@ -4801,7 +4802,7 @@ def create_llm(
 ```
 
 **Parameters:**
-- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "omlx", "huggingface")
+- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "huggingface")
 - `model` (str, optional): Model name. If not provided, uses provider default
 - `retry_config` (RetryConfig, optional): Custom retry configuration
 - `**kwargs`: Provider-specific parameters
@@ -5161,10 +5162,6 @@ class GenerateResponse:
     @property
     def total_tokens(self) -> Optional[int]:
         """Get total tokens."""
-
-    @property
-    def reasoning_tokens(self) -> Optional[int]:
-        """Reasoning tokens, normalized across provider spellings; None when unreported."""
 ```
 
 **Attributes:**
@@ -5177,14 +5174,6 @@ class GenerateResponse:
 - `metadata` (Dict): Additional metadata (notably `metadata["reasoning"]` when a provider/model exposes thinking/reasoning)
 - `gen_time` (float): Generation time in milliseconds, rounded to 1 decimal place
 
-**Undelivered output detection:** when a non-streaming completion finishes with a plain `stop`,
-no content and no tool calls, but the provider's usage reports materially more output tokens than
-reasoning tokens, the response carries `metadata["undelivered_output"]` (`output_tokens`,
-`reasoning_tokens`, `undelivered_tokens`) plus a human-readable entry in `metadata["warnings"]`.
-It means the model generated an answer the serving stack did not deliver — report it to the
-server operator rather than retrying. A response truncated by `length`, or one that genuinely
-stopped after thinking, is not flagged.
-
 **Token and Timing Access Examples:**
 ```python
 response = llm.generate("Explain quantum computing")
@@ -5193,7 +5182,6 @@ response = llm.generate("Explain quantum computing")
 print(f"Input tokens: {response.input_tokens}")      # None if usage isn't reported/estimated
 print(f"Output tokens: {response.output_tokens}")    # None if usage isn't reported/estimated
 print(f"Total tokens: {response.total_tokens}")      # None if usage isn't reported/estimated
-print(f"Reasoning tokens: {response.reasoning_tokens}")  # None if the provider reports none
 print(f"Generation time: {response.gen_time}ms")     # None if timing wasn't captured
 
 # Comprehensive summary
@@ -10219,6 +10207,28 @@ resp = llm.generate(
 clip = resp.outputs["sound"][0]
 ```
 
+`music` names the capability, not a task. A request that names no task hands none to the backend,
+which runs the selected model's own task and reports it in the item's metadata (`task`,
+`task_source`): a music model makes music (`outputs["music"]`), a sound-effect model such as
+MOSS-SoundEffect makes a sound effect (`outputs["sound"]`), so naming the model is enough:
+
+```python
+resp = llm.generate(
+    text="a door slams",
+    output={"modality": "music", "model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "seconds": 2},
+)
+clip = resp.outputs["sound"][0]  # task "sound_generation"; metadata["task"] == "text_to_audio"
+```
+
+A named task (`sound`, `sfx`, `text_to_audio`; `song`, `text_to_music`; `lyrics_to_music`) is sent as
+named, and a model that does not do it refuses the request (it is never replaced by another). With
+nothing named at any level (request, host, stored route), a request that names a task goes to the
+highest-priority backend that lists it; one that names none goes to the highest-priority backend.
+The stored route a request inherits follows what the request names, not what the model turns out to
+do: `output.music` (its options included) when no task or a music task is named, `output.sound` for
+a named sound-effect task; name `task: "sfx"` to inherit the sound route. A backend that reports no
+task for a request that named none is read as music.
+
 `request=` and the legacy `prompt` / `text` / `messages` / `media` kwargs normalize to the same
 internal contract. This keeps the public API compatible while giving Core one stable semantic
 request shape under the hood.
@@ -14850,7 +14860,6 @@ Two things are controlled separately: whether the model reasons at all, and how 
 | OpenAI | `reasoning_effort` (`"none"` when the model accepts it) | `reasoning_effort` |
 | Anthropic | `thinking` block | `output_config.effort` (adaptive models) or a thinking budget |
 | LM Studio | top-level `reasoning_effort`: `"none"` for off, a non-`"none"` value for on | top-level `reasoning_effort` with the model's declared level |
-| oMLX | top-level `chat_template_kwargs.<template switch>` (oMLX always accepts template kwargs), or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | OpenAI-compatible servers | `chat_template_kwargs.<template switch>` when the server accepts template kwargs; otherwise `reasoning_effort` for models that declare levels | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | vLLM | top-level `chat_template_kwargs.<template switch>`, or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>` or `reasoning_effort`; `thinking_token_budget` as a best-effort cap |
 | OpenRouter | `reasoning: {"effort": "none"}` / `reasoning: {"enabled": true}` | `reasoning: {"effort": <level>}` |
@@ -20055,9 +20064,15 @@ as request fields or `output.music` route options, a miscased `Provider`, two mo
 against what is registered, and by type, when the capability is used; the host's config is
 never rewritten.
 
-Discovery (`available_providers`, `list_models`, `list_operations`, the server's
-discovery routes) asks the selected backend, then the highest-priority backend of every
-other plugin that registered backends for the capability. When the host's preference,
+Discovery (`available_providers`, `list_models`, the server's discovery routes) asks the
+selected backend, then the highest-priority backend of every other plugin that registered
+backends for the capability (a plugin's answer covers its backends). `list_operations` asks
+EVERY registered backend, in priority order, and lists one record per backend and
+operation (`backend_id` says which): a backend lists only what its own models do, so
+`list_operations("music", task="text_to_audio")` names the sound-effect backends although
+the selected backend is a song model's. It builds every registered backend's capability
+object (cached afterwards), so one backend whose factory fails fails the whole listing,
+loudly, rather than listing the rest as if it did not exist. When the host's preference,
 or the configured route, selects nothing, discovery still lists what is registered and
 reports the problem
 (`registry.selection_problem(...)`, `selection_error` in the server payloads and in
@@ -20148,10 +20163,12 @@ reused with its backends; a changed configuration rebuilds it.
   the highest priority.
 
 **What ran is reported.** A music result's `backend_id` is the backend the registry
-selected (never a plugin's claim), its `model` the model the backend reported it ran
-(absent when it reported none; the model it was handed is `metadata["requested_model"]`),
-and its `metadata` the backend's own report (AbstractMusic: `model_id`,
-`model_id_source`, `backend`, `runtime`, `settings_sources`), whether the backend returned
+selected (never a plugin's claim), its `model` the model the backend reports it ran by
+(absent when it reports none; the model it was handed is `metadata["requested_model"]`;
+for a remote API this is the id the request ran by, and the checkpoint the service says
+made the audio, when it says, is `metadata["served_model_id"]`), and its `metadata` the
+backend's own report, whole (AbstractMusic: `model_id`, `model_id_source`, `backend`,
+`runtime`, `settings_sources`, `served_model_id` for a remote API), whether the backend returned
 bytes or stored an artifact itself. `/v1/audio/music` answers the audio bytes with the
 headers `X-AbstractCore-Music-Backend`, `X-AbstractCore-Music-Model` (printable ASCII,
 non-ASCII percent-encoded, at most 1 KiB; left out over it) and `X-AbstractCore-Music-Metadata`
@@ -20436,7 +20453,7 @@ ACE-Step API server (the hosted ACE Music service is retired). The server music 
 `wav`, `mp3`, and `flac`; individual backends may support fewer formats. The request fields a
 model takes (lyrics, `instrumental`, `positive_styles`, `negative_styles`, `bpm`, `keyscale`,
 `timesignature`, `vocal_language`, `composition_plan`, `negative_prompt`, the length) are
-listed per operation by `llm.music.list_operations()`; a field the selected model has no
+listed per backend and operation by `llm.music.list_operations()`; a field the selected model has no
 channel for is refused by name (400 on the server).
 
 Every capability discovery payload carries what the registered backends declared:
@@ -26749,8 +26766,8 @@ discovery endpoints accept an `api_key` query parameter for tooling/Swagger UI c
 | Camera | POST | `/v1/camera/detection` | Arm detection (motion/lightning/meteor) | detection fields; optional `camera` |
 | Camera | POST | `/v1/camera/detection/stop` | Disarm detection | optional `camera` |
 | Camera | GET | `/v1/camera/events` | Camera event log (cursor-paginated) | optional `camera`, cursor params |
-| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`, `music_generation`), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
-| Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`), `provider`, `model` |
+| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`, `music` or `sound` and their aliases), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
+| Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`, and `music` or `sound` and their aliases), `provider`, `model` |
 | Runtime | POST | `/acore/models/unload` | Unload a task-specific runtime and eject the model from every holder in the server process; a locked runtime returns `409` unless `force` | `runtime_id` or `provider` + `model`, optional `task`, `base_url`, `force`, `options` |
 | Runtime | POST | `/acore/models/lock` | Lock a resident text runtime against unloading, adopting a sweep-resident model when no runtime is managed for it (`409 model_not_resident` otherwise) | `runtime_id` or `provider` + `model`, optional `base_url` |
 | Runtime | POST | `/acore/models/unlock` | Clear a text runtime's lock (works even after eviction) | `runtime_id` or `provider` + `model`, optional `base_url` |
@@ -27745,8 +27762,8 @@ backend without these methods answers `501` naming the missing method, including
 | `provider` | no | Music backend selector: any name AbstractMusic registers, by full id or short name, for example `acestep15`, `moss-soundeffect`, `heartmula`, `minimax-music3`, `acestep`, `stable-audio-3`, `stable-audio`, `diffusers`, `elevenlabs-music` or `acemusic`. The provider-scoped path can also select a backend, e.g. `/acestep15/v1/audio/music`. A name no registered backend has is `400`. |
 | `model` | no | Music model id: a Hugging Face repo id one registered backend declares (`ACE-Step/Ace-Step1.5`, `OpenMOSS-Team/MOSS-SoundEffect-v2.0`); named alone it selects that backend. `acemusic/ace-step-api` for a self-hosted ACE-Step API server. |
 | `lyrics` | no | Optional lyrics for vocal music backends. |
-| `task` | no | `text_to_music` (default) or `text_to_audio` for a sound effect. A sound effect is answered from the `sound` output. |
-| `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it a sound effect is 5 seconds and music keeps the backend default (30 seconds for Stable Audio 3); the model's maximum still applies. |
+| `task` | no | `text_to_music` (aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`) for a sound effect; anything else is `400`. Not given: the selected model's own task runs (`text_to_music` for a music model, `text_to_audio` for a sound-effect model such as MOSS-SoundEffect), so `{"model": "OpenMOSS-Team/MOSS-SoundEffect-v2.0", "prompt": "a door slams"}` is a sound effect. A sound effect is answered from the `sound` output; the report's `task` and `task_source` say what ran and why. |
+| `seconds` / `duration_s` | no | Clip length in seconds (one value; both must agree, and it must be positive, else `400`). Without it the model's own default length applies (5 s for Stable Audio 3 Small SFX, 10 s for MOSS-SoundEffect, 30 s for the Stable Audio 3 music checkpoint); the model's maximum still applies. |
 | `seed` | no | Deterministic seed when supported. |
 | `num_inference_steps` | no | Diffusion/sampling step count when supported. |
 | `guidance_scale` | no | Guidance scale when supported. |
@@ -27760,7 +27777,6 @@ backend without these methods answers `501` naming the missing method, including
 | `text_planner_mode` | no | Host/plugin text-planning mode such as `auto`, `on`, or `off`. |
 | `response_format` or `format` | no | Server contract supports `wav`, `mp3`, and `flac`; backend support can be narrower. Both given and different: `400`. |
 | `Accept` header | no | `audio/*` or `*/*` (curl's default): the audio bytes, with `X-AbstractCore-Music-Backend`, `-Model` and `-Metadata` headers (the metadata at most 4 KiB: over it the keys that fit, marked `truncated: true` with `omitted`). `application/json` (and no `audio/*`): a JSON answer with `audio_base64`, `content_type`, `format`, `backend_id`, `model` and the whole `metadata`. |
-| `task` | no | `text_to_music` (default; aliases `music`, `song`, `t2m`, `music_generation`), `lyrics_to_music` (the plugin's lyrics operation, kept distinct) or `text_to_audio` (aliases `sound`, `sfx`, `sound_generation`). Anything else: `400`. |
 | extra top-level fields | no | Forwarded as request fields to the installed music capability plugin, which resolves or refuses them. The host's `music_*` configuration keys (`music_model_id`, `music_duration_s`) are refused by name (`400`); `device`, `torch_dtype`, `pipeline_class` and `revision` configure how the backend is loaded and are not forwarded. |
 
 The base install includes AbstractMusic's remote backends: `elevenlabs-music`
@@ -28563,19 +28579,36 @@ exposes residency hooks. Remote OpenAI-compatible image/video/audio providers
 are reported as configured rather than locally loaded unless the upstream
 exposes a real loaded-state signal.
 
-`music_generation` (aliases `music`, `text_to_music`, `lyrics_to_music`, `text_to_audio`,
-`sound`, `sfx`) covers every model of the music capability, songs and sounds alike; the
-records keep the backend's own task names (`text_to_music`, `text_to_audio`). The models
-live in the capability cores `/v1/audio/music` generates with: the shared core and the cores
-built for requests with load-time options. `GET /acore/models/loaded` lists them over every
-core built so far (an unfiltered listing includes them), `POST /acore/models/load` warms a
-model in the shared core, and `POST /acore/models/unload` releases them over every core: named
-(`provider` + `model`, or the listing's `load_id` as `runtime_id`), the answer is the record
-of the core that held it (`state: "not_loaded"` and `unloaded: false` when none did); naming
-nothing releases every resident music model, one record per model in `affected_models`, and
-`unloaded` is true only when every one left memory. A model a generation is running on stays,
-its record `failed` with `error.code: "in_use"` (HTTP 200, `unloaded: false`); nothing
-resident and nothing named answers `ok` with no affected model.
+Music and sound effects are one capability (AbstractMusic), so one residency
+task covers both: `task` `music` (aliases `song`, `t2m`, `text_to_music`,
+`music_generation`), `lyrics_to_music`, or `sound` (aliases `sfx`,
+`sound_generation`, `audio_generation`, `text_to_audio`) all reach the music
+capability of the shared capability core, the one `/v1/audio/music` generates
+from, so the next generation reuses the loaded weights. A load names its model
+(`model`: a repo id one registered backend declares, which selects that
+backend; `provider` names the backend) and the task is not handed to the
+plugin: the plugin loads the named model and records that model's own task in
+the record's `task` (`text_to_audio` for MOSS-SoundEffect, `text_to_music` for
+ACE-Step). The record is the plugin's, with `runtime_id` set to its `load_id`
+(the plugin's word for the same identifier, kept): `state` (`loaded`; `failed`;
+`not_resident` for a memory mode that keeps nothing between generations;
+`stateless` for a remote backend), `loaded_new`, and on a failed load
+`error.code` (`weights_missing`: the weights are not on this machine; `in_use`:
+a generation is running on the backend) as data in a `200` answer. A `provider`
+or `model` that selects no registered music backend, or a model the selected
+backend refuses, is the refusal contract (`400`, or `409` when the server's
+configuration named the refused value), as `/v1/audio/music` answers it. A music
+residency request takes `task`, `provider` and `model` (`runtime_id` to unload);
+any other field it sends (`pin`, `lock`, `ttl_s`, `base_url`, `timeout_s`,
+`force`, a non-empty `options`) has no reading for a music model, which stays
+resident until it is unloaded, and is refused by name (`400`, the refusal
+contract, `named_by_source` the field). `GET /acore/models/loaded` lists the resident music models with a
+music or sound `task` filter and in the unfiltered listing (where a music
+backend that cannot be read is reported in `warnings`, never as nothing
+resident). `POST /acore/models/unload` takes `runtime_id` (unloaded from
+whichever backend holds it; a listing row's `runtime_id` also works without a
+`task`) or `model` (a model selects its backend); neither is `400`, and an id or
+model nothing holds is `404 not_found`, as for a text runtime.
 
 `loaded_new` is an event signal for the load call, not a synonym for `loaded`.
 For capability-backed tasks it is true only when the backend reports or clearly

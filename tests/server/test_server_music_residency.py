@@ -1,248 +1,309 @@
-"""Music residency through the runtime control plane.
-
-The models the music backends hold (ACE-Step, Stable Audio, ...) live in the capability cores
-`audio_endpoints` builds for generation: the shared core and the cores built for requests with
-load-time options. `/acore/models/loaded` lists them and `/acore/models/unload` releases them
-over every one of those cores, building none; a freshly built core would hold nothing.
-"""
+"""`/acore/models/load`, `/acore/models/loaded` and `/acore/models/unload` with a music or
+sound-effect residency task reach the music capability of the shared capability core (the one
+`/v1/audio/music` generates from): a load names a MODEL and hands the plugin no task (the plugin
+records the model's own task), `sound` / `sfx` / `text_to_audio` and `music` / `song` /
+`text_to_music` are one capability, a refusal is the refusal contract, a failed load is data."""
 
 from __future__ import annotations
 
-import importlib
+import importlib.metadata
 from typing import Any, Dict, List
 
+import pytest
 from fastapi.testclient import TestClient
 
-
-class _FakeMusicResidency:
-    """A music facade over one or more resident models: `unload_resident_model` answers the
-    plugin's record states (`unloaded`, `not_loaded`, `failed` with `in_use`)."""
-
-    def __init__(self, resident: List[Dict[str, Any]], in_use: str = "") -> None:
-        self.resident = [dict(record) for record in resident]
-        self.in_use = in_use
-        self.calls: List[tuple] = []
-
-    def _record(self, provider: str, model: str, state: str, **more: Any) -> Dict[str, Any]:
-        return {
-            "task": "text_to_music",
-            "provider": provider,
-            "model": model,
-            "load_id": f"{provider}:{model}",
-            "backend_kind": provider,
-            "scope": "local_process",
-            "state": state,
-            "resident": state == "resident",
-            "loaded": state == "resident",
-            "unloadable": True,
-            "error": None,
-            **more,
-        }
-
-    def list_loaded_models(self, filters: Dict[str, Any] | None = None) -> List[Dict[str, Any]]:
-        self.calls.append(("list", dict(filters or {})))
-        wanted = dict(filters or {})
-        provider = str(wanted.get("provider") or "").strip()
-        model = str(wanted.get("model") or "").strip()
-        return [
-            self._record(record["provider"], record["model"], "resident")
-            for record in self.resident
-            if (not provider or record["provider"] == provider) and (not model or record["model"] == model)
-        ]
-
-    def load_resident_model(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        self.calls.append(("load", dict(payload)))
-        record = {"provider": payload.get("provider"), "model": payload.get("model")}
-        already = record in self.resident
-        if not already:
-            self.resident.append(record)
-        return {**self._record(record["provider"], record["model"], "resident"), "loaded_new": not already}
-
-    def unload_resident_model(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        self.calls.append(("unload", dict(payload)))
-        provider = str(payload.get("provider") or "").strip()
-        model = str(payload.get("model") or "").strip()
-        load_id = str(payload.get("load_id") or "").strip()
-        found = next(
-            (
-                record
-                for record in self.resident
-                if (load_id and f"{record['provider']}:{record['model']}" == load_id)
-                or (not load_id and record["provider"] == provider and (not model or record["model"] == model))
-            ),
-            None,
-        )
-        if found is None:
-            return self._record(provider, model, "not_loaded")
-        if found["model"] == self.in_use:
-            return self._record(
-                found["provider"], found["model"], "failed",
-                resident=True, loaded=True,
-                error={"code": "in_use", "message": "A generation is running on this model; unload it when it ends."},
-            )
-        self.resident.remove(found)
-        return self._record(found["provider"], found["model"], "unloaded")
+from abstractcore.server import audio_endpoints as ae
+from abstractcore.server import app as server_app
 
 
-def _core(music: _FakeMusicResidency) -> Any:
-    return type("_FakeCore", (), {"music": music})()
+class _FakeEntryPoint:
+    def __init__(self, *, name: str, value: str, obj):
+        self.name, self.value, self._obj = name, value, obj
+
+    def load(self):
+        return self._obj
 
 
-def _client(monkeypatch, shared: _FakeMusicResidency, request_cores: Dict[str, Any] | None = None) -> TestClient:
-    server_app = importlib.import_module("abstractcore.server.app")
-    audio_endpoints = importlib.import_module("abstractcore.server.audio_endpoints")
+class _EntryPoints:
+    def __init__(self, eps):
+        self._eps = list(eps)
+
+    def select(self, *, group: str):
+        return list(self._eps) if group == "abstractcore.capabilities_plugins" else []
+
+
+class _Refused(ValueError):
+    """A plugin's request refusal (AbstractMusic's `MusicRequestError` contract)."""
+
+    request_refused = True
+    named_by = "request"
+    named_by_source = "model"
+
+
+SONG_MODEL = "org/song-model"
+SFX_MODEL = "org/sfx-model"
+#: backend id -> (priority, the model it declares, the task that model does)
+_BACKENDS = {"fake-song": (20, SONG_MODEL, "text_to_music"), "fake-sfx": (10, SFX_MODEL, "text_to_audio")}
+
+
+def _plugin(calls: List[Any], *, weights_missing: bool = False, refusing: bool = False, broken_backend: bool = False):
+    def register(registry):
+        class _Music:
+            """A music backend holding its own loaded models, as AbstractMusic's plugin does."""
+
+            def __init__(self, backend_id: str) -> None:
+                self.backend_id = backend_id
+                self.resident: List[Dict[str, Any]] = []
+
+            def _record(self, model: str, state: str, **extra: Any) -> Dict[str, Any]:
+                return {
+                    "task": _BACKENDS[self.backend_id][2],  # the model's own task, never the request's
+                    "provider": self.backend_id,
+                    "model": model,
+                    "load_id": f"{self.backend_id}:{model}",
+                    "state": state,
+                    "resident": state == "resident",
+                    "loaded": state == "resident",
+                    **extra,
+                }
+
+            def load_resident_model(self, request):
+                calls.append((self.backend_id, "load", dict(request)))
+                model = str(request.get("model") or _BACKENDS[self.backend_id][1])
+                if refusing:
+                    raise _Refused(f"{model!r} is not a model of {self.backend_id}")
+                if weights_missing:
+                    return self._record(model, "failed", loaded_new=False, error={"code": "weights_missing", "message": "the weights are not on this machine"})
+                already = any(r["model"] == model for r in self.resident)
+                if not already:
+                    self.resident.append(self._record(model, "resident"))
+                return {**self.resident[-1], "loaded_new": not already}
+
+            def list_loaded_models(self, filters=None):
+                calls.append((self.backend_id, "list", dict(filters or {})))
+                wanted = str((filters or {}).get("load_id") or "")
+                return [dict(r) for r in self.resident if not wanted or r["load_id"] == wanted]
+
+            def unload_resident_model(self, request):
+                calls.append((self.backend_id, "unload", dict(request)))
+                load_id = request.get("load_id") or (f"{self.backend_id}:{request['model']}" if request.get("model") else None)
+                held = next((r for r in self.resident if r["load_id"] == load_id), None)
+                if held is None:
+                    return self._record(str(request.get("model") or ""), "not_loaded")
+                self.resident.remove(held)
+                return {**held, "state": "unloaded", "resident": False, "loaded": False}
+
+            def t2m(self, prompt, **kwargs):
+                return b"RIFF....WAVE"
+
+        for bid, (priority, model, _task) in _BACKENDS.items():
+            registry.register_music_backend(backend_id=bid, factory=lambda _owner, b=bid: _Music(b), priority=priority)
+            registry.declare_models("music", bid, [model])
+        if broken_backend:
+
+            def broken(_owner):
+                raise RuntimeError("its runtime is not installed")
+
+            registry.register_music_backend(backend_id="fake-broken", factory=broken, priority=1)
+
+    return _FakeEntryPoint(name="fake", value="tests.fake_music:register", obj=register)
+
+
+@pytest.fixture()
+def make_client(monkeypatch):
+    monkeypatch.delenv("ABSTRACTCORE_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("ABSTRACTCORE_SERVER_ALLOW_UNAUTHENTICATED", "1")
+    for name in ("ELEVENLABS_API_KEY", "ACEMUSIC_API_KEY", "ACEMUSIC_BASE_URL", "ELEVENLABS_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(ae, "_capability_config", lambda: {})
     server_app._GATEWAY_LOADED_RUNTIMES.clear()
     server_app._GATEWAY_RUNTIME_IDS.clear()
-    shared_core = _core(shared)
-    monkeypatch.setattr(audio_endpoints, "_CORE", shared_core)
-    monkeypatch.setattr(audio_endpoints, "_get_capability_core", lambda: shared_core)
-    monkeypatch.setattr(audio_endpoints, "_REQUEST_CORES", dict(request_cores or {}))
-    return TestClient(server_app.app)
+
+    def make(**plugin_options):
+        calls: List[Any] = []
+        monkeypatch.setattr(importlib.metadata, "entry_points", lambda: _EntryPoints([_plugin(calls, **plugin_options)]))
+        monkeypatch.setattr(ae, "_CORE", None)  # the shared core is built from the fake plugin
+        return TestClient(server_app.app), calls
+
+    return make
 
 
-def test_loaded_lists_the_music_models_of_every_core_built_so_far(monkeypatch) -> None:
-    shared = _FakeMusicResidency([{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}])
-    other = _FakeMusicResidency([{"provider": "stable-audio-3", "model": "stabilityai/stable-audio-3-small-sfx"}])
-    client = _client(monkeypatch, shared, {"fp-1": _core(other)})
-
-    everything = client.get("/acore/models/loaded")
-    assert everything.status_code == 200
-    models = {(row["provider"], row["model"]) for row in everything.json()["data"] if row.get("task") == "text_to_music"}
-    assert models == {("acestep15", "ACE-Step/Ace-Step1.5"), ("stable-audio-3", "stabilityai/stable-audio-3-small-sfx")}
-    row = next(row for row in everything.json()["data"] if row.get("provider") == "acestep15")
-    assert row["loaded"] is True and row["state"] == "loaded" and "resident" not in row
-
-    for task in ("music_generation", "music", "text_to_music", "sound"):
-        listed = client.get("/acore/models/loaded", params={"task": task})
-        assert listed.status_code == 200, task
-        assert len(listed.json()["data"]) == 2, task
-
-    one = client.get("/acore/models/loaded", params={"task": "music", "provider": "stable-audio-3"})
-    assert [row["model"] for row in one.json()["data"]] == ["stabilityai/stable-audio-3-small-sfx"]
+@pytest.mark.basic
+def test_a_sound_load_hands_the_music_capability_the_model_and_no_task(make_client):
+    http, calls = make_client()
+    r = http.post("/acore/models/load", json={"task": "sound", "model": SFX_MODEL})
+    assert r.status_code == 200, r.text
+    backend, method, request = calls[0]
+    assert (backend, method, request["model"]) == ("fake-sfx", "load", SFX_MODEL)  # the model selects its backend
+    assert "task" not in request and "provider" not in request
+    body = r.json()
+    assert body["loaded_new"] is True
+    assert body["runtime"]["task"] == "text_to_audio"  # the plugin's record: the model's own task
+    assert body["runtime"]["state"] == "loaded" and body["runtime"]["loaded"] is True
+    assert body["runtime"]["load_id"] == f"fake-sfx:{SFX_MODEL}"
+    assert body["runtime"]["runtime_id"] == body["runtime"]["load_id"]  # the identifier every row is unloaded by
 
 
-def test_unload_names_one_model_and_finds_it_in_the_core_that_holds_it(monkeypatch) -> None:
-    shared = _FakeMusicResidency([{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}])
-    other = _FakeMusicResidency([{"provider": "stable-audio-3", "model": "stabilityai/stable-audio-3-small-sfx"}])
-    client = _client(monkeypatch, shared, {"fp-1": _core(other)})
-
-    unload = client.post(
-        "/acore/models/unload",
-        json={"task": "music_generation", "provider": "stable-audio-3", "model": "stabilityai/stable-audio-3-small-sfx"},
-    )
-    assert unload.status_code == 200
-    body = unload.json()
-    assert body["ok"] is True and body["unloaded"] is True
-    assert body["runtime"]["state"] == "unloaded" and body["runtime"]["loaded"] is False
-    assert [row["model"] for row in body["affected_models"]] == ["stabilityai/stable-audio-3-small-sfx"]
-    # The shared core answered not_loaded (it does not hold that model), the request core released it.
-    assert shared.calls[-1][0] == "unload" and other.calls[-1][0] == "unload"
-    assert shared.resident == [{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}] and other.resident == []
-
-    after = client.get("/acore/models/loaded", params={"task": "music"})
-    assert [row["model"] for row in after.json()["data"]] == ["ACE-Step/Ace-Step1.5"]
-
-    missing = client.post("/acore/models/unload", json={"task": "music", "provider": "heartmula", "model": "org/nothing"})
-    assert missing.status_code == 200
-    assert missing.json()["unloaded"] is False and missing.json()["runtime"]["state"] == "not_loaded"
+@pytest.mark.basic
+def test_music_and_sound_names_are_one_residency_capability(make_client):
+    http, calls = make_client()
+    for task in ("music", "song", "text_to_music", "lyrics_to_music", "sfx", "text_to_audio", "sound_generation"):
+        r = http.post("/acore/models/load", json={"task": task, "provider": "fake-song", "model": SONG_MODEL})
+        assert r.status_code == 200, (task, r.text)
+        assert r.json()["runtime"]["task"] == "text_to_music"
+    assert all(call[0] == "fake-song" and "task" not in call[2] for call in calls)
+    assert [call[2]["model"] for call in calls] == [SONG_MODEL] * 7
 
 
-def test_unload_by_the_listing_id_reaches_the_backend_as_its_load_id(monkeypatch) -> None:
-    shared = _FakeMusicResidency([{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}])
-    client = _client(monkeypatch, shared)
+@pytest.mark.basic
+def test_loaded_lists_the_music_models_with_and_without_a_task(make_client):
+    http, calls = make_client()
+    assert http.post("/acore/models/load", json={"task": "sound", "model": SFX_MODEL}).status_code == 200
+    del calls[:]
 
-    unload = client.post("/acore/models/unload", json={"task": "music", "runtime_id": "acestep15:ACE-Step/Ace-Step1.5"})
-    assert unload.status_code == 200
-    assert unload.json()["unloaded"] is True
-    assert shared.calls[-1][1]["load_id"] == "acestep15:ACE-Step/Ace-Step1.5"
-    assert "runtime_id" not in shared.calls[-1][1]
-    assert shared.resident == []
+    r = http.get("/acore/models/loaded", params={"task": "sfx"})
+    assert r.status_code == 200, r.text
+    assert [row["load_id"] for row in r.json()["data"]] == [f"fake-sfx:{SFX_MODEL}"]
+    assert r.json()["data"][0]["runtime_id"] == f"fake-sfx:{SFX_MODEL}"
+    assert r.json()["data"][0]["state"] == "loaded" and "resident" not in r.json()["data"][0]
+    assert calls == [("fake-sfx", "list", {"provider": "", "model": ""})]  # the plugin's loaded state, no task
 
+    r = http.get("/acore/models/loaded")
+    assert r.status_code == 200, r.text
+    assert f"fake-sfx:{SFX_MODEL}" in [row.get("load_id") for row in r.json()["data"]]
 
-def test_unload_naming_nothing_releases_every_resident_music_model(monkeypatch) -> None:
-    shared = _FakeMusicResidency(
-        [{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}, {"provider": "heartmula", "model": "org/heart"}]
-    )
-    other = _FakeMusicResidency([{"provider": "stable-audio-3", "model": "stabilityai/stable-audio-3-small-sfx"}])
-    client = _client(monkeypatch, shared, {"fp-1": _core(other)})
-
-    unload = client.post("/acore/models/unload", json={"task": "music"})
-    assert unload.status_code == 200
-    body = unload.json()
-    assert body["ok"] is True and body["unloaded"] is True
-    assert sorted(row["model"] for row in body["affected_models"]) == sorted(
-        ["ACE-Step/Ace-Step1.5", "org/heart", "stabilityai/stable-audio-3-small-sfx"]
-    )
-    assert all(row["state"] == "unloaded" and row["loaded"] is False for row in body["affected_models"])
-    assert body["runtime"] == body["affected_models"][0]
-    assert shared.resident == [] and other.resident == []
-    # Each model was released by its own name, as the listing gave it.
-    asked = [(call[1].get("provider"), call[1].get("model")) for call in shared.calls if call[0] == "unload"]
-    assert asked == [("acestep15", "ACE-Step/Ace-Step1.5"), ("heartmula", "org/heart")]
-
-    again = client.post("/acore/models/unload", json={"task": "music"})
-    assert again.status_code == 200
-    assert again.json() == {"ok": True, "success": True, "runtime": None, "unloaded": True, "affected_models": []}
+    # The "all" listing's provider filter may name another capability's provider: music has
+    # no such records, and the listing is not a music refusal.
+    r = http.get("/acore/models/loaded", params={"provider": "ollama"})
+    assert r.status_code == 200, r.text
+    assert not any(row.get("load_id") for row in r.json()["data"])
+    # A listing that names a music task answers the refusal.
+    r = http.get("/acore/models/loaded", params={"task": "music", "provider": "ollama"})
+    assert r.status_code == 400 and r.json()["error"]["request_refused"] is True, r.text
 
 
-def test_a_model_a_generation_runs_on_stays_and_the_answer_says_so(monkeypatch) -> None:
-    shared = _FakeMusicResidency(
-        [{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}, {"provider": "stable-audio-3", "model": "org/sfx"}],
-        in_use="ACE-Step/Ace-Step1.5",
-    )
-    client = _client(monkeypatch, shared)
+@pytest.mark.basic
+def test_unload_by_runtime_id_reaches_the_backend_that_holds_the_load(make_client):
+    http, calls = make_client()
+    load_id = http.post("/acore/models/load", json={"task": "sound", "model": SFX_MODEL}).json()["runtime"]["load_id"]
+    del calls[:]
 
-    unload = client.post("/acore/models/unload", json={"task": "music"})
-    assert unload.status_code == 200
-    body = unload.json()
-    assert body["ok"] is True and body["unloaded"] is False
-    by_model = {row["model"]: row for row in body["affected_models"]}
-    assert by_model["org/sfx"]["state"] == "unloaded"
-    assert by_model["ACE-Step/Ace-Step1.5"]["state"] == "failed"
-    assert by_model["ACE-Step/Ace-Step1.5"]["error"]["code"] == "in_use"
-    assert by_model["ACE-Step/Ace-Step1.5"]["loaded"] is True
-    assert shared.resident == [{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}]
+    # `runtime_id` is the record's `load_id`; the holder is the lower-priority backend.
+    r = http.post("/acore/models/unload", json={"task": "sound", "runtime_id": load_id})
+    assert r.status_code == 200, r.text
+    assert r.json()["unloaded"] is True and r.json()["runtime"]["state"] == "unloaded"
+    unload = next(call for call in calls if call[1] == "unload")
+    assert unload[0] == "fake-sfx" and unload[2]["load_id"] == load_id
+    assert "task" not in unload[2] and "runtime_id" not in unload[2]
+    assert r.json()["runtime"]["runtime_id"] == load_id
+    assert http.get("/acore/models/loaded", params={"task": "sfx"}).json()["data"] == []
 
-    named = client.post("/acore/models/unload", json={"task": "music", "provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"})
-    assert named.status_code == 200
-    assert named.json()["unloaded"] is False and named.json()["runtime"]["error"]["code"] == "in_use"
+    # Nothing resident under that model, or under an id no built backend holds: the text
+    # lane's answer for the same situation (404), and no backend is asked about the id.
+    r = http.post("/acore/models/unload", json={"task": "sound", "model": SFX_MODEL})
+    assert r.status_code == 404 and r.json()["error"]["type"] == "not_found", r.text
+    del calls[:]
+    r = http.post("/acore/models/unload", json={"task": "sound", "runtime_id": "fake-song:never-loaded"})
+    assert r.status_code == 404 and r.json()["error"]["type"] == "not_found", r.text
+    assert not any(call[1] == "unload" for call in calls)
 
-
-def test_load_warms_the_shared_core_the_generation_lane_uses(monkeypatch) -> None:
-    shared = _FakeMusicResidency([])
-    other = _FakeMusicResidency([])
-    client = _client(monkeypatch, shared, {"fp-1": _core(other)})
-
-    load = client.post("/acore/models/load", json={"task": "music", "provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"})
-    assert load.status_code == 200
-    assert load.json()["ok"] is True and load.json()["loaded_new"] is True
-    assert load.json()["runtime"]["state"] == "loaded" and load.json()["runtime"]["loaded"] is True
-    assert shared.resident == [{"provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"}]
-    assert other.calls == []
-
-    again = client.post("/acore/models/load", json={"task": "music", "provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"})
-    assert again.status_code == 200 and again.json()["loaded_new"] is False
+    # A music unload names its target: `runtime_id` or `model` (a model selects its backend).
+    r = http.post("/acore/models/unload", json={"task": "sound"})
+    assert r.status_code == 400 and "Provide runtime_id or model" in r.text
+    r = http.post("/acore/models/unload", json={"task": "sound", "provider": "fake-sfx"})
+    assert r.status_code == 400 and "Provide runtime_id or model" in r.text
 
 
-def test_no_core_built_means_nothing_resident_and_nothing_to_release(monkeypatch) -> None:
-    server_app = importlib.import_module("abstractcore.server.app")
-    audio_endpoints = importlib.import_module("abstractcore.server.audio_endpoints")
-    server_app._GATEWAY_LOADED_RUNTIMES.clear()
-    server_app._GATEWAY_RUNTIME_IDS.clear()
-    monkeypatch.setattr(audio_endpoints, "_CORE", None)
-    monkeypatch.setattr(audio_endpoints, "_REQUEST_CORES", {})
-    built: List[str] = []
-    monkeypatch.setattr(audio_endpoints, "_get_capability_core", lambda: built.append("built") or _core(_FakeMusicResidency([])))
-    client = TestClient(server_app.app)
+@pytest.mark.basic
+def test_a_listing_rows_runtime_id_unloads_without_a_task(make_client):
+    http, _calls = make_client()
+    assert http.post("/acore/models/load", json={"task": "music", "model": SONG_MODEL}).status_code == 200
+    row = next(row for row in http.get("/acore/models/loaded").json()["data"] if row.get("load_id"))
+    r = http.post("/acore/models/unload", json={"runtime_id": row["runtime_id"]})
+    assert r.status_code == 200 and r.json()["runtime"]["state"] == "unloaded", r.text
+    r = http.post("/acore/models/unload", json={"runtime_id": row["runtime_id"]})
+    assert r.status_code == 404, r.text
 
-    listed = client.get("/acore/models/loaded", params={"task": "music"})
-    assert listed.status_code == 200 and listed.json()["data"] == []
 
-    unload = client.post("/acore/models/unload", json={"task": "music"})
-    assert unload.status_code == 200
-    assert unload.json() == {"ok": True, "success": True, "runtime": None, "unloaded": True, "affected_models": []}
+@pytest.mark.basic
+def test_a_music_residency_request_refuses_every_field_it_does_not_take_by_name(make_client):
+    http, calls = make_client()
+    for field, value in (
+        ("pin", False),
+        ("lock", True),
+        ("ttl_s", 60),
+        ("base_url", "http://127.0.0.1:1234"),
+        ("timeout_s", 30),
+        ("options", {"voice": "x"}),
+    ):
+        r = http.post("/acore/models/load", json={"task": "sound", "model": SFX_MODEL, field: value})
+        assert r.status_code == 400, (field, r.text)
+        error = r.json()["error"]
+        assert error["request_refused"] is True and (error["named_by"], error["named_by_source"]) == ("request", field)
+        assert f"`{field}` is not a music residency field" in error["message"]
+    r = http.post("/acore/models/unload", json={"task": "sound", "model": SFX_MODEL, "force": True})
+    assert r.status_code == 400 and r.json()["error"]["named_by_source"] == "force", r.text
+    assert calls == []  # refused before the plugin is asked
+    # An explicit empty `options` names nothing; the fields a music request takes are not refused.
+    assert http.post("/acore/models/load", json={"task": "sound", "provider": "fake-sfx", "model": SFX_MODEL, "options": {}}).status_code == 200
 
-    named = client.post("/acore/models/unload", json={"task": "music", "provider": "acestep15", "model": "ACE-Step/Ace-Step1.5"})
-    assert named.status_code == 200
-    assert named.json()["unloaded"] is False and named.json()["runtime"]["state"] == "not_loaded"
-    assert built == []  # listing and unloading built no core
+
+@pytest.mark.basic
+def test_a_registered_backend_that_fails_to_build_is_a_warning_not_an_empty_list(make_client):
+    http, _calls = make_client(broken_backend=True)
+    r = http.get("/acore/models/loaded", params={"provider": "fake-broken"})
+    assert r.status_code == 200, r.text
+    assert r.json()["data"] == [] and any("music residency could not be read" in w for w in r.json()["warnings"])
+    # A provider that is not a music backend at all: refused by the music capability, no records, no warning.
+    r = http.get("/acore/models/loaded", params={"provider": "ollama"})
+    assert r.status_code == 200 and "warnings" not in r.json(), r.text
+    # Named as a music task, the failure is the answer.
+    r = http.get("/acore/models/loaded", params={"task": "music", "provider": "fake-broken"})
+    assert r.status_code == 501, r.text
+
+
+@pytest.mark.basic
+def test_an_unknown_residency_task_is_still_refused(make_client):
+    http, _calls = make_client()
+    r = http.post("/acore/models/load", json={"task": "bogus", "model": SFX_MODEL})
+    assert r.status_code == 400 and "Unknown model residency task" in r.text
+
+
+@pytest.mark.basic
+def test_a_refusal_answers_the_refusal_contract(make_client):
+    http, _calls = make_client(refusing=True)
+    # The plugin refuses the load.
+    r = http.post("/acore/models/load", json={"task": "sound", "model": SFX_MODEL})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["type"] == "request_refused" and error["request_refused"] is True
+    assert (error["named_by"], error["named_by_source"]) == ("request", "model")
+    # The facade refuses a provider that selects no registered music backend.
+    r = http.post("/acore/models/load", json={"task": "music", "provider": "nope"})
+    assert r.status_code == 400 and r.json()["error"]["request_refused"] is True, r.text
+
+
+@pytest.mark.basic
+def test_a_failed_load_is_data_in_the_answer(make_client):
+    http, _calls = make_client(weights_missing=True)
+    r = http.post("/acore/models/load", json={"task": "sfx", "model": SFX_MODEL})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["loaded_new"] is False
+    assert body["runtime"]["state"] == "failed" and body["runtime"]["loaded"] is False
+    assert body["runtime"]["error"]["code"] == "weights_missing"
+
+
+@pytest.mark.basic
+def test_a_music_failure_is_a_warning_in_the_unfiltered_listing_and_the_answer_for_a_named_task(make_client, monkeypatch):
+    http, _calls = make_client()
+
+    def broken(task, http_request):
+        raise RuntimeError("the music core cannot be built")
+
+    monkeypatch.setattr(server_app, "_capability_residency_core_for_request", broken)
+    r = http.get("/acore/models/loaded")
+    assert r.status_code == 200, r.text
+    assert any("music residency could not be read" in w for w in r.json()["warnings"])  # never read as "nothing resident"
+    r = http.get("/acore/models/loaded", params={"task": "sound"})
+    assert r.status_code == 500 and r.json()["error"]["type"] == "residency_error", r.text
