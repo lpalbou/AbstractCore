@@ -565,6 +565,44 @@ pub struct ScreensCtx {
     modal: Rc<RefCell<Option<Modal>>>,
 }
 
+/// The tone a notice carries, read from the console's own glyph
+/// vocabulary (`job_row`, `outcome_line`, `refusal_line`, the probe
+/// verdicts): a leading `✓` is a success, `✗` a failure, `?` a
+/// NOT-PROVEN caution, `⟳` work in flight. Returns the tone and the
+/// message WITHOUT that glyph — the typed toast chip draws the tone's
+/// own mark, and a doubled mark reads as a stutter. An unglyphed
+/// notice is calm news: `Tone::Info`.
+pub fn notice_tone(notice: &str) -> (Tone, &str) {
+    for (glyph, tone) in [
+        ('✓', Tone::Ok),
+        ('✗', Tone::Error),
+        ('?', Tone::Warn),
+        ('⟳', Tone::Info),
+    ] {
+        if let Some(rest) = notice.strip_prefix(glyph) {
+            return (tone, rest.trim_start());
+        }
+    }
+    (Tone::Info, notice)
+}
+
+/// One notice, one chip: show `notice` as the typed toast face its
+/// glyph names (engine 0.11 — tone bar, stacking, word-wrap), parked
+/// the tone's own time: failures stay 8 s, successes leave in 3. Both
+/// this binary and the screens' own-notice mode render notices through
+/// here; a host sharing its notice signal ([`ScreensOptions::notice`])
+/// calls it from its own effect.
+pub fn notice_toast(overlays: &Overlays, cx: Scope, viewport: Size, notice: &str) {
+    let (tone, text) = notice_tone(notice);
+    let duration = match tone {
+        Tone::Error => Toast::ERROR_DURATION,
+        Tone::Ok => Toast::OK_DURATION,
+        Tone::Warn => Toast::WARN_DURATION,
+        _ => Toast::INFO_DURATION,
+    };
+    Toast::show_tone(overlays, cx, viewport, tone, text, duration);
+}
+
 impl ScreensCtx {
     /// Create the store, spawn the worker over `transport`, and (without
     /// a shared notice signal) install the toast effect. Call once, in
@@ -603,7 +641,7 @@ impl ScreensCtx {
             cx.effect(move || {
                 if let Some(n) = store.notice.get() {
                     let viewport = abstracttui::app::use_viewport(cx).get_untracked();
-                    Toast::show(&overlays, cx, viewport, n, Duration::from_secs(4));
+                    notice_toast(&overlays, cx, viewport, &n);
                 }
             });
         }
@@ -1709,5 +1747,48 @@ mod display_tests {
             super::system_open("file:///etc/passwd"),
             Err(super::OpenError::Refused(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod notice_tone_tests {
+    use super::notice_tone;
+    use abstracttui::widgets::Tone;
+
+    /// The glyph vocabulary maps to the semantic faces, and the glyph
+    /// comes OFF the message (the typed chip draws its own mark).
+    /// Removing a mapping arm or the strip turns this red.
+    #[test]
+    fn verdict_glyphs_name_their_tone_and_come_off() {
+        assert_eq!(
+            notice_tone("✓ download ollama qwen3:8b completed"),
+            (Tone::Ok, "download ollama qwen3:8b completed")
+        );
+        assert_eq!(
+            notice_tone("✗ delete qwen3:8b refused: a loaded model"),
+            (Tone::Error, "delete qwen3:8b refused: a loaded model")
+        );
+        assert_eq!(
+            notice_tone("? route test: NOT PROVEN — ok:true, count:0"),
+            (Tone::Warn, "route test: NOT PROVEN — ok:true, count:0")
+        );
+        assert_eq!(
+            notice_tone("⟳ probing the engines on this host…"),
+            (Tone::Info, "probing the engines on this host…")
+        );
+    }
+
+    /// An unglyphed notice is calm news, untouched.
+    #[test]
+    fn unglyphed_notices_stay_whole_and_calm() {
+        assert_eq!(
+            notice_tone("no provider selected"),
+            (Tone::Info, "no provider selected")
+        );
+        // A glyph anywhere but the front is message content.
+        assert_eq!(
+            notice_tone("filter: ✓-rated"),
+            (Tone::Info, "filter: ✓-rated")
+        );
     }
 }

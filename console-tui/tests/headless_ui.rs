@@ -179,6 +179,22 @@ impl Harness {
         last
     }
 
+    /// Freeze the reactive loop clock (`after`/`interval`/animations)
+    /// at its current reading: engine time stops for the UI, and the
+    /// returned cell is the ONLY clock — set it forward to make a
+    /// timer due. Worker threads and input parsing keep real time.
+    /// This is the door the engine built for timer tests
+    /// (`Driver::set_clock`): a test that races a real debounce
+    /// against real typing flakes whenever the suite's parallel load
+    /// stretches its turns past the debounce.
+    fn freeze_clock(&mut self) -> std::rc::Rc<std::cell::Cell<Duration>> {
+        let base = std::time::Instant::now();
+        let offset = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let o = offset.clone();
+        self.driver.set_clock(move || base + o.get());
+        offset
+    }
+
     fn key(&mut self, bytes: &[u8]) {
         self.term.push_input(bytes);
     }
@@ -1482,6 +1498,36 @@ fn dirty_form_esc_warns_then_discards() {
     assert!(
         !s.contains("Edit video.max_frames"),
         "second Esc discards:\n{s}"
+    );
+}
+
+/// Engine 0.8 law, adapted: a press OUTSIDE a dirty form rides the
+/// SAME warn-then-discard guard as Esc — one stray click must not
+/// discard typed input. Remove the `on_outside_press` hook in
+/// `open_form_guarded` and the first assert goes red (the engine's
+/// default rule closes the modal at once).
+#[test]
+fn dirty_form_outside_press_warns_then_discards() {
+    let mut h = harness();
+    h.load_fixtures();
+    h.goto_screen(4);
+    h.ui.media_sel.set(12);
+    h.key(b"e");
+    h.turns(2);
+    h.type_text("5");
+    h.turn();
+    h.click_at(1, 1);
+    let s = h.turns(2);
+    assert!(
+        s.contains("Esc again to discard"),
+        "first outside press warns:\n{s}"
+    );
+    assert!(s.contains("Edit video.max_frames"), "form still open:\n{s}");
+    h.click_at(1, 1);
+    let s = h.turns(2);
+    assert!(
+        !s.contains("Edit video.max_frames"),
+        "second outside press discards:\n{s}"
     );
 }
 
@@ -5460,6 +5506,11 @@ fn email_lookup_failures_keep_the_standard_values_and_say_why() {
 #[test]
 fn email_typing_an_address_prefills_then_looks_it_up_after_a_pause() {
     let mut h = email_harness(Size::new(120, 40), email_doc(false));
+    // Frozen clock: "no lookup while typing" must hold HOWEVER long
+    // the suite's parallel load stretches these turns — with real
+    // time, a loaded machine let the legitimate 400 ms debounce fire
+    // between the last keystroke and the assert.
+    let clock = h.freeze_clock();
     h.turns(2);
     h.click("Use a different account");
     h.click_first_on_row("Mailbox address", "▐");
@@ -5483,7 +5534,7 @@ fn email_typing_an_address_prefills_then_looks_it_up_after_a_pause() {
             .any(|c| matches!(c, Cmd::EmailDiscover { address } if address == "me@corp.example")),
         "no lookup while typing: {early:?}"
     );
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    clock.set(Duration::from_millis(450));
     h.turns(3);
     let cmds = h.drain_cmds();
     let lookups: Vec<_> = cmds

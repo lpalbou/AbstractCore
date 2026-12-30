@@ -37,8 +37,6 @@ use abstracttui::prelude::*;
 use store::Store;
 use ui::{Ctx, UiState};
 
-pub const ENGINE_VERSION: &str = "0.3.6";
-
 const HELP: &str = "\
 abstractcore-console — configure AbstractCore from the terminal
 
@@ -56,7 +54,8 @@ OPTIONS:
   --wizard       start in the guided wizard (default when no config
                  file exists yet)
   --browse       start in browse mode (default with an existing config)
-  --theme ID     abstracttui theme id (also $ABSTRACTTUI_THEME)
+  --theme ID     abstracttui theme id (31 built-in; the in-app
+                 theme control lists them)
   -h, --help     this help
   --version      print the version
 
@@ -122,10 +121,10 @@ pub fn run_cli(argv: &[String]) -> i32 {
         return 0;
     }
 
-    if let Some(id) = args
-        .theme
-        .or_else(|| std::env::var("ABSTRACTTUI_THEME").ok())
-    {
+    // Configuration travels as parameters: --theme is the one door
+    // (the engine's own examples dropped $ABSTRACTTUI_THEME in 0.12;
+    // env vars are for credentials).
+    if let Some(id) = args.theme {
         set_theme_by_id(&id);
     }
 

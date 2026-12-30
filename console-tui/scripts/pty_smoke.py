@@ -175,7 +175,7 @@ def test_phase(core):
     try:
         tui.wait_for("AbstractCore Console", 10, "app painted (scratch)")
         tui.nav(b"3")  # Providers
-        tui.wait_fresh("api_keys", 20, "providers screen")
+        tui.wait_fresh("API key", 20, "providers screen")
         tui.send(b"t", settle=0.8)
         tui.wait_for("Test which provider?", 10, "test picker open")
         # anthropic → … → lmstudio is index 2; initial follows the key
@@ -281,13 +281,15 @@ def main():
     tui.send(b"3", settle=0.5)
     if profile_needle:
         tui.wait_fresh(profile_needle, 30, f"live profile rendered ({profile_needle})")
-    tui.wait_fresh("API keys", 15, "api_keys block present")
+    # The unified Providers list's header column (the "API keys" section
+    # heading left with the one-list rewrite).
+    tui.wait_fresh("API key", 15, "providers list with its API key column")
 
     print("[4] r → reload acknowledgment + fresh state")
     tui.raw.clear()
     tui.send(b"r", settle=0.6)
     tui.wait_for("reloading config", 5, "reload acknowledged visibly")
-    tui.wait_fresh("API keys", 20, "screen repainted after reload")
+    tui.wait_fresh("API key", 20, "screen repainted after reload")
 
     print("[5] digit 8 → Review (identity proof)")
     tui.send(b"8", settle=0.5)

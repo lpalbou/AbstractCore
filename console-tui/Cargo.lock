@@ -10,7 +10,7 @@ checksum = "aaa5925d278d4b58aa9e9bde068eea3de548cb0fec75c5e20ef23a10b39c1868"
 
 [[package]]
 name = "abstractcore-console"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "abstracttui",
  "libc",
@@ -20,9 +20,9 @@ dependencies = [
 
 [[package]]
 name = "abstracttui"
-version = "0.7.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71b58967e5dd8843ba426f9bc8c4a7094546732fa70e69fd3de35581ce7eed87"
+checksum = "5fd2c6359fd384bae355092138e736b72d2544c4b330df70586c948763e564db"
 dependencies = [
  "abstractavatar",
  "libc",

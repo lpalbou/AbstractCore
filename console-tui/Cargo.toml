@@ -1,8 +1,8 @@
 [package]
 name = "abstractcore-console"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
-# MSRV floor comes from the engine (abstracttui 0.7.1 declares 1.87).
+# MSRV floor comes from the engine (abstracttui 0.13 declares 1.87).
 rust-version = "1.87"
 license = "MIT"
 description = "A terminal console for AbstractCore: configure models, providers and capability routes, browse, download and delete local models, and install local engines (Ollama, LM Studio, MLX, llama.cpp). Also a library of the shared Models/Engines screens, rendered by AbstractTUI."
@@ -53,7 +53,17 @@ path = "src/main.rs"
 # gateway crate mounts this crate's Models/Engines screens, so both must
 # resolve ONE abstracttui (one reactive runtime, one widget set); the
 # lockfile pins 0.3.6 exactly like the gateway's.
-abstracttui = { version = "0.7.1", features = ["avatar"] }
+# 0.13 (2026-12-30): typed toasts (Toast::info/ok/warn/error — tone bar,
+# stacking, word-wrap), Block footers on the bottom stroke, the live
+# focus ring (focus_within_signal) + click_to_focus panes, and 31
+# audited themes (5 professional). Behavior changes ridden knowingly:
+# an outside press CLOSES a modal (0.8 — decision gates must
+# set_close_on_outside(false); ChoicePrompt already does), a modal
+# dims the page behind a solid panel (0.9), TextArea drops side
+# strokes (0.10 — we use none). The gateway console's 0.9 already
+# pins abstracttui "0.13" + abstractcore-console "0.9.0" (one
+# reactive runtime): publishing THIS 0.9.0 unblocks it.
+abstracttui = { version = "0.13", features = ["avatar"] }
 # JSON: the config file IS JSON, and `abstractcore config ... --json`
 # emits the derived views. Battle-tested parsing; unknown keys must be
 # PRESERVED on rewrite (serde_json::Value round-trip, never a typed

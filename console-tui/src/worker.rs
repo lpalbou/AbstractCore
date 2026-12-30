@@ -658,9 +658,9 @@ fn handle_probe(
                 Verdict::Failed => Err(detail.clone()),
             },
         });
-        // No cap here: the notice line fits itself to the terminal
-        // (ui::mod's `ellipsize(&n, viewport.w - 6)`), so a second blind
-        // 90-char cut only hid evidence a wide terminal had room for.
+        // No cap here: the typed toast word-wraps and the footer line
+        // fits itself to the terminal, so a blind 90-char cut only hid
+        // evidence a wide terminal had room for.
         store
             .notice
             .set(Some(format!("{} {}: {detail}", verdict.glyph(), label,)));

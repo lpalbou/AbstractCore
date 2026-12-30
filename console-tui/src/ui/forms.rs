@@ -47,6 +47,8 @@ pub fn open_form_guarded(
     let guard: GuardSlot = Rc::new(RefCell::new(None));
     let guard_esc = guard.clone();
     let c_esc = closer.clone();
+    let guard_out = guard.clone();
+    let c_out = closer.clone();
     // Focus-init note (engine finding 1000): the dead-keys recipe
     // (.focusable().autofocus() on the content root) applies to modals
     // whose focusables mount AFTER an async load. Every form here
@@ -66,6 +68,19 @@ pub fn open_form_guarded(
             })
             .child(build(mcx, closer.clone(), guard.clone()))
             .build()
+    });
+    // Engine 0.8 law: a press OUTSIDE a modal closes it, without the
+    // app's closer — one stray click would discard a dirty form the
+    // Esc guard protects. Route the outside press through the SAME
+    // warn-then-discard guard, and through our closer (slot + epoch)
+    // when it may pass.
+    ctx.overlays.on_outside_press(modal.layer(), move || {
+        if let Some(g) = guard_out.borrow().as_ref() {
+            if g() {
+                return; // the form warned and armed itself
+            }
+        }
+        c_out()
     });
     *ctx.modal.borrow_mut() = Some(modal);
 }

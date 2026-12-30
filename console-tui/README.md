@@ -23,7 +23,7 @@ abstractcore-console                   # needs the abstractcore CLI: pip install
 ```bash
 cargo run                 # needs an interactive terminal (headless: prints a skip line, exit 0)
 cargo run -- --help
-cargo run -- --theme catppuccin-mocha   # or ABSTRACTTUI_THEME=...
+cargo run -- --theme abstract-graphite  # any of the 31 built-in theme ids
 ```
 
 The console reads `~/.abstractcore/config/abstractcore.json` directly
@@ -144,8 +144,8 @@ the trait over its HTTP client and mounts the same screens:
 
 ```toml
 [dependencies]
-abstractcore-console = "0.4"
-abstracttui = "0.3.6"   # the same engine version: one reactive runtime
+abstractcore-console = "0.9"
+abstracttui = "0.13"   # the same engine version: one reactive runtime
 ```
 
 ```rust

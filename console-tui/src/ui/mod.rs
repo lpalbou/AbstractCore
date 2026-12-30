@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use abstracttui::app::{Modal, Overlays, ThemeSwitcher, Toast};
+use abstracttui::app::{Modal, Overlays, ThemeSwitcher};
 use abstracttui::prelude::*;
 use abstracttui::reactive::IntervalHandle;
 use abstracttui::widgets::PageHost;
@@ -661,19 +661,16 @@ fn install_effects(cx: Scope, ctx: &Ctx) {
         });
     }
 
-    // Notices → toast (and the footer mirrors the latest one).
+    // Notices → typed toast (and the footer mirrors the latest one).
+    // The chip wears the tone the notice's glyph names (✓/✗/⟳ —
+    // screens::notice_tone) and word-wraps long messages itself, so
+    // the ellipsize that guarded the one-row neutral chip is gone.
     {
         let overlays = ctx.overlays.clone();
         cx.effect(move || {
             if let Some(n) = store.notice.get() {
                 let viewport = abstracttui::app::use_viewport(cx).get_untracked();
-                Toast::show(
-                    &overlays,
-                    cx,
-                    viewport,
-                    util::ellipsize(&n, (viewport.w as usize).saturating_sub(6).max(20)),
-                    Duration::from_secs(4),
-                );
+                crate::screens::notice_toast(&overlays, cx, viewport, &n);
             }
         });
     }
@@ -786,7 +783,17 @@ fn footer(cx: Scope, ctx: &Ctx, theme: Signal<&'static abstracttui::theme::Theme
             if ops.is_empty() {
                 let notice = store.notice.get();
                 return match notice {
-                    Some(n) => line(vec![span(format!(" {n}"), t.text_muted)]),
+                    // The footer keeps the glyph (it has no tone bar) but
+                    // inks the line by it: a failure in error ink, a
+                    // success in ok ink, calm news muted as before.
+                    Some(n) => {
+                        let ink = match crate::screens::notice_tone(&n).0 {
+                            abstracttui::widgets::Tone::Error => t.error,
+                            abstracttui::widgets::Tone::Ok => t.ok,
+                            _ => t.text_muted,
+                        };
+                        line(vec![span(format!(" {n}"), ink)])
+                    }
                     None => {
                         // Diagnostic engine notices only — the ambient
                         // caps summary reads as a permanent warning.

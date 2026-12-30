@@ -6,6 +6,59 @@ All notable changes, one entry per build wave, each with its gate line
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-30
+
+The AbstractTUI 0.13 wave. The gateway console's 0.9 pins this exact
+pair (`abstractcore-console = "0.9.0"`, `abstracttui = "0.13"`): both
+crates must resolve ONE engine, so this release unblocks that one.
+
+### Changed
+
+- **Raise the AbstractTUI floor to 0.13** (`avatar` feature kept).
+  Engine behavior ridden knowingly: a press outside a modal now closes
+  it (0.8 — guarded here, see below), a modal dims the page behind a
+  solid panel (0.9), toasts stack and word-wrap instead of
+  overprinting (0.11), popup rows follow the pointer on real
+  terminals (0.13), and the 31-theme registry arrives (5 new
+  professional themes: abstract-graphite/oxford/pine/porcelain/sage).
+- **Notices wear their tone.** Every notice already speaks the
+  console's glyph vocabulary — `✓` success, `✗` failure, `?` NOT
+  PROVEN, `⟳` in flight — and the toast now shows the matching typed
+  face (`screens::notice_tone` / `screens::notice_toast`, public for
+  embedding hosts): tone bar and glyph, word-wrap for long messages,
+  failures parked 8 s while successes leave in 3. The footer keeps
+  the full message and inks it by the same tone. The blind ellipsize
+  that guarded the one-row neutral chip is gone — the chip wraps.
+- **A press outside a dirty form warns before it discards.** The 0.8
+  engine law closes a modal on an outside press without the app's
+  closer; the form modals route that press through the SAME
+  warn-then-discard guard as Esc (`overlays.on_outside_press`), so
+  one stray click cannot throw away typed input. The filter and
+  Hugging Face search popups keep the engine default: an outside
+  press there is Esc, which keeps what is shown.
+- **`--theme` is the one theme door.** The `$ABSTRACTTUI_THEME`
+  fallback is gone (configuration travels as parameters; env vars are
+  for credentials) — the engine's own examples made the same move in
+  0.12.
+
+### Removed
+
+- `ENGINE_VERSION` — the public constant had read `0.3.6` since the
+  0.7.1 upgrade and nothing consumed it; a constant that can drift
+  from the lockfile is worse than none.
+
+### Fixed
+
+- The typing-debounce email test no longer races the wall clock: the
+  harness freezes the engine's loop clock (`Driver::set_clock`) and
+  advances it explicitly, so suite load cannot stretch the typing
+  past the real 400 ms debounce. It had flaked roughly once per ten
+  full parallel runs on a loaded machine.
+
+Gate: cargo test 125+1+116+5 green (repeated full runs under 6-way
+CPU load), clippy zero warnings, fmt clean, headless harness on the
+same pipeline as production.
+
 ## [0.8.1] — 2026-11-02
 
 Released with AbstractCore 2.32.0.
