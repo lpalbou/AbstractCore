@@ -172,3 +172,27 @@ class GenerateResponse:
         if not self.usage:
             return None
         return self.usage.get('total_tokens')
+
+    @property
+    def reasoning_tokens(self) -> Optional[int]:
+        """Reasoning tokens with consistent terminology.
+
+        Normalizes the provider spellings: a top-level 'reasoning_tokens',
+        OpenAI-style 'completion_tokens_details.reasoning_tokens' (also how
+        LM Studio's reasoning_output_tokens is preserved), or Anthropic-style
+        'output_tokens_details.reasoning_tokens'. None when no layer reports
+        a count — never a fabricated 0, so callers can tell "no reasoning"
+        from "not measured".
+        """
+        if not self.usage:
+            return None
+        direct = self.usage.get('reasoning_tokens')
+        if isinstance(direct, int):
+            return direct
+        for details_key in ('completion_tokens_details', 'output_tokens_details'):
+            details = self.usage.get(details_key)
+            if isinstance(details, dict):
+                value = details.get('reasoning_tokens')
+                if isinstance(value, int):
+                    return value
+        return None

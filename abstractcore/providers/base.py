@@ -1564,6 +1564,87 @@ class BaseProvider(AbstractCoreInterface, ABC):
             f"model={self.model!r}) — a transient upstream failure dressed as success"
         )
 
+    # Channel glue (role headers, think tags, stop markers) is counted as
+    # output but never delivered as reasoning OR content; a gap smaller
+    # than this is template framing, not a dropped answer.
+    _UNDELIVERED_OUTPUT_MIN_GAP = 16
+
+    def _annotate_undelivered_output(self, response: Any) -> None:
+        """Flag a reasoning-only completion whose usage proves the server
+        generated MORE than it delivered.
+
+        oMLX + Muse Glimmer 1.5, 2026-12-30: the model wrote its answer as a
+        tool-channel message whose body was a bare JSON object; the server's
+        parser accepted only structured blocks, dropped the body silently and
+        reported a plain stop. The host received reasoning and nothing else.
+        Twelve first turns failed this way, all reading as "the model stopped
+        after thinking".
+
+        The usage arithmetic tells the two cases apart when nothing else can:
+
+        - output_tokens == reasoning_tokens: the model stopped after
+          thinking — a model or effort problem (the existing let-through in
+          `_raise_if_empty_completion`, deliberately not a transient);
+        - output_tokens exceeds reasoning_tokens with no content, no tool
+          calls and a plain stop: the server generated an answer and
+          delivered none of it — a server parser problem.
+
+        The second case gets the `tool_call_error` treatment: a
+        machine-readable `metadata["undelivered_output"]` with the counts
+        plus a human warning — never a transient error, because resampling
+        cannot fix a parser and the empty-completion rationale about retry
+        cost applies. Hosts decide policy (retry once with a note, surface
+        the error, point at the server log).
+
+        Truncated shapes (finish_reason=length) stay with the truncation
+        lane; token counts come through the normalized `reasoning_tokens` /
+        `output_tokens` properties, so every provider that fills
+        completion_tokens_details participates.
+        """
+        if not isinstance(response, GenerateResponse):
+            return
+        fr = str(getattr(response, "finish_reason", "") or "").strip().lower()
+        if fr in ("length", "max_tokens", "max_output_tokens"):
+            return
+        content = response.content
+        if isinstance(content, str) and content.strip():
+            return
+        if content is not None and not isinstance(content, str) and content:
+            return
+        if response.tool_calls:
+            return
+        output_tokens = response.output_tokens
+        reasoning_tokens = response.reasoning_tokens
+        if not isinstance(output_tokens, int) or not isinstance(reasoning_tokens, int):
+            return
+        undelivered = output_tokens - reasoning_tokens
+        if undelivered <= self._UNDELIVERED_OUTPUT_MIN_GAP:
+            return
+        msg = (
+            f"The provider generated {output_tokens} output tokens but delivered only "
+            f"reasoning ({reasoning_tokens} tokens): ~{undelivered} generated tokens never "
+            f"arrived (finish_reason={response.finish_reason!r}). The answer or tool call "
+            f"was likely dropped by the serving layer's parser — check the server log."
+        )
+        try:
+            self.logger.warning(f"{msg} model={self.model}")
+        except Exception:
+            pass
+        meta = response.metadata if isinstance(response.metadata, dict) else {}
+        warnings_list = meta.get("warnings")
+        if not isinstance(warnings_list, list):
+            warnings_list = []
+        warnings_list.append(msg)
+        meta["warnings"] = warnings_list
+        # Machine-readable: agent hosts must not infer this from the warning
+        # string (same contract as tool_call_error).
+        meta["undelivered_output"] = {
+            "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "undelivered_tokens": undelivered,
+        }
+        response.metadata = meta
+
     @staticmethod
     def _normalize_thinking_request(
         thinking: Optional[Union[bool, str]],
@@ -5497,6 +5578,12 @@ class BaseProvider(AbstractCoreInterface, ABC):
             # legitimate and excluded by the check itself.
             if not stream:
                 self._raise_if_empty_completion(response)
+                # The shape the raise deliberately lets through (reasoning
+                # present, nothing else) splits in two by usage arithmetic;
+                # mark the server-dropped-the-answer half (oMLX + Muse
+                # Glimmer 1.5, 2026-12-30). Metadata, never a transient:
+                # resampling cannot fix a server parser.
+                self._annotate_undelivered_output(response)
 
             return response, start_time, start_perf
 
