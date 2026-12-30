@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.44.0
+Package version: 2.45.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -95,6 +95,8 @@ The linked source pages are canonical. Fenced examples retain their source forma
 
 Unified LLM Interface
 > Write once, run everywhere
+
+What's new in 2.45.0: a dedicated `omlx` provider for [oMLX](https://github.com/jundot/omlx) servers on Apple silicon — thinking controls travel as oMLX's top-level `chat_template_kwargs`/`reasoning_effort`, and `load_model()`/`unload_model()` drive its admin API. A completion whose answer the serving stack dropped is now detectable: `metadata["undelivered_output"]` carries the output-vs-reasoning token counts with a warning, and `response.reasoning_tokens` normalizes the provider spellings. The capability registry adds Qwen4-35B-A3B, qwen4-max, GLM-5.4 and Muse Glimmer 1.5 (architectures `qwen4_moe`, `glm_loop`, `muse_glimmer`). Music models are listed and unloaded through the runtime control plane (`GET /acore/models/loaded`, `POST /acore/models/load|unload` with music tasks). The terminal console rides abstracttui 0.13 with tone-typed toasts. See [CHANGELOG.md](CHANGELOG.md#2450---2026-12-30).
 
 What's new in 2.44.0: AbstractCore recommends a sound-effect model, MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime: `output.sound` recommends `moss-soundeffect` with `OpenMOSS-Team/MOSS-SoundEffect-v2.0`, 0.1 to 30 s of 48 kHz sound from an English or Chinese description, with a negative prompt. Like music it is applied by you (`abstractcore config set-default output.sound --provider moss-soundeffect --model OpenMOSS-Team/MOSS-SoundEffect-v2.0`, then `abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0`), recommended on a GPU from a 24 GB Mac or a 16 GB NVIDIA GPU (its memory is measured on Apple MPS); `abstractcore models recommendations` gains the `sound` capability. Requires `abstractmusic>=0.7.0`. See [CHANGELOG.md](CHANGELOG.md#2440---2026-12-26).
 
@@ -388,7 +390,7 @@ llm = create_llm(
 
 ## Providers (common)
 
-Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
+Open-source-first: local providers (Ollama, LMStudio, oMLX, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
 
 - `openai`: `OPENAI_API_KEY`, optional `OPENAI_BASE_URL`
 - `anthropic`: `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`
@@ -396,6 +398,7 @@ Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, H
 - `portkey`: `PORTKEY_API_KEY`, `PORTKEY_CONFIG` (config id), optional `PORTKEY_BASE_URL` (default: `https://api.portkey.ai/v1`)
 - `ollama`: local server at `OLLAMA_BASE_URL` (or legacy `OLLAMA_HOST`)
 - `lmstudio`: OpenAI-compatible local server at `LMSTUDIO_BASE_URL` (default: `http://localhost:1234/v1`)
+- `omlx`: [oMLX](https://github.com/jundot/omlx) Apple-silicon MLX server (default: `http://localhost:8000/v1`; pass `base_url=` for another address, `OMLX_API_KEY` when the server requires a key; `load_model()`/`unload_model()` drive its admin API)
 - `vllm`: OpenAI-compatible server at `VLLM_BASE_URL` (default: `http://localhost:8000/v1`)
 - `openai-compatible`: generic OpenAI-compatible endpoints via `OPENAI_BASE_URL` (default: `http://localhost:1234/v1`)
 - `huggingface`: local models via Transformers (optional `HUGGINGFACE_TOKEN` for gated downloads)
@@ -2447,7 +2450,7 @@ llm = create_llm("openai", model="gpt-4o-mini")
 
 Tip: you can omit `model=...`, but it’s usually better to pass an explicit model to avoid surprises when defaults change.
 
-Open-source-first: start with local providers (Ollama, LMStudio, MLX, HuggingFace), then add cloud or gateway providers as needed.
+Open-source-first: start with local providers (Ollama, LMStudio, oMLX, MLX, HuggingFace), then add cloud or gateway providers as needed.
 
 Gateway providers (OpenRouter, Portkey) examples:
 
@@ -4265,7 +4268,7 @@ resp = llm.generate("Hello!")
 print(resp.content)
 ```
 
-Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](docs/decision-models.md).
+Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `omlx`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](docs/decision-models.md).
 
 ### Native MLX scheduling and MTP
 
@@ -4798,7 +4801,7 @@ def create_llm(
 ```
 
 **Parameters:**
-- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "huggingface")
+- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "omlx", "huggingface")
 - `model` (str, optional): Model name. If not provided, uses provider default
 - `retry_config` (RetryConfig, optional): Custom retry configuration
 - `**kwargs`: Provider-specific parameters
@@ -5158,6 +5161,10 @@ class GenerateResponse:
     @property
     def total_tokens(self) -> Optional[int]:
         """Get total tokens."""
+
+    @property
+    def reasoning_tokens(self) -> Optional[int]:
+        """Reasoning tokens, normalized across provider spellings; None when unreported."""
 ```
 
 **Attributes:**
@@ -5170,6 +5177,14 @@ class GenerateResponse:
 - `metadata` (Dict): Additional metadata (notably `metadata["reasoning"]` when a provider/model exposes thinking/reasoning)
 - `gen_time` (float): Generation time in milliseconds, rounded to 1 decimal place
 
+**Undelivered output detection:** when a non-streaming completion finishes with a plain `stop`,
+no content and no tool calls, but the provider's usage reports materially more output tokens than
+reasoning tokens, the response carries `metadata["undelivered_output"]` (`output_tokens`,
+`reasoning_tokens`, `undelivered_tokens`) plus a human-readable entry in `metadata["warnings"]`.
+It means the model generated an answer the serving stack did not deliver — report it to the
+server operator rather than retrying. A response truncated by `length`, or one that genuinely
+stopped after thinking, is not flagged.
+
 **Token and Timing Access Examples:**
 ```python
 response = llm.generate("Explain quantum computing")
@@ -5178,6 +5193,7 @@ response = llm.generate("Explain quantum computing")
 print(f"Input tokens: {response.input_tokens}")      # None if usage isn't reported/estimated
 print(f"Output tokens: {response.output_tokens}")    # None if usage isn't reported/estimated
 print(f"Total tokens: {response.total_tokens}")      # None if usage isn't reported/estimated
+print(f"Reasoning tokens: {response.reasoning_tokens}")  # None if the provider reports none
 print(f"Generation time: {response.gen_time}ms")     # None if timing wasn't captured
 
 # Comprehensive summary
@@ -14834,6 +14850,7 @@ Two things are controlled separately: whether the model reasons at all, and how 
 | OpenAI | `reasoning_effort` (`"none"` when the model accepts it) | `reasoning_effort` |
 | Anthropic | `thinking` block | `output_config.effort` (adaptive models) or a thinking budget |
 | LM Studio | top-level `reasoning_effort`: `"none"` for off, a non-`"none"` value for on | top-level `reasoning_effort` with the model's declared level |
+| oMLX | top-level `chat_template_kwargs.<template switch>` (oMLX always accepts template kwargs), or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | OpenAI-compatible servers | `chat_template_kwargs.<template switch>` when the server accepts template kwargs; otherwise `reasoning_effort` for models that declare levels | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | vLLM | top-level `chat_template_kwargs.<template switch>`, or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>` or `reasoning_effort`; `thinking_token_budget` as a best-effort cap |
 | OpenRouter | `reasoning: {"effort": "none"}` / `reasoning: {"enabled": true}` | `reasoning: {"effort": <level>}` |
@@ -26732,7 +26749,7 @@ discovery endpoints accept an `api_key` query parameter for tooling/Swagger UI c
 | Camera | POST | `/v1/camera/detection` | Arm detection (motion/lightning/meteor) | detection fields; optional `camera` |
 | Camera | POST | `/v1/camera/detection/stop` | Disarm detection | optional `camera` |
 | Camera | GET | `/v1/camera/events` | Camera event log (cursor-paginated) | optional `camera`, cursor params |
-| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
+| Runtime | POST | `/acore/models/load` | Load and keep warm a task-specific model runtime | optional `task` (`text_generation` default, `image_generation`, `video_generation`, `text_to_video`, `image_to_video`, `tts`, `stt`, `music_generation`), `provider`, `model`, `options`, `pin`, `lock`, `base_url`, `timeout_s` |
 | Runtime | GET | `/acore/models/loaded` | List task-aware loaded runtimes, merged with a host sweep of local model servers (Ollama/LM Studio) and with every model held in the server process (MLX, HuggingFace, embeddings) | optional `task` (including `embedding`), `provider`, `model` |
 | Runtime | POST | `/acore/models/unload` | Unload a task-specific runtime and eject the model from every holder in the server process; a locked runtime returns `409` unless `force` | `runtime_id` or `provider` + `model`, optional `task`, `base_url`, `force`, `options` |
 | Runtime | POST | `/acore/models/lock` | Lock a resident text runtime against unloading, adopting a sweep-resident model when no runtime is managed for it (`409 model_not_resident` otherwise) | `runtime_id` or `provider` + `model`, optional `base_url` |
@@ -28545,6 +28562,20 @@ through the shared AbstractVoice capability core when the selected plugin
 exposes residency hooks. Remote OpenAI-compatible image/video/audio providers
 are reported as configured rather than locally loaded unless the upstream
 exposes a real loaded-state signal.
+
+`music_generation` (aliases `music`, `text_to_music`, `lyrics_to_music`, `text_to_audio`,
+`sound`, `sfx`) covers every model of the music capability, songs and sounds alike; the
+records keep the backend's own task names (`text_to_music`, `text_to_audio`). The models
+live in the capability cores `/v1/audio/music` generates with: the shared core and the cores
+built for requests with load-time options. `GET /acore/models/loaded` lists them over every
+core built so far (an unfiltered listing includes them), `POST /acore/models/load` warms a
+model in the shared core, and `POST /acore/models/unload` releases them over every core: named
+(`provider` + `model`, or the listing's `load_id` as `runtime_id`), the answer is the record
+of the core that held it (`state: "not_loaded"` and `unloaded: false` when none did); naming
+nothing releases every resident music model, one record per model in `affected_models`, and
+`unloaded` is true only when every one left memory. A model a generation is running on stays,
+its record `failed` with `error.code: "in_use"` (HTTP 200, `unloaded: false`); nothing
+resident and nothing named answers `ok` with no affected model.
 
 `loaded_new` is an event signal for the load call, not a synonym for `loaded`.
 For capability-backed tasks it is true only when the backend reports or clearly

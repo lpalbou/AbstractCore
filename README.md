@@ -9,6 +9,8 @@
 Unified LLM Interface
 > Write once, run everywhere
 
+What's new in 2.45.0: a dedicated `omlx` provider for [oMLX](https://github.com/jundot/omlx) servers on Apple silicon — thinking controls travel as oMLX's top-level `chat_template_kwargs`/`reasoning_effort`, and `load_model()`/`unload_model()` drive its admin API. A completion whose answer the serving stack dropped is now detectable: `metadata["undelivered_output"]` carries the output-vs-reasoning token counts with a warning, and `response.reasoning_tokens` normalizes the provider spellings. The capability registry adds Qwen4-35B-A3B, qwen4-max, GLM-5.4 and Muse Glimmer 1.5 (architectures `qwen4_moe`, `glm_loop`, `muse_glimmer`). Music models are listed and unloaded through the runtime control plane (`GET /acore/models/loaded`, `POST /acore/models/load|unload` with music tasks). The terminal console rides abstracttui 0.13 with tone-typed toasts. See [CHANGELOG.md](CHANGELOG.md#2450---2026-12-30).
+
 What's new in 2.44.0: AbstractCore recommends a sound-effect model, MOSS-SoundEffect v2.0 (Apache-2.0) on AbstractMusic's own PyTorch runtime: `output.sound` recommends `moss-soundeffect` with `OpenMOSS-Team/MOSS-SoundEffect-v2.0`, 0.1 to 30 s of 48 kHz sound from an English or Chinese description, with a negative prompt. Like music it is applied by you (`abstractcore config set-default output.sound --provider moss-soundeffect --model OpenMOSS-Team/MOSS-SoundEffect-v2.0`, then `abstractcore models download moss-soundeffect OpenMOSS-Team/MOSS-SoundEffect-v2.0`), recommended on a GPU from a 24 GB Mac or a 16 GB NVIDIA GPU (its memory is measured on Apple MPS); `abstractcore models recommendations` gains the `sound` capability. Requires `abstractmusic>=0.7.0`. See [CHANGELOG.md](CHANGELOG.md#2440---2026-12-26).
 
 What's new in 2.43.0: a capability plugin states in its model declaration what an explicit download of each model fetches, so `abstractcore models download minimax-music3 AbstractFramework/minimax-music3-8bit` (and the gateway's download) works for a plugin's models, with the size before it starts; a delete follows the same declaration, blocked while the model is loaded or another model needs its repository. Model listings say which models can run now (`usable`, `cached`), an interrupted download is never reported installed, and a saved music default no longer breaks music requests (a capability-default row's annotations never become request options; 2.42.0 is affected). The server reports model declarations and resolves a selection (`GET /v1/capabilities/{capability}/selection`), and music model residency works through AbstractCore. Requires `abstractmusic>=0.3.0`. See [CHANGELOG.md](CHANGELOG.md#2430---2026-12-04).
@@ -301,7 +303,7 @@ llm = create_llm(
 
 ## Providers (common)
 
-Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
+Open-source-first: local providers (Ollama, LMStudio, oMLX, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
 
 - `openai`: `OPENAI_API_KEY`, optional `OPENAI_BASE_URL`
 - `anthropic`: `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`
@@ -309,6 +311,7 @@ Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, H
 - `portkey`: `PORTKEY_API_KEY`, `PORTKEY_CONFIG` (config id), optional `PORTKEY_BASE_URL` (default: `https://api.portkey.ai/v1`)
 - `ollama`: local server at `OLLAMA_BASE_URL` (or legacy `OLLAMA_HOST`)
 - `lmstudio`: OpenAI-compatible local server at `LMSTUDIO_BASE_URL` (default: `http://localhost:1234/v1`)
+- `omlx`: [oMLX](https://github.com/jundot/omlx) Apple-silicon MLX server (default: `http://localhost:8000/v1`; pass `base_url=` for another address, `OMLX_API_KEY` when the server requires a key; `load_model()`/`unload_model()` drive its admin API)
 - `vllm`: OpenAI-compatible server at `VLLM_BASE_URL` (default: `http://localhost:8000/v1`)
 - `openai-compatible`: generic OpenAI-compatible endpoints via `OPENAI_BASE_URL` (default: `http://localhost:1234/v1`)
 - `huggingface`: local models via Transformers (optional `HUGGINGFACE_TOKEN` for gated downloads)

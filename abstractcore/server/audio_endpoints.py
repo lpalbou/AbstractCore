@@ -1139,6 +1139,20 @@ def _music_capability_core_for_request(
 _REQUEST_CORES: Dict[str, Any] = {}
 
 
+def music_resident_cores() -> List[Any]:
+    """The capability cores that may hold a resident music model, built so far: the shared core
+    (`_get_capability_core`) and the cores built for requests with load-time options
+    (`_music_capability_core_for_request`). Residency listing and unloading read these and
+    build none: a core never built holds nothing. A core built for a caller's key is not
+    cached, so it is not here: its model goes with the request that brought the key."""
+    with _CORE_LOCK:
+        cores: List[Any] = [] if _CORE is None else [_CORE]
+        for core in _REQUEST_CORES.values():
+            if core is not None and all(core is not held for held in cores):
+                cores.append(core)
+    return cores
+
+
 def _audio_max_bytes() -> int:
     raw = str(os.getenv("ABSTRACTCORE_SERVER_AUDIO_MAX_BYTES") or "").strip()
     if not raw:
