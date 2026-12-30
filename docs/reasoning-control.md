@@ -80,6 +80,7 @@ Two things are controlled separately: whether the model reasons at all, and how 
 | OpenAI | `reasoning_effort` (`"none"` when the model accepts it) | `reasoning_effort` |
 | Anthropic | `thinking` block | `output_config.effort` (adaptive models) or a thinking budget |
 | LM Studio | top-level `reasoning_effort`: `"none"` for off, a non-`"none"` value for on | top-level `reasoning_effort` with the model's declared level |
+| oMLX | top-level `chat_template_kwargs.<template switch>` (oMLX always accepts template kwargs), or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | OpenAI-compatible servers | `chat_template_kwargs.<template switch>` when the server accepts template kwargs; otherwise `reasoning_effort` for models that declare levels | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | vLLM | top-level `chat_template_kwargs.<template switch>`, or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>` or `reasoning_effort`; `thinking_token_budget` as a best-effort cap |
 | OpenRouter | `reasoning: {"effort": "none"}` / `reasoning: {"enabled": true}` | `reasoning: {"effort": <level>}` |

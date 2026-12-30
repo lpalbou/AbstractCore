@@ -29,7 +29,7 @@ resp = llm.generate("Hello!")
 print(resp.content)
 ```
 
-Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](decision-models.md).
+Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `omlx`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](decision-models.md).
 
 ### Native MLX scheduling and MTP
 

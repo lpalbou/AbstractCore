@@ -416,7 +416,9 @@ class OpenAICompatibleProvider(BaseProvider):
             return kwargs, ThinkingControlHandling()
 
         provider_id = str(getattr(self, "provider", "") or "").strip().lower()
-        if provider_id not in {"lmstudio", "openai-compatible"}:
+        # omlx: reads top-level chat_template_kwargs/enable_thinking/
+        # reasoning_effort (omlx/api/openai_models.py, read 2026-12-30).
+        if provider_id not in {"lmstudio", "openai-compatible", "omlx"}:
             return kwargs, ThinkingControlHandling()
         template_kwargs_supported = bool(
             provider_id == "lmstudio"

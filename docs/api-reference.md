@@ -33,7 +33,7 @@ def create_llm(
 ```
 
 **Parameters:**
-- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "huggingface")
+- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "omlx", "huggingface")
 - `model` (str, optional): Model name. If not provided, uses provider default
 - `retry_config` (RetryConfig, optional): Custom retry configuration
 - `**kwargs`: Provider-specific parameters
@@ -393,6 +393,10 @@ class GenerateResponse:
     @property
     def total_tokens(self) -> Optional[int]:
         """Get total tokens."""
+
+    @property
+    def reasoning_tokens(self) -> Optional[int]:
+        """Reasoning tokens, normalized across provider spellings; None when unreported."""
 ```
 
 **Attributes:**
@@ -405,6 +409,14 @@ class GenerateResponse:
 - `metadata` (Dict): Additional metadata (notably `metadata["reasoning"]` when a provider/model exposes thinking/reasoning)
 - `gen_time` (float): Generation time in milliseconds, rounded to 1 decimal place
 
+**Undelivered output detection:** when a non-streaming completion finishes with a plain `stop`,
+no content and no tool calls, but the provider's usage reports materially more output tokens than
+reasoning tokens, the response carries `metadata["undelivered_output"]` (`output_tokens`,
+`reasoning_tokens`, `undelivered_tokens`) plus a human-readable entry in `metadata["warnings"]`.
+It means the model generated an answer the serving stack did not deliver — report it to the
+server operator rather than retrying. A response truncated by `length`, or one that genuinely
+stopped after thinking, is not flagged.
+
 **Token and Timing Access Examples:**
 ```python
 response = llm.generate("Explain quantum computing")
@@ -413,6 +425,7 @@ response = llm.generate("Explain quantum computing")
 print(f"Input tokens: {response.input_tokens}")      # None if usage isn't reported/estimated
 print(f"Output tokens: {response.output_tokens}")    # None if usage isn't reported/estimated
 print(f"Total tokens: {response.total_tokens}")      # None if usage isn't reported/estimated
+print(f"Reasoning tokens: {response.reasoning_tokens}")  # None if the provider reports none
 print(f"Generation time: {response.gen_time}ms")     # None if timing wasn't captured
 
 # Comprehensive summary

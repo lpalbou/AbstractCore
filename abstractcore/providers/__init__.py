@@ -27,6 +27,7 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "LMStudioProvider": ("abstractcore.providers.lmstudio_provider", "LMStudioProvider"),
     "HuggingFaceProvider": ("abstractcore.providers.huggingface_provider", "HuggingFaceProvider"),
     "MLXProvider": ("abstractcore.providers.mlx_provider", "MLXProvider"),
+    "OMLXProvider": ("abstractcore.providers.omlx_provider", "OMLXProvider"),
     "VLLMProvider": ("abstractcore.providers.vllm_provider", "VLLMProvider"),
     "OpenAICompatibleProvider": ("abstractcore.providers.openai_compatible_provider", "OpenAICompatibleProvider"),
     "OpenRouterProvider": ("abstractcore.providers.openrouter_provider", "OpenRouterProvider"),

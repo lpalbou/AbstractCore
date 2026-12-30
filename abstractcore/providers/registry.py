@@ -271,6 +271,20 @@ class ProviderRegistry:
             import_path="..providers.lmstudio_provider"
         ))
 
+        # oMLX Provider
+        self.register_provider(ProviderInfo(
+            name="omlx",
+            display_name="oMLX",
+            provider_class=None,
+            description="Apple Silicon MLX server with continuous batching and tiered KV caching",
+            default_model="mlx-community/Qwen3-4B-4bit",
+            supported_features=["chat", "completion", "embeddings", "prompted_tools", "streaming", "structured_output", "apple_silicon"],
+            authentication_required=False,
+            local_provider=True,
+            installation_extras=None,
+            import_path="..providers.omlx_provider"
+        ))
+
         # MLX Provider
         self.register_provider(ProviderInfo(
             name="mlx",
@@ -686,6 +700,9 @@ class ProviderRegistry:
             elif provider_info.name == "lmstudio":
                 from ..providers.lmstudio_provider import LMStudioProvider
                 return LMStudioProvider
+            elif provider_info.name == "omlx":
+                from ..providers.omlx_provider import OMLXProvider
+                return OMLXProvider
             elif provider_info.name == "mlx":
                 from ..providers.mlx_provider import MLXProvider
                 return MLXProvider
@@ -791,7 +808,7 @@ class ProviderRegistry:
             provider_class = self.get_provider_class(provider_name_norm)
 
             # Handle providers that need instance for model listing
-            if provider_name_norm in ["anthropic", "ollama", "lmstudio", "openai-compatible", "openrouter", "portkey", "vllm"]:
+            if provider_name_norm in ["anthropic", "ollama", "lmstudio", "omlx", "openai-compatible", "openrouter", "portkey", "vllm"]:
                 provider_info = self.get_provider_info(provider_name_norm)
                 model_for_listing = provider_info.default_model
                 try:

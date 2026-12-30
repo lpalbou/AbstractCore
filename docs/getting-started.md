@@ -54,7 +54,7 @@ llm = create_llm("openai", model="gpt-4o-mini")
 
 Tip: you can omit `model=...`, but it’s usually better to pass an explicit model to avoid surprises when defaults change.
 
-Open-source-first: start with local providers (Ollama, LMStudio, MLX, HuggingFace), then add cloud or gateway providers as needed.
+Open-source-first: start with local providers (Ollama, LMStudio, oMLX, MLX, HuggingFace), then add cloud or gateway providers as needed.
 
 Gateway providers (OpenRouter, Portkey) examples:
 

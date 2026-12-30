@@ -61,6 +61,7 @@ providers/
 ├── anthropic_provider.py      # Anthropic Claude
 ├── ollama_provider.py         # Ollama local server
 ├── lmstudio_provider.py       # LMStudio local server
+├── omlx_provider.py           # oMLX Apple-silicon MLX server (continuous batching, tiered KV cache)
 ├── vllm_provider.py           # vLLM OpenAI-compatible server (+ guided decoding, LoRA, etc.)
 ├── huggingface_provider.py    # HuggingFace transformers + GGUF
 └── mlx_provider.py            # Apple Silicon MLX
@@ -302,8 +303,8 @@ response = llm.generate("Hello from a custom OpenAI-compatible endpoint")
 ```
 
 **Notes**:
-- `OpenAICompatibleProvider` is the shared HTTP implementation used by `lmstudio`, `vllm`, and `openrouter`.
-- Prefer the specific provider (`lmstudio`/`vllm`/`openrouter`) when available for clearer intent + better defaults.
+- `OpenAICompatibleProvider` is the shared HTTP implementation used by `lmstudio`, `omlx`, `vllm`, and `openrouter`.
+- Prefer the specific provider (`lmstudio`/`omlx`/`vllm`/`openrouter`) when available for clearer intent + better defaults.
 
 ### OpenRouter Provider
 
@@ -433,6 +434,40 @@ task = llm.generate("Create task: Fix bug, priority 1", response_model=Task)
 - Vision model auto-detection: Automatically uses appropriate media handler based on model capabilities
 - Native structured outputs: Server-side JSON schema enforcement
 - Model normalization: Handles various model name formats (lmstudio/, qwen/, etc.)
+
+### oMLX Provider
+
+**Capabilities**: Apple-silicon MLX serving via OpenAI-compatible API (continuous batching, tiered KV caching), prompted tools, streaming, structured outputs, embeddings, thinking controls
+**Authentication**: Optional (`api_key=` or `$OMLX_API_KEY`; a loopback server with authentication disabled needs none)
+**Installation**: `pip install abstractcore` + [oMLX](https://github.com/jundot/omlx) (macOS app or `brew install jundot/omlx/omlx`)
+
+**Setup**:
+1. Install and start oMLX (menu bar app, or `omlx serve`)
+2. Download a model from its dashboard at `http://localhost:8000/admin`
+3. The server listens on `http://localhost:8000/v1` by default
+
+**Usage**:
+```python
+llm = create_llm("omlx", model="mlx-community/Qwen3-4B-4bit")
+response = llm.generate("What is AI?")
+
+# Thinking controls reach the chat template (oMLX reads top-level
+# chat_template_kwargs / reasoning_effort request fields)
+response = llm.generate("Hard question", thinking="high")
+
+# Residency: load/unload through the admin API (LM Studio parity)
+llm.load_model("mlx-community/Qwen3-4B-4bit")
+llm.unload_model("mlx-community/Qwen3-4B-4bit")
+
+# A per-model settings profile serves as its own model id
+llm = create_llm("omlx", model="qwen3-8b:thinking")
+```
+
+**Special Features**:
+- Continuous batching and hot/SSD-tiered KV cache survive context edits mid-conversation
+- Per-model settings profiles exposed as `model:profile` ids on `/v1/models`
+- `load_model` / `unload_model` via the admin REST API (`/admin/api/models/{id}/load|unload`)
+- Deep administration (global settings, sampling profiles, oQ quantization, benchmarks, downloads) deliberately stays in oMLX's own dashboard at `/admin` — one source of truth, no mirrored settings to drift
 
 ### vLLM Provider
 
