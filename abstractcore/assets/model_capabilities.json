@@ -5740,6 +5740,101 @@
       "max_tools": -1,
       "video_input_mode": "native"
     },
+    "qwen4-35b-a3b": {
+      "max_output_tokens": 131072,
+      "tool_support": "native",
+      "structured_output": "prompted",
+      "parallel_tools": false,
+      "vision_support": true,
+      "audio_support": false,
+      "video_support": true,
+      "video_input_mode": "native",
+      "capability_routes": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "thinking_support": true,
+      "thinking_tags": [
+        "<think>",
+        "</think>"
+      ],
+      "thinking_control": {
+        "template_kwarg": "enable_thinking",
+        "request_param": "reasoning_effort",
+        "effort_template_kwarg": "reasoning_effort"
+      },
+      "reasoning_levels": [
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "architecture": "qwen4_moe",
+      "total_parameters": "35B",
+      "active_parameters": "3B",
+      "experts": 256,
+      "shared_experts": 1,
+      "experts_activated": 8,
+      "transformer_layers": 40,
+      "license": "Apache-2.0",
+      "release_date": "2026-12-03",
+      "inference_parameters": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      },
+      "notes": "Qwen4-35B-A3B, the first open release of the Qwen4 architecture (HF repo created 2026-12-03; MTP module updated 2026-12-07). Causal LM with vision encoder: 35B total / 3B activated, plus a 20B n-gram embedding (10M bigrams/trigrams at layer 2) and a 2B one-layer MTP; 40 layers in a 10x(3x(Gated DeltaNet -> MoE) -> 1x(Qwen Sparse Attention -> MoE)) layout; 256 experts with 8 routed + 1 shared activated; native 1,048,576-token context. Image and video input, text output (image/video token ids and a video preprocessor ship in the repo). Thinking on by default at reasoning_effort=high; supported levels xhigh|high|low|off, where off disables thinking and enable_thinking=false is equivalent to reasoning_effort=off, plus a preserve_thinking kwarg (on by default). The card recommends, within the 1M context, up to 262,144 tokens for reasoning content and 131,072 for the final response (max_output_tokens carries the final-response figure). Native tiktoken tokenizer (tokenization_qwen4) with a compatibility Jinja template under tokenizer-compat/ using <|im_start|> markers, <think> tags and Qwen3-Coder-style <tool_call> XML. Card sampling: thinking temperature 1.0 / top_p 0.95 / top_k 20; non-thinking temperature 0.7 / top_p 0.80 / top_k 20 / presence_penalty 1.5. Hosted on Qwen Cloud under the same name with built-in tools.",
+      "source": "Hugging Face model card, config.json, generation_config.json and tokenizer-compat/chat_template.jinja (Qwen/Qwen4-35B-A3B, accessed 2026-12-30)",
+      "canonical_name": "qwen4-35b-a3b",
+      "aliases": [
+        "Qwen/Qwen4-35B-A3B",
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "unsloth/Qwen4-35B-A3B-GGUF",
+        "lmstudio-community/Qwen4-35B-A3B-GGUF"
+      ],
+      "max_tokens": 1048576,
+      "max_tools": -1
+    },
+    "qwen4-max": {
+      "max_output_tokens": 131072,
+      "tool_support": "native",
+      "structured_output": "native",
+      "parallel_tools": true,
+      "vision_support": true,
+      "audio_support": false,
+      "video_support": true,
+      "video_input_mode": "native",
+      "capability_routes": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "thinking_support": true,
+      "thinking_output_field": "reasoning_content",
+      "thinking_control": {
+        "template_kwarg": "enable_thinking"
+      },
+      "architecture": "qwen4_moe",
+      "license": "proprietary",
+      "notes": "Qwen4-Max, Alibaba's hosted Qwen4 flagship (announced with the Qwen4 open series, December 2026), described by the Qwen4-35B-A3B card as an ultra-sparse model for long-horizon agentic applications. Qwen Cloud: 1,000,000-token context, max input 991K tokens (983K with thinking), max output 128K tokens (256K with thinking, max reasoning 256K; max_output_tokens carries the non-thinking 131,072 figure); text, image and video input, text output; function calling, structured output, web search and built-in tools. Thinking is enabled per request (extra_body enable_thinking); the page publishes no named effort levels, so reasoning_levels is deliberately absent. Pricing $1.5 input / $4.5 output per MTok, $0.075 cached input, batch at 50%.",
+      "source": "Qwen Cloud qwen4-max model page (accessed 2026-12-30) and the Qwen/Qwen4-35B-A3B card's Qwen4-Max description",
+      "canonical_name": "qwen4-max",
+      "aliases": [
+        "qwen/qwen4-max"
+      ],
+      "max_tokens": 1000000,
+      "max_tools": -1
+    },
     "qwen3.8-flash": {
       "max_output_tokens": 131072,
       "tool_support": "native",
@@ -11040,6 +11135,108 @@
           "text"
         ]
       }
+    },
+    "glm-5.4": {
+      "max_output_tokens": 131072,
+      "tool_support": "native",
+      "structured_output": "native",
+      "parallel_tools": false,
+      "vision_support": true,
+      "audio_support": false,
+      "video_support": true,
+      "video_input_mode": "native",
+      "capability_routes": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "thinking_support": true,
+      "thinking_tags": [
+        "<think>",
+        "</think>"
+      ],
+      "thinking_output_field": "reasoning_content",
+      "reasoning_levels": [
+        "low",
+        "high"
+      ],
+      "max_effort_supported": true,
+      "architecture": "glm_loop",
+      "total_parameters": "754B",
+      "experts": 256,
+      "experts_activated": 8,
+      "transformer_layers": 78,
+      "license": "glm-5.4",
+      "release_date": "2026-12-01",
+      "inference_parameters": {
+        "temperature": 1.0,
+        "top_p": 0.95
+      },
+      "notes": "GLM-5.4, Z.ai's first Loop Transformer flagship (HF repos created 2026-12-01; 'Toward Generalized Coding with Our First Loop Transformer', claimed comparable to 2T-3T-parameter models). HF config: GlmLoopForConditionalGeneration / model_type glm_loop, 78 layers with a recurrent looped block (prelude + 28 looped layers + coda, sliding-window attention inside the loop), 256 routed experts with 8 activated, one MTP layer, DSA-style indexer, max_position_embeddings 1,048,576; 754B parameters counted from the BF16 safetensors (Z.ai publishes no active-parameter figure for 5.4). The HF pipeline tag says text-generation, but the checkpoint carries a vision tower and image/video token ids, and the Z.ai API takes video/image/text/file input with text output. Z.ai API: 1M context, 128K max output, function calling (tool_stream recommended for streaming) and structured output; thinking is always on (thinking.type accepts only enabled), steered by reasoning_effort low|high|max with template default max (max is outside the unified vocabulary, see max_effort_supported) and clear_thinking (template default false); thinking_control is deliberately absent because thinking cannot be turned off. Bespoke MIT-style GLM-5.4 license. Recommended sampling: temperature 1.0, top_p 0.95.",
+      "source": "Hugging Face model card, config.json, chat_template.jinja and LICENSE (zai-org/GLM-5.4, accessed 2026-12-30); Z.ai docs docs.z.ai/guides/llm/glm-5.4 (accessed 2026-12-30); safetensors parameter count via the HF API",
+      "canonical_name": "glm-5.4",
+      "aliases": [
+        "zai-org/GLM-5.4",
+        "zai-org/GLM-5.4-BF16",
+        "zai-org/GLM-5.4-FP8",
+        "z-ai/glm-5.4",
+        "Xylolabs/GLM-5.4-GGUF"
+      ],
+      "max_tokens": 1048576,
+      "max_tools": -1
+    },
+    "muse-glimmer-1.5-30b": {
+      "max_output_tokens": null,
+      "tool_support": "native",
+      "structured_output": "prompted",
+      "parallel_tools": false,
+      "vision_support": true,
+      "audio_support": false,
+      "video_support": true,
+      "video_input_mode": "native",
+      "capability_routes": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "thinking_support": true,
+      "thinking_control": {
+        "request_param": "reasoning_effort",
+        "effort_template_kwarg": "reasoning_effort"
+      },
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "architecture": "muse_glimmer",
+      "total_parameters": "29.6B",
+      "transformer_layers": 52,
+      "license": "Apache-2.0",
+      "release_date": "2026-12-10",
+      "notes": "Muse Glimmer 1.5 30B by Meta Superintelligence Labs (verified meta-models org; BF16 repo created 2026-12-10), a dense causal transformer with a ~1.8B ViT-G/14 perception encoder for agentic workflows and coding with an emphasis on efficient local deployment; successor to Muse Glimmer 1.0 (August 2026). ~29.6B parameters including the vision encoder (29.8B counted from safetensors), hidden 6656, 52 layers in a [local, local, local, global] pattern with 2048-token sliding windows, gated attention, GQA 32/2, RoPE theta 500k on local layers only, vocab 202,048, 1M+ context (max_position_embeddings 1,048,576), knowledge cutoff 2026-02-28. Text + image + video input, text output (max 4,096 visual tokens per image). Harmony-style chat template: <|start|>role<|message|>content<|eot|> with system/developer/user/assistant/tool roles, commentary/final channels, tool calls on the tool channel with <tool_output> results, and reasoning_effort low|medium|high|xhigh (template default xhigh; the template maps the levels to thinking budgets). The card publishes no max-output figure, so max_output_tokens is null. Ships QAD-distilled NVFP4 (Blackwell) and INT4w/INT8a (Apple M5+, pre-Blackwell NVIDIA, AMD/Intel, CPU) variants, each paired with DFlash-2 drafters for speculative decoding. NOTE for servers: a tool call arrives as a tool-channel message whose header names the tool and whose body may be a bare JSON object rather than a structured block — a parser that only accepts structured blocks silently drops such calls (observed on oMLX, fixed there 2026-12-30).",
+      "source": "Hugging Face model card, config.json and chat_template.jinja (meta-models/Muse-Glimmer-1.5-30B, accessed 2026-12-30)",
+      "canonical_name": "muse-glimmer-1.5-30b",
+      "aliases": [
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        "ggml-org/Muse-Glimmer-1.5-30B-GGUF",
+        "lmstudio-community/Muse-Glimmer-1.5-30B-GGUF",
+        "lmstudio-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+      ],
+      "max_tokens": 1048576,
+      "max_tools": -1
     },
     "hy3": {
       "max_output_tokens": 8192,

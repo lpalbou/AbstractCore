@@ -461,6 +461,48 @@
         "qwen4_exp"
       ]
     },
+    "qwen4_moe": {
+      "description": "Alibaba's released Qwen4 architecture (Qwen4-35B-A3B, December 2026): hybrid Gated DeltaNet + Qwen Sparse Attention MoE with 10M n-gram embeddings, vision encoder and one MTP layer; HF model_type 'qwen4_moe', arch Qwen4MoeForConditionalGeneration, native tiktoken tokenizer with a compatibility Jinja template. Prompt/tool formats follow Qwen3.8; thinking is controlled by reasoning_effort xhigh|high|low|off (default high) plus preserve_thinking, and enable_thinking=false equals reasoning_effort=off.",
+      "message_format": "im_start_end",
+      "system_prefix": "<|im_start|>system\n",
+      "system_suffix": "<|im_end|>\n",
+      "user_prefix": "<|im_start|>user\n",
+      "user_suffix": "<|im_end|>\n",
+      "assistant_prefix": "<|im_start|>assistant\n",
+      "assistant_suffix": "<|im_end|>\n",
+      "output_wrappers": {
+        "end": "<|im_end|>"
+      },
+      "tool_format": "xml",
+      "tool_prefix": "<tool_call>",
+      "tool_calling_format": "qwen3_coder",
+      "thinking_tags": [
+        "<think>",
+        "</think>"
+      ],
+      "thinking_control": {
+        "template_kwarg": "enable_thinking",
+        "request_param": "reasoning_effort",
+        "effort_template_kwarg": "reasoning_effort"
+      },
+      "reasoning_support": true,
+      "reasoning_levels": [
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "inference_parameters": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      },
+      "patterns": [
+        "qwen4-35b",
+        "qwen4_moe",
+        "qwen4moe",
+        "qwen4"
+      ]
+    },
     "omnicoder": {
       "description": "Tesslate OmniCoder chat template on top of Qwen3.5 with XML tool calls",
       "message_format": "im_start_end",
@@ -1149,6 +1191,34 @@
         "openai/gpt-oss"
       ]
     },
+    "muse_glimmer": {
+      "description": "Meta Superintelligence Labs' Muse Glimmer dense architecture with perception encoder (Glimmer 1.0 August 2026, Glimmer 1.5 December 2026): 3 local (sliding-window 2048) + 1 global attention repeating, gated attention, GQA 16:1, RoPE on local layers only; HF model_type 'muse_glimmer'. Harmony-style template: <|start|>role<|message|>content<|eot|> with system/developer/user/assistant/tool roles, commentary/final channels, <tool_output> results, and reasoning_effort low|medium|high|xhigh (template default xhigh).",
+      "message_format": "harmony",
+      "system_prefix": "<|start|>system<|message|>",
+      "system_suffix": "<|eot|>",
+      "user_prefix": "<|start|>user<|message|>",
+      "user_suffix": "<|eot|>",
+      "assistant_prefix": "<|start|>assistant<|message|>",
+      "assistant_suffix": "<|eot|>",
+      "tool_format": "native",
+      "reasoning_support": true,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "thinking_control": {
+        "request_param": "reasoning_effort",
+        "effort_template_kwarg": "reasoning_effort"
+      },
+      "patterns": [
+        "muse-glimmer",
+        "muse_glimmer",
+        "glimmer",
+        "meta-models/muse-glimmer"
+      ]
+    },
     "nemotron_hybrid_moe": {
       "description": "NVIDIA Nemotron-3-Nano hybrid MoE architecture with Mamba-2 and Attention layers (December 2025)",
       "message_format": "im_start_end",
@@ -1243,6 +1313,37 @@
         "glm-5.3",
         "zai-org/glm-5.3",
         "z-ai/glm-5.3"
+      ]
+    },
+    "glm_loop": {
+      "description": "Z.ai GLM-5.4 Loop Transformer architecture (December 2026): recurrent looped layers (prelude + looped block + coda) over the GLM-5 MoE/DSA base with one MTP layer and a vision tower; HF model_type 'glm_loop', arch GlmLoopForConditionalGeneration. Same [gMASK]<sop> template with <|role|> markers and XML tool calls as glm5_dsa; thinking is always on, steered by reasoning_effort low|high|max (template default max) and clear_thinking.",
+      "message_format": "openai_chat",
+      "tool_format": "glm_xml",
+      "default_tool_support": "native",
+      "thinking_tags": [
+        "<think>",
+        "</think>"
+      ],
+      "thinking_output_field": "reasoning_content",
+      "thinking_control": {
+        "request_param": "reasoning_effort",
+        "effort_template_kwarg": "reasoning_effort"
+      },
+      "reasoning_support": true,
+      "reasoning_levels": [
+        "low",
+        "high"
+      ],
+      "inference_parameters": {
+        "temperature": 1.0,
+        "top_p": 0.95
+      },
+      "patterns": [
+        "glm-5.4",
+        "zai-org/glm-5.4",
+        "z-ai/glm-5.4",
+        "glm_loop",
+        "glm-loop"
       ]
     },
     "minimax_m3": {
