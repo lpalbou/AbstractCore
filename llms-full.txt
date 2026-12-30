@@ -2,7 +2,7 @@
 
 > Canonical user documentation in one file. The linked source pages remain authoritative; source code determines behavior.
 
-Package version: 2.46.0
+Package version: 2.47.0
 
 Start with the [agent skill](skills/abstractcore/SKILL.md) for a portable operating procedure,
 or [llms.txt](llms.txt) for a short index. Register the complete skill folder with its references.
@@ -95,6 +95,8 @@ The linked source pages are canonical. Fenced examples retain their source forma
 
 Unified LLM Interface
 > Write once, run everywhere
+
+What's new in 2.47.0: a dedicated `omlx` provider for [oMLX](https://github.com/jundot/omlx) servers on Apple silicon — thinking controls travel as oMLX's top-level `chat_template_kwargs`/`reasoning_effort`, and `load_model()`/`unload_model()` drive its admin API. A completion whose answer the serving stack dropped is now detectable: `metadata["undelivered_output"]` carries the output-vs-reasoning token counts with a warning, and `response.reasoning_tokens` normalizes the provider spellings. The capability registry adds Qwen4-35B-A3B, qwen4-max, GLM-5.4 and Muse Glimmer 1.5 (architectures `qwen4_moe`, `glm_loop`, `muse_glimmer`). The terminal console rides abstracttui 0.13 with tone-typed toasts. See [CHANGELOG.md](CHANGELOG.md#2470---2026-12-30).
 
 What's new in 2.46.0: music and sound-effect models are loaded, listed and unloaded through `POST /acore/models/load`, `GET /acore/models/loaded` and `POST /acore/models/unload` like text runtimes (`task: music` or `sound`; a load names its `model`; records carry `runtime_id`; a field the music capability does not take is refused by name), and a capability's operations are listed across every registered backend (`CapabilityRegistry.list_operations`, records carry `backend_id`). Needs `abstractmusic>=0.8.0`, which names the model that ran and who named it in every result, completes the refusal contract (`named_by`, `named_by_source`) and parses its registry once per process. See [CHANGELOG.md](CHANGELOG.md#2460---2026-12-29).
 
@@ -392,7 +394,7 @@ llm = create_llm(
 
 ## Providers (common)
 
-Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
+Open-source-first: local providers (Ollama, LMStudio, oMLX, vLLM, openai-compatible, HuggingFace, MLX) are first-class. Cloud and gateway providers are optional.
 
 - `openai`: `OPENAI_API_KEY`, optional `OPENAI_BASE_URL`
 - `anthropic`: `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`
@@ -400,6 +402,7 @@ Open-source-first: local providers (Ollama, LMStudio, vLLM, openai-compatible, H
 - `portkey`: `PORTKEY_API_KEY`, `PORTKEY_CONFIG` (config id), optional `PORTKEY_BASE_URL` (default: `https://api.portkey.ai/v1`)
 - `ollama`: local server at `OLLAMA_BASE_URL` (or legacy `OLLAMA_HOST`)
 - `lmstudio`: OpenAI-compatible local server at `LMSTUDIO_BASE_URL` (default: `http://localhost:1234/v1`)
+- `omlx`: [oMLX](https://github.com/jundot/omlx) Apple-silicon MLX server (default: `http://localhost:8000/v1`; pass `base_url=` for another address, `OMLX_API_KEY` when the server requires a key; `load_model()`/`unload_model()` drive its admin API)
 - `vllm`: OpenAI-compatible server at `VLLM_BASE_URL` (default: `http://localhost:8000/v1`)
 - `openai-compatible`: generic OpenAI-compatible endpoints via `OPENAI_BASE_URL` (default: `http://localhost:1234/v1`)
 - `huggingface`: local models via Transformers (optional `HUGGINGFACE_TOKEN` for gated downloads)
@@ -2451,7 +2454,7 @@ llm = create_llm("openai", model="gpt-4o-mini")
 
 Tip: you can omit `model=...`, but it’s usually better to pass an explicit model to avoid surprises when defaults change.
 
-Open-source-first: start with local providers (Ollama, LMStudio, MLX, HuggingFace), then add cloud or gateway providers as needed.
+Open-source-first: start with local providers (Ollama, LMStudio, oMLX, MLX, HuggingFace), then add cloud or gateway providers as needed.
 
 Gateway providers (OpenRouter, Portkey) examples:
 
@@ -4269,7 +4272,7 @@ resp = llm.generate("Hello!")
 print(resp.content)
 ```
 
-Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](docs/decision-models.md).
+Provider IDs (common): `openai`, `anthropic`, `openrouter`, `portkey`, `ollama`, `lmstudio`, `omlx`, `vllm`, `openai-compatible`, `huggingface`, `mlx`; decision-only: `typesafe` (hosted Jev) and `systemone` (any System One host), see [Decision Models](docs/decision-models.md).
 
 ### Native MLX scheduling and MTP
 
@@ -4802,7 +4805,7 @@ def create_llm(
 ```
 
 **Parameters:**
-- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "huggingface")
+- `provider` (str): Provider name ("openai", "anthropic", "ollama", "mlx", "lmstudio", "omlx", "huggingface")
 - `model` (str, optional): Model name. If not provided, uses provider default
 - `retry_config` (RetryConfig, optional): Custom retry configuration
 - `**kwargs`: Provider-specific parameters
@@ -5162,6 +5165,10 @@ class GenerateResponse:
     @property
     def total_tokens(self) -> Optional[int]:
         """Get total tokens."""
+
+    @property
+    def reasoning_tokens(self) -> Optional[int]:
+        """Reasoning tokens, normalized across provider spellings; None when unreported."""
 ```
 
 **Attributes:**
@@ -5174,6 +5181,14 @@ class GenerateResponse:
 - `metadata` (Dict): Additional metadata (notably `metadata["reasoning"]` when a provider/model exposes thinking/reasoning)
 - `gen_time` (float): Generation time in milliseconds, rounded to 1 decimal place
 
+**Undelivered output detection:** when a non-streaming completion finishes with a plain `stop`,
+no content and no tool calls, but the provider's usage reports materially more output tokens than
+reasoning tokens, the response carries `metadata["undelivered_output"]` (`output_tokens`,
+`reasoning_tokens`, `undelivered_tokens`) plus a human-readable entry in `metadata["warnings"]`.
+It means the model generated an answer the serving stack did not deliver — report it to the
+server operator rather than retrying. A response truncated by `length`, or one that genuinely
+stopped after thinking, is not flagged.
+
 **Token and Timing Access Examples:**
 ```python
 response = llm.generate("Explain quantum computing")
@@ -5182,6 +5197,7 @@ response = llm.generate("Explain quantum computing")
 print(f"Input tokens: {response.input_tokens}")      # None if usage isn't reported/estimated
 print(f"Output tokens: {response.output_tokens}")    # None if usage isn't reported/estimated
 print(f"Total tokens: {response.total_tokens}")      # None if usage isn't reported/estimated
+print(f"Reasoning tokens: {response.reasoning_tokens}")  # None if the provider reports none
 print(f"Generation time: {response.gen_time}ms")     # None if timing wasn't captured
 
 # Comprehensive summary
@@ -14860,6 +14876,7 @@ Two things are controlled separately: whether the model reasons at all, and how 
 | OpenAI | `reasoning_effort` (`"none"` when the model accepts it) | `reasoning_effort` |
 | Anthropic | `thinking` block | `output_config.effort` (adaptive models) or a thinking budget |
 | LM Studio | top-level `reasoning_effort`: `"none"` for off, a non-`"none"` value for on | top-level `reasoning_effort` with the model's declared level |
+| oMLX | top-level `chat_template_kwargs.<template switch>` (oMLX always accepts template kwargs), or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | OpenAI-compatible servers | `chat_template_kwargs.<template switch>` when the server accepts template kwargs; otherwise `reasoning_effort` for models that declare levels | `chat_template_kwargs.<effort kwarg>`, or `reasoning_effort` for models with no template surface |
 | vLLM | top-level `chat_template_kwargs.<template switch>`, or `reasoning_effort` for models that declare levels and no switch | `chat_template_kwargs.<effort kwarg>` or `reasoning_effort`; `thinking_token_budget` as a best-effort cap |
 | OpenRouter | `reasoning: {"effort": "none"}` / `reasoning: {"enabled": true}` | `reasoning: {"effort": <level>}` |

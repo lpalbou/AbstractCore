@@ -4,7 +4,7 @@ description: Write Python integrations and operate AbstractCore through create_l
 license: MIT
 compatibility: Python 3.9+. Remote inference needs a reachable endpoint and its credentials. MLX needs Apple silicon; local engines require the apple or gpu install setting. Models must be downloaded explicitly.
 metadata:
-  package-version: "2.46.0"
+  package-version: "2.47.0"
 ---
 
 # AbstractCore
@@ -55,7 +55,7 @@ Stop at the first authentication failure and fix configuration before another re
 ## Mental model
 
 - **Provider + model + endpoint:** provider IDs include `openai`, `anthropic`, `openrouter`,
-  `portkey`, `ollama`, `lmstudio`, `vllm`, `openai-compatible`, `huggingface`, `mlx`.
+  `portkey`, `ollama`, `lmstudio`, `omlx`, `vllm`, `openai-compatible`, `huggingface`, `mlx`.
   Model IDs belong to that backend. Compatible base URLs normally end in `/v1`; Ollama's
   native provider normally uses `http://127.0.0.1:11434` without `/v1`.
 - **Budgets:** `max_tokens` is the total input plus output budget; `max_output_tokens` caps
@@ -230,6 +230,7 @@ Python, shell text or an arbitrary function name.
 | Model missing/artifact mismatch | List installed/backend models; download the exact authorized artifact. Specify quantization rather than substituting another build. |
 | Already loaded / second copy refused | Reuse the resident settings/provider, or finish work and unload its holders before changing configuration. Do not repeat the same conflicting request. |
 | Empty text, `length`, unparsed call | Inspect reasoning/tools and finish metadata. Treat cutoff as incomplete; adjust budgets and retry only within the task's policy. |
+| Empty text at plain `stop` with `metadata["undelivered_output"]` | The model generated an answer the serving stack dropped (output tokens far exceed reasoning tokens). Report it to the server operator; retrying rarely helps. |
 | Import error, validation or media failure | Install the matching engine setting, simplify the schema, or select a supported media policy/model; see the recipes and troubleshooting. |
 
 ## Go deeper
